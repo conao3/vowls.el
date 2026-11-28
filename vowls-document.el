@@ -243,9 +243,9 @@ END leaves the region before it."
                           :text (save-restriction
                                   (widen)
                                   (buffer-substring-no-properties (point-min) (point-max)))))))
-             ;; What depends on the server's view of the document, such as
-             ;; semantic tokens, can be asked for now.
-             (run-hooks 'vowls-document-send-functions))))))))
+           ;; What depends on the server's view of the document, such as
+           ;; semantic tokens, can be asked for now.
+           (run-hooks 'vowls-document-send-functions)))))))
 
 (defun vowls--change-event (change server)
   "Return the TextDocumentContentChangeEvent of CHANGE for SERVER."
