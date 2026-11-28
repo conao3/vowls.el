@@ -51,6 +51,12 @@ no input arrives; automatic completion never waits."
   :type 'natnum
   :group 'vowls)
 
+(defcustom vowls-completion-requery-delay 0.1
+  "Seconds without typing before an incomplete answer is asked again.
+While typing goes on, the previous answer is filtered locally."
+  :type 'number
+  :group 'vowls)
+
 (defcustom vowls-completion-refresh-function #'vowls-completion-refresh-corfu
   "Function called in the buffer when new candidates arrive.
 It is called with no arguments and redraws the completion UI."
@@ -77,7 +83,8 @@ It is called with no arguments and redraws the completion UI."
   (generation 0 :documentation "Incremented when the answers change.")
   (filtered nil :documentation "(GENERATION INPUT . CANDIDATES) of the last filtering.")
   (resolved (make-hash-table :test #'eq) :documentation "Map items to their resolved items.")
-  (version 0 :documentation "Document version when the session started."))
+  (version 0 :documentation "Document version when the session started.")
+  (timer nil :documentation "Timer that asks again for incomplete answers."))
 
 (cl-defstruct (vowls--answer (:constructor vowls--answer-create)
                              (:copier nil))
@@ -264,16 +271,37 @@ STRING and POINT give the input, used to highlight the candidates."
                       (not (eq (car-safe reason) 'vowls-cancelled)))
              (vowls--completion-update session))))))))
 
-(defun vowls--completion-update (session)
-  "Send the requests SESSION needs for the current input."
+(defun vowls--completion-update (session &optional now)
+  "Send the requests SESSION needs for the current input.
+A server without an answer is asked at once.  An incomplete answer is
+asked again for the new input after `vowls-completion-requery-delay'
+seconds without typing, or at once when NOW is non-nil."
   (when-let* ((input (vowls--session-input session)))
     (dolist (server (vowls-servers-for :completion))
       (unless (assq server (vowls--session-inflight session))
         (let ((answer (alist-get server (vowls--session-answers session))))
-          (when (or (null answer)
-                    (and (vowls--answer-incomplete answer)
-                         (not (equal (vowls--answer-input answer) input))))
-            (vowls--completion-request session server input)))))))
+          (cond
+           ((null answer)
+            (vowls--completion-request session server input))
+           ((and (vowls--answer-incomplete answer)
+                 (not (equal (vowls--answer-input answer) input)))
+            (if now
+                (vowls--completion-request session server input)
+              (vowls--completion-requery-later session)))))))))
+
+(defun vowls--completion-requery-later (session)
+  "Ask again for the incomplete answers of SESSION once typing pauses."
+  (when-let* ((timer (vowls--session-timer session)))
+    (cancel-timer timer))
+  (let ((buffer (current-buffer)))
+    (setf (vowls--session-timer session)
+          (run-with-timer
+           vowls-completion-requery-delay nil
+           (lambda ()
+             (setf (vowls--session-timer session) nil)
+             (when (vowls--session-live-p session)
+               (with-current-buffer buffer
+                 (vowls--completion-update session t))))))))
 
 (defun vowls--completion-prefetch (session server)
   "Resolve the first candidates of SESSION from SERVER in advance."
@@ -319,7 +347,10 @@ STRING and POINT give the input, used to highlight the candidates."
                                    :version vowls--version)))))
 
 (defun vowls--completion-abandon (session)
-  "Cancel the requests of SESSION."
+  "Cancel the requests and the timer of SESSION."
+  (when-let* ((timer (vowls--session-timer session)))
+    (cancel-timer timer)
+    (setf (vowls--session-timer session) nil))
   (dolist (entry (vowls--session-inflight session))
     (vowls-token-cancel (cdr entry)))
   (setf (vowls--session-inflight session) nil)
@@ -439,6 +470,23 @@ STRING and POINT give the input, used to highlight the candidates."
           (vowls--completion-abandon session)
           (setq vowls--completion-session nil))))))
 
+(defun vowls--after-trigger-p (beg)
+  "Return non-nil if the text before BEG is a completion trigger of a server."
+  (let ((before (and (> beg (point-min)) (char-to-string (char-before beg)))))
+    (and before
+         (cl-some (lambda (server)
+                    (member before (append (vowls-server-capable
+                                            server :completionProvider :triggerCharacters)
+                                           nil)))
+                  (vowls-servers-for :completion)))))
+
+(defun vowls--completion-prefetch-on-trigger ()
+  "Ask for the candidates at point after a trigger character was typed.
+The answer is ready when the completion UI asks for it."
+  (when (and (characterp last-command-event)
+             (vowls--after-trigger-p (point)))
+    (vowls--completion-update (vowls--completion-session-at (point)))))
+
 (defun vowls--completion-has-candidates (session)
   "Return non-nil if SESSION has an answer from any server."
   (vowls--session-answers session))
@@ -472,6 +520,9 @@ arrive."
                 (or (eq (plist-get item :deprecated) t)
                     (seq-contains-p (plist-get item :tags) 1))))
             :exit-function (vowls--completion-exit session)
+            ;; After a trigger character, complete whatever the length
+            ;; of the input, as Eglot and lsp-mode do.
+            :company-prefix-length (and (vowls--after-trigger-p beg) t)
             :exclusive 'no))))
 
 
@@ -503,11 +554,13 @@ Redraw the popup when it is open, or start automatic completion when
 
 (defun vowls--completion-setup ()
   "Use vowls completion in the current buffer."
-  (add-hook 'completion-at-point-functions #'vowls-completion-at-point nil t))
+  (add-hook 'completion-at-point-functions #'vowls-completion-at-point nil t)
+  (add-hook 'post-self-insert-hook #'vowls--completion-prefetch-on-trigger nil t))
 
 (defun vowls--completion-teardown ()
   "Stop using vowls completion in the current buffer."
   (remove-hook 'completion-at-point-functions #'vowls-completion-at-point t)
+  (remove-hook 'post-self-insert-hook #'vowls--completion-prefetch-on-trigger t)
   (when vowls--completion-session
     (vowls--completion-abandon vowls--completion-session)
     (setq vowls--completion-session nil)))

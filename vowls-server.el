@@ -318,8 +318,28 @@ A capability of `:json-false' is nil."
        (signal 'jsonrpc-error `((jsonrpc-error-code . -32601)
                                 (jsonrpc-error-message . "Unhandled method")))))))
 
+(defvar vowls--partial-result-handlers (make-hash-table :test #'equal)
+  "Map partial result tokens to the functions receiving their values.")
+
+(defvar vowls--partial-result-counter 0)
+
+(defun vowls-partial-result-token (function)
+  "Return a new partial result token whose values are passed to FUNCTION.
+Call `vowls-forget-partial-result-token' when the request is done."
+  (let ((token (format "vowls-partial-%d" (cl-incf vowls--partial-result-counter))))
+    (puthash token function vowls--partial-result-handlers)
+    token))
+
+(defun vowls-forget-partial-result-token (token)
+  "Stop passing the values of the partial result TOKEN."
+  (remhash token vowls--partial-result-handlers))
+
 (defun vowls--handle-notification (server method params)
   "Handle the notification METHOD with PARAMS from SERVER."
+  (when-let* (((eq method '$/progress))
+              (handler (gethash (plist-get params :token) vowls--partial-result-handlers)))
+    (funcall handler server (plist-get params :value))
+    (setq method 'vowls/partial-result))
   (pcase method
     ('window/showMessage
      (message "[%s] %s" (vowls-server-name server) (plist-get params :message)))

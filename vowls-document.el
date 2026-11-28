@@ -62,6 +62,9 @@ symbol `full' when the whole document must be sent.")
 Each element is (VERSION BEG OLD-LENGTH NEW-LENGTH): the change that made
 VERSION replaced OLD-LENGTH characters at BEG with NEW-LENGTH ones.")
 
+(defvar-local vowls--change-log-length 0
+  "Number of elements of `vowls--change-log'.")
+
 (defconst vowls--change-log-limit 2000
   "Number of changes kept in `vowls--change-log'.")
 
@@ -89,11 +92,39 @@ VERSION replaced OLD-LENGTH characters at BEG with NEW-LENGTH ones.")
          (+ (length string)
             (cl-loop for c across string count (> c #xFFFF)))))))
 
+(defvar-local vowls--line-cache nil
+  "(MARKER . LINE): the zero-based line of a recent position.
+Counting lines from the start of the buffer at every change is slow in
+long files, so the line of a change is counted from the previous one.
+A change before MARKER makes the cache invalid.")
+
+(defun vowls--count-newlines (beg end)
+  "Return the number of newlines between BEG and END, BEG <= END."
+  (save-excursion
+    (goto-char beg)
+    (let ((n 0))
+      (while (search-forward "\n" end t) (setq n (1+ n)))
+      n)))
+
+(defun vowls--line-number (pos)
+  "Return the zero-based line of POS in the widened buffer."
+  (let* ((cache vowls--line-cache)
+         (mark (and cache (marker-position (car cache))))
+         (line (cond ((and mark (<= mark pos) (< (- pos mark) 20000))
+                      (+ (cdr cache) (vowls--count-newlines mark pos)))
+                     ((and mark (< (- mark pos) 20000))
+                      (- (cdr cache) (vowls--count-newlines pos mark)))
+                     (t (1- (line-number-at-pos pos t))))))
+    (if cache
+        (progn (set-marker (car cache) pos) (setcdr cache line))
+      (setq vowls--line-cache (cons (copy-marker pos) line)))
+    line))
+
 (defun vowls--line-prefix (pos)
   "Return (LINE . PREFIX) of POS: its zero-based line and the text before it."
   (save-excursion
     (goto-char pos)
-    (cons (1- (line-number-at-pos pos t))
+    (cons (vowls--line-number pos)
           (buffer-substring-no-properties (line-beginning-position) pos))))
 
 (defun vowls-pos-to-lsp (pos &optional server)
@@ -254,17 +285,22 @@ END leaves the region before it."
   (when vowls--servers
     (save-restriction
       (widen)
-      (let ((s (vowls--line-prefix beg))
-            (e (vowls--line-prefix end)))
+      ;; END first, so the line cache is left at BEG, before the change.
+      (let* ((e (vowls--line-prefix end))
+             (s (vowls--line-prefix beg)))
         (setq vowls--before-change (list beg end (car s) (cdr s) (car e) (cdr e)))))))
 
 (defun vowls--after-change (beg end old-len)
   "Record the change of OLD-LEN characters at BEG to END."
   (when vowls--servers
     (cl-incf vowls--version)
+    (when (and vowls--line-cache (< beg (car vowls--line-cache)))
+      (set-marker (car vowls--line-cache) nil)
+      (setq vowls--line-cache nil))
     (push (list vowls--version beg old-len (- end beg)) vowls--change-log)
-    (when (> (length vowls--change-log) (* 2 vowls--change-log-limit))
-      (setq vowls--change-log (seq-take vowls--change-log vowls--change-log-limit)))
+    (when (> (cl-incf vowls--change-log-length) (* 2 vowls--change-log-limit))
+      (setq vowls--change-log (seq-take vowls--change-log vowls--change-log-limit)
+            vowls--change-log-length vowls--change-log-limit))
     (pcase-let ((`(,bbeg ,bend ,sline ,sprefix ,eline ,eprefix) vowls--before-change)
                 (text (save-restriction
                         (widen)

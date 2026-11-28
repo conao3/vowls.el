@@ -102,6 +102,8 @@
               emacs
               pkgs.gnumake
               pkgs.python3
+              pkgs.ruff
+              pkgs.ty
               inputs.keg.packages.${system}.default
             ];
           };

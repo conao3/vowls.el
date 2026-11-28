@@ -158,6 +158,8 @@ character."
       (let ((candidates (all-completions "" (nth 2 capf))))
         (insert "e")
         (vowls-completion-at-point)
+        ;; An incomplete answer is asked again once typing pauses.
+        (vowls-tests--wait-until (lambda () nil) (* 3 vowls-completion-requery-delay))
         (vowls-tests--wait-until (lambda () (null (vowls--session-inflight vowls--completion-session))))
         (list elapsed
               (mapcar #'substring-no-properties candidates)
@@ -277,8 +279,23 @@ Return the number of references and whether the source window stayed selected."
         (vowls-tests--wait-until (lambda () count) 5)))
     (list count selected)))
 
+(defun vowls-tests--partial-references ()
+  "Return the number of references a server sends as partial results."
+  (let ((count nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :partial t
+                                    :references (vector (vowls-tests--location 0)
+                                                        (vowls-tests--location 2))))
+        "a\nb\nc\n"
+      (let ((vowls-references-functions
+             (list (lambda (xrefs done) (when done (setq count (length xrefs)))))))
+        (vowls-find-references)
+        (vowls-tests--wait-until (lambda () count) 5)))
+    count))
+
 (cort-deftest vowls/references
-  '((:equal (vowls-tests--references) '(3 t))))
+  '((:equal (vowls-tests--references) '(3 t))
+    (:eql (vowls-tests--partial-references) 2)))
 
 (defun vowls-tests--diagnostics ()
   "Return the number of diagnostics of each of two servers."

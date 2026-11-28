@@ -46,6 +46,9 @@
 (defvar-local vowls--pull-tokens nil
   "Alist of (SERVER . TOKEN) of the pull diagnostics requests in flight.")
 
+(defvar vowls--pushing-servers (make-hash-table :test #'eq :weakness 'key)
+  "Servers that pushed diagnostics; they are not asked for them.")
+
 (defvar vowls--pending-diagnostics (make-hash-table :test #'equal)
   "Map (SERVER . URI) to the params of the latest diagnostics not processed yet.")
 
@@ -105,7 +108,7 @@ its log messages, and printing a closure would print SERVER."
     (setf (alist-get server vowls--flymake-reporters) report-fn)
     (if (and (vowls-server-ready-p server)
              (vowls-server-capable server :diagnosticProvider)
-             (not (assq server vowls--diagnostics)))
+             (not (gethash server vowls--pushing-servers)))
         (vowls--pull-diagnostics server)
       (when (assq server vowls--diagnostics)
         (vowls--report-diagnostics server)))))
@@ -152,6 +155,7 @@ its log messages, and printing a closure would print SERVER."
   "Queue the diagnostics in PARAMS of METHOD from SERVER."
   (pcase method
     ('textDocument/publishDiagnostics
+     (puthash server t vowls--pushing-servers)
      (puthash (cons server (plist-get params :uri)) params vowls--pending-diagnostics)
      (unless vowls--diagnostics-timer
        (setq vowls--diagnostics-timer

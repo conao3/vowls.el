@@ -297,30 +297,55 @@ Killing the list buffer cancels TOKEN."
 (defun vowls-find-references ()
   "List the references of the symbol at point without waiting for them.
 The list opens at once and fills when the servers answer, while
-typing goes on in the source buffer."
+typing goes on in the source buffer.  Servers that send partial
+results add them to the list as they come."
   (interactive)
+  (unless (vowls-servers-for :references)
+    (user-error "[vowls] No server finds references here"))
   (let* ((name (or (thing-at-point 'symbol t) ""))
          (token (vowls-token-create))
+         (partial nil)
+         (render-timer nil)
+         (partial-token
+          (vowls-partial-result-token
+           (lambda (server value)
+             (push (cons server value) partial)
+             (unless (or render-timer (vowls-token-cancelled token))
+               (setq render-timer
+                     (run-at-time
+                      0.3 nil
+                      (lambda ()
+                        (setq render-timer nil)
+                        (unless (vowls-token-cancelled token)
+                          (vowls-ignore-cancelled
+                           (vow-then (vowls--xrefs-async (reverse partial) name)
+                                     (lambda (xrefs)
+                                       (unless (vowls-token-cancelled token)
+                                         (vowls--show-references xrefs nil)))))))))))))
          (vow (vowls--request-all
                :references :textDocument/references
                (lambda (server)
-                 (append (vowls-position-params server) '(:context (:includeDeclaration t))))
+                 (append (vowls-position-params server)
+                         (list :context '(:includeDeclaration t)
+                               :partialResultToken partial-token)))
                token)))
-    (unless (vowls-servers-for :references)
-      (user-error "[vowls] No server finds references here"))
     (vowls--references-placeholder name token)
     (vowls-ignore-cancelled
-     (vow-then (vow-then vow (lambda (results) (vowls--xrefs-async results name)))
-               (lambda (xrefs)
-                 (unless (vowls-token-cancelled token)
-                   (if xrefs
-                       (vowls--show-references xrefs t)
-                     (when-let* ((buffer (get-buffer xref-buffer-name)))
-                       (with-current-buffer buffer
-                         (let ((inhibit-read-only t))
-                           (erase-buffer)
-                           (insert (format "No references of %s\n" name)))))
-                     (run-hook-with-args 'vowls-references-functions nil t))))))))
+     (vow-finally
+      (vow-then (vow-then vow (lambda (results)
+                                (vowls--xrefs-async (append (reverse partial) results) name)))
+                (lambda (xrefs)
+                  (when render-timer (cancel-timer render-timer))
+                  (unless (vowls-token-cancelled token)
+                    (if xrefs
+                        (vowls--show-references xrefs t)
+                      (when-let* ((buffer (get-buffer xref-buffer-name)))
+                        (with-current-buffer buffer
+                          (let ((inhibit-read-only t))
+                            (erase-buffer)
+                            (insert (format "No references of %s\n" name)))))
+                      (run-hook-with-args 'vowls-references-functions nil t)))))
+      (lambda () (vowls-forget-partial-result-token partial-token))))))
 
 
 ;;; Workspace symbols

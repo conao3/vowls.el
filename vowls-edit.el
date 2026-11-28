@@ -205,15 +205,29 @@ The edits are applied when they arrive; typing goes on meanwhile."
 
 ;;; On-type formatting
 
+(defvar-local vowls--on-type-triggers nil
+  "(SERVER . CHARACTERS) of the on-type formatting of the current buffer.")
+
+(defun vowls--on-type-server ()
+  "Return (SERVER . CHARACTERS) of the on-type formatting, caching it."
+  (let ((cached vowls--on-type-triggers))
+    (if (and cached (vowls-server-live-p (car cached)))
+        cached
+      (when-let* ((server (vowls-server-for :on-type-formatting)))
+        (let ((provider (vowls-server-capable server :documentOnTypeFormattingProvider)))
+          (setq vowls--on-type-triggers
+                (cons server
+                      (mapcar #'string-to-char
+                              (cons (plist-get provider :firstTriggerCharacter)
+                                    (append (plist-get provider :moreTriggerCharacter) nil))))))))))
+
 (defun vowls--on-type-format ()
   "Ask the server to format after a trigger character, applying the answer later."
   (when (and vowls-on-type-formatting (characterp last-command-event))
-    (when-let* ((server (vowls-server-for :on-type-formatting)))
-      (let* ((provider (vowls-server-capable server :documentOnTypeFormattingProvider))
-             (char (char-to-string last-command-event))
-             (triggers (cons (plist-get provider :firstTriggerCharacter)
-                             (append (plist-get provider :moreTriggerCharacter) nil))))
-        (when (member char triggers)
+    (when-let* ((entry (vowls--on-type-server))
+                (server (car entry)))
+      (let ((char (char-to-string last-command-event)))
+        (when (memq last-command-event (cdr entry))
           (let ((buffer (current-buffer))
                 (version vowls--version))
             (vowls-ignore-cancelled

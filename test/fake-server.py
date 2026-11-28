@@ -13,6 +13,7 @@ CONFIG is a JSON object:
   formatting        list of text edits
   diagnostics       list of diagnostics published after each change
   content_modified  list of methods whose first request fails with ContentModified
+  partial           true to send references as partial results
 
 Besides LSP, it answers these requests:
 
@@ -113,6 +114,12 @@ def answer(message):
         item["documentation"] = "doc of " + item["label"]
         return item
     if method == "textDocument/references":
+        token = params.get("partialResultToken")
+        if CONFIG.get("partial") and token is not None:
+            for location in CONFIG.get("references", []):
+                send({"jsonrpc": "2.0", "method": "$/progress",
+                      "params": {"token": token, "value": [location]}})
+            return []
         return CONFIG.get("references", [])
     if method == "textDocument/definition":
         return CONFIG.get("references", [])[:1]

@@ -17,6 +17,7 @@ help:
 	$(info   - make lint     # Lint Elisp files)
 	$(info   - make test     # Compile Elisp files and run the tests)
 	$(info   - make check    # Run lint and test)
+	$(info   - make integration # Run the tests with ruff and ty)
 	$(info   - make clean    # Clean compiled files)
 	$(info )
 
@@ -35,6 +36,10 @@ lint: deps
 .PHONY: test
 test: build
 	keg exec $(EMACS) --batch -L . -L test -l test/$(PACKAGE_NAME)-tests.el -f cort-test-run
+
+.PHONY: integration
+integration: build
+	keg exec $(EMACS) --batch -L . -L test -l test/$(PACKAGE_NAME)-integration.el -f cort-test-run
 
 .PHONY: check
 check: lint test
