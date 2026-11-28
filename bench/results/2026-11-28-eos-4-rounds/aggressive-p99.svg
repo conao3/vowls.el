@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="870" height="800" viewBox="0 0 870 800" font-family="sans-serif" font-size="13">
+<rect width="870" height="800" fill="#fcfcfb"/>
+<text x="10" y="22" font-size="15" fill="#0b0b0b">Keys per second at the p99 latency (1000 / p99 ms, higher is better), corfu profile aggressive</text>
+<text x="412" y="55" text-anchor="end" fill="#0b0b0b">typing / eglot</text>
+<rect x="420" y="40" width="91.1" height="22" rx="4" fill="#2a78d6"/>
+<text x="517.1" y="55" fill="#52514e">4.6</text>
+<text x="412" y="85" text-anchor="end" fill="#0b0b0b">typing / eglot + booster (I/O)</text>
+<rect x="420" y="70" width="84.1" height="22" rx="4" fill="#2a78d6"/>
+<text x="510.1" y="85" fill="#52514e">4.2</text>
+<text x="412" y="115" text-anchor="end" fill="#0b0b0b">typing / control: eglot + async references</text>
+<rect x="420" y="100" width="75.2" height="22" rx="4" fill="#2a78d6"/>
+<text x="501.2" y="115" fill="#52514e">3.8</text>
+<text x="412" y="145" text-anchor="end" fill="#0b0b0b">typing / lsp-mode (plists)</text>
+<rect x="420" y="130" width="143.8" height="22" rx="4" fill="#2a78d6"/>
+<text x="569.8" y="145" fill="#52514e">7.3</text>
+<text x="412" y="175" text-anchor="end" fill="#0b0b0b">typing / lsp-mode + booster</text>
+<rect x="420" y="160" width="151.3" height="22" rx="4" fill="#2a78d6"/>
+<text x="577.3" y="175" fill="#52514e">7.6</text>
+<text x="412" y="205" text-anchor="end" fill="#0b0b0b">navigation / eglot</text>
+<rect x="420" y="190" width="322.8" height="22" rx="4" fill="#2a78d6"/>
+<text x="748.8" y="205" fill="#52514e">16.3</text>
+<text x="412" y="235" text-anchor="end" fill="#0b0b0b">navigation / eglot + booster (I/O)</text>
+<rect x="420" y="220" width="339.2" height="22" rx="4" fill="#2a78d6"/>
+<text x="765.2" y="235" fill="#52514e">17.1</text>
+<text x="412" y="265" text-anchor="end" fill="#0b0b0b">navigation / control: eglot + async references</text>
+<rect x="420" y="250" width="335.4" height="22" rx="4" fill="#2a78d6"/>
+<text x="761.4" y="265" fill="#52514e">16.9</text>
+<text x="412" y="295" text-anchor="end" fill="#0b0b0b">navigation / lsp-mode (plists)</text>
+<rect x="420" y="280" width="310.4" height="22" rx="4" fill="#2a78d6"/>
+<text x="736.4" y="295" fill="#52514e">15.7</text>
+<text x="412" y="325" text-anchor="end" fill="#0b0b0b">navigation / lsp-mode + booster</text>
+<rect x="420" y="310" width="232.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="658.0" y="325" fill="#52514e">11.7</text>
+<text x="412" y="355" text-anchor="end" fill="#0b0b0b">type-during-references / eglot</text>
+<rect x="420" y="340" width="2.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="428.0" y="355" fill="#52514e">0.0</text>
+<text x="412" y="385" text-anchor="end" fill="#0b0b0b">type-during-references / eglot + booster (I/O)</text>
+<rect x="420" y="370" width="2.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="428.0" y="385" fill="#52514e">0.0</text>
+<text x="412" y="415" text-anchor="end" fill="#0b0b0b">type-during-references / control: eglot + async references</text>
+<rect x="420" y="400" width="73.7" height="22" rx="4" fill="#2a78d6"/>
+<text x="499.7" y="415" fill="#52514e">3.7</text>
+<text x="412" y="445" text-anchor="end" fill="#0b0b0b">type-during-references / lsp-mode (plists)</text>
+<rect x="420" y="430" width="2.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="428.0" y="445" fill="#52514e">0.1</text>
+<text x="412" y="475" text-anchor="end" fill="#0b0b0b">type-during-references / lsp-mode + booster</text>
+<rect x="420" y="460" width="2.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="428.0" y="475" fill="#52514e">0.1</text>
+<text x="412" y="505" text-anchor="end" fill="#0b0b0b">type-during-format / eglot</text>
+<rect x="420" y="490" width="30.9" height="22" rx="4" fill="#2a78d6"/>
+<text x="456.9" y="505" fill="#52514e">1.6</text>
+<text x="412" y="535" text-anchor="end" fill="#0b0b0b">type-during-format / eglot + booster (I/O)</text>
+<rect x="420" y="520" width="28.4" height="22" rx="4" fill="#2a78d6"/>
+<text x="454.4" y="535" fill="#52514e">1.4</text>
+<text x="412" y="565" text-anchor="end" fill="#0b0b0b">type-during-format / control: eglot + async references</text>
+<rect x="420" y="550" width="7.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="433.0" y="565" fill="#52514e">0.4</text>
+<text x="412" y="595" text-anchor="end" fill="#0b0b0b">type-during-format / lsp-mode (plists)</text>
+<rect x="420" y="580" width="30.2" height="22" rx="4" fill="#2a78d6"/>
+<text x="456.2" y="595" fill="#52514e">1.5</text>
+<text x="412" y="625" text-anchor="end" fill="#0b0b0b">type-during-format / lsp-mode + booster</text>
+<rect x="420" y="610" width="29.3" height="22" rx="4" fill="#2a78d6"/>
+<text x="455.3" y="625" fill="#52514e">1.5</text>
+<text x="412" y="655" text-anchor="end" fill="#0b0b0b">scroll / eglot</text>
+<rect x="420" y="640" width="347.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="773.0" y="655" fill="#52514e">17.5</text>
+<text x="412" y="685" text-anchor="end" fill="#0b0b0b">scroll / eglot + booster (I/O)</text>
+<rect x="420" y="670" width="360.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="786.0" y="685" fill="#52514e">18.2</text>
+<text x="412" y="715" text-anchor="end" fill="#0b0b0b">scroll / control: eglot + async references</text>
+<rect x="420" y="700" width="353.3" height="22" rx="4" fill="#2a78d6"/>
+<text x="779.3" y="715" fill="#52514e">17.8</text>
+<text x="412" y="745" text-anchor="end" fill="#0b0b0b">scroll / lsp-mode (plists)</text>
+<rect x="420" y="730" width="343.5" height="22" rx="4" fill="#2a78d6"/>
+<text x="769.5" y="745" fill="#52514e">17.4</text>
+<text x="412" y="775" text-anchor="end" fill="#0b0b0b">scroll / lsp-mode + booster</text>
+<rect x="420" y="760" width="341.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="767.0" y="775" fill="#52514e">17.2</text>
+</svg>
