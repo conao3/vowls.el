@@ -44,14 +44,12 @@
    (vowls-bench-type (format ";\nlet c%d = self.views.len() + self.subscriptions.len();\n" i))))
 
 (defun vowls-bench-scene-typing ()
-  "Type four blocks of statements, accepting a completion at each pause."
+  "Type two blocks of statements, accepting a completion at each pause."
   (append
    (list (cons 0.5 (vowls-bench-visit vowls-bench-terminal (regexp-quote vowls-bench-focus-anchor)))
          (cons 0.5 (vowls-bench-key 'return)))
    (vowls-bench--typing-round 1)
-   (vowls-bench--typing-round 2)
-   (vowls-bench--typing-round 3)
-   (vowls-bench--typing-round 4)))
+   (vowls-bench--typing-round 2)))
 
 (defun vowls-bench-scene-navigation ()
   "Jump to a definition and back, list the references of a project function, move by lines."
@@ -86,7 +84,7 @@ One unformatted line is inserted at the top first, so the end of the
 scene can tell whether the formatting was applied."
   (append
    (list (cons 0.5 (vowls-bench-visit vowls-bench-composer))
-         (cons 8.0 (vowls-bench-insert-unformatted "fn  bench_format ( )  {  }" "fn bench_format() {}"))
+         (cons 3.0 (vowls-bench-insert-unformatted "fn  bench_format ( )  {  }" "fn bench_format() {}"))
          (cons 0.0 (vowls-bench-key ?\M->))
          (cons 0.0 (vowls-bench-expect-text "fn bench_typing() { let x = 1 + 2; }"))
          (cons 0.5 (vowls-bench-key 'f5))
@@ -103,11 +101,13 @@ scene can tell whether the formatting was applied."
          (cons 1.0 (vowls-bench-key ?\M-<)))))
 
 (setq vowls-bench-scenes
-      (list (cons "typing" #'vowls-bench-scene-typing)
-            (cons "navigation" #'vowls-bench-scene-navigation)
-            (cons "type-during-references" #'vowls-bench-scene-type-during-references)
-            (cons "type-during-format" #'vowls-bench-scene-type-during-format)
-            (cons "scroll" #'vowls-bench-scene-scroll)))
+      ;; The references scene is last, because the server may go on
+      ;; searching after its client gave up.
+      (list (list "typing" #'vowls-bench-scene-typing "default" "aggressive")
+            (list "navigation" #'vowls-bench-scene-navigation)
+            (list "type-during-format" #'vowls-bench-scene-type-during-format)
+            (list "scroll" #'vowls-bench-scene-scroll)
+            (list "type-during-references" #'vowls-bench-scene-type-during-references)))
 
 (setq vowls-bench-warm-up-function
       (lambda ()

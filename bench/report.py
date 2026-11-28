@@ -18,7 +18,7 @@ CLIENT_LABELS = {
     "lsp-mode-booster": "lsp-mode + booster",
     "vowls": "vowls",
 }
-SCENES = ["typing", "navigation", "type-during-references", "type-during-format", "scroll"]
+SCENES = ["typing", "navigation", "type-during-format", "scroll", "type-during-references"]
 
 SURFACE, TEXT, TEXT2, BLUE = "#fcfcfb", "#0b0b0b", "#52514e", "#2a78d6"
 
@@ -62,28 +62,22 @@ def kept_text(record):
     return kept
 
 
-MAX_LOAD_START, MAX_LOAD_END = 6.0, 12.0
+def complete_rounds(records):
+    """Return the records of the complete rounds, and the rounds left out.
 
-
-def noisy_rounds(records):
-    """Return the rounds with a session that ran while the machine was busy.
-
-    A session counts when the 1-minute load average was at most MAX_LOAD_START
-    when it started and MAX_LOAD_END when it ended.  A round is dropped for
-    every client when one of its sessions does not count.
+    A round is complete when every client finished its session in it.  The
+    time budget can end a run in the middle of a round.
     """
-    bad = set()
+    sessions = collections.defaultdict(set)
+    failed = set()
     for r in records:
-        if r["type"] != "session" or "load_end" not in r:
-            continue
-        start, end = float(r["load"].split()[0]), float(r["load_end"].split()[0])
-        if start > MAX_LOAD_START or end > MAX_LOAD_END:
-            bad.add(r["round"])
-    return bad
-
-
-def drop_noisy(records):
-    bad = noisy_rounds(records)
+        if r["type"] == "session":
+            sessions[r["round"]].add(r["client"])
+            if r["exit"] != 0:
+                failed.add(r["round"])
+    clients = set().union(*sessions.values()) if sessions else set()
+    rounds = {r.get("round") for r in records}
+    bad = {n for n in rounds if n in failed or sessions.get(n) != clients}
     return [r for r in records if r.get("round") not in bad], sorted(bad)
 
 
@@ -112,7 +106,7 @@ def summarize(records):
         elif t == "operation":
             operations[group + (r["name"],)].append(r)
         elif t == "session":
-            sessions[group].append(r)
+            sessions[r["client"]].append(r)
         elif t == "stall":
             stalls[group + (r["scene"],)].append(r)
         elif t == "popup":
@@ -125,15 +119,19 @@ def summarize(records):
 def write_report(directory, records):
     keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features = summarize(records)
     env = json.loads((directory / "environment.json").read_text())
-    profiles = sorted({g[0] for g in sessions})
-    clients = [c for c in CLIENT_LABELS if any(g[1] == c for g in sessions)]
+    profiles = sorted({g[0] for g in keys})
+    clients = [c for c in CLIENT_LABELS if c in sessions]
     out = ["# Benchmark report", ""]
     out.append(f"Emacs {env['Emacs']}, {env['Cpu']} ({env['Cores']} threads), target {env['Target']} at `{env['TargetRev'][:7]}`, "
                f"{len({r['round'] for r in records if r['type'] == 'session'})} rounds, display: {env['Display']}, key input: {env.get('KeyInput', 'unread')}, date {env['Date']}, vowls.el at `{env.get('VowlsRev', 'unknown')}`.")
     out.append("")
+    out.append("Load average (1 minute) at the start and the end of the sessions: "
+               + ", ".join(f"{s['load'].split()[0]} to {s.get('load_end', '-').split()[0]} ({c}, round {s['round']})"
+                           for c, ss in sessions.items() for s in ss) + ".")
+    out.append("")
     failed = [(g, s) for g, ss in sessions.items() for s in ss if s["exit"] != 0]
     if failed:
-        out.append("Sessions that did not finish: " + ", ".join(f"{g[1]}/{g[0]}/round {s['round']} (exit {s['exit']})" for g, s in failed))
+        out.append("Sessions that did not finish: " + ", ".join(f"{g}/round {s['round']} (exit {s['exit']})" for g, s in failed))
         out.append("")
     for profile in profiles:
         out.append(f"## Corfu profile: {profile}")
@@ -281,7 +279,7 @@ def summary_chart(path, title, groups):
 def write_summary(directory, records):
     """Write summary.md and summary-<profile>.svg: p99 of the main scenes for the main clients."""
     keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features = summarize(records)
-    profiles = sorted({g[0] for g in sessions})
+    profiles = sorted({g[0] for g in keys})
     out = ["Key latency p99 in ms (lower is better), main-thread stall max in ms, and what each client did.", ""]
     for profile in profiles:
         out.append(f"corfu profile `{profile}`:")
@@ -329,9 +327,9 @@ def write_summary(directory, records):
 
 if __name__ == "__main__":
     directory = pathlib.Path(sys.argv[1])
-    records, dropped = drop_noisy(load(directory))
+    records, dropped = complete_rounds(load(directory))
     write_report(directory, records)
     write_summary(directory, records)
     if dropped:
-        print(json.dumps({"RoundsDroppedForLoad": dropped}))
+        print(json.dumps({"IncompleteRoundsLeftOut": dropped}))
     print(json.dumps({"Report": str(directory / "report.md")}))

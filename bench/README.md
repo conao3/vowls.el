@@ -6,9 +6,15 @@ It is the yardstick for vowls.el: vowls aims to keep every key fast while
 returning the same results as Eglot and lsp-mode.
 
 ```sh
-nix run .#bench -- session run --clients none eglot eglot-booster-io control-async lsp-mode lsp-mode-booster vowls --rounds 5
+nix run .#bench -- session run
 nix run .#bench -- report create --input-dir bench/results/<run>
 ```
+
+A run takes at most 30 minutes (`--time-budget 1800`): by default two
+rounds of `none`, `eglot`, `lsp-mode` and `vowls`.  Choose other clients
+with `--clients`.  When the budget ends inside a round, `report create`
+leaves that round out.  Building the Emacs of the flake and the proc
+macros of the target the first time is not counted.
 
 `session run` prints one JSON line per session and writes
 `records.jsonl` and `environment.json` into the output directory (default
@@ -49,7 +55,7 @@ Every key record also checks that the key Emacs read
 
 | Scene | What happens |
 |---|---|
-| `typing` | Type four blocks of statements inside a method (about 540 keys), pausing at `cx.no`, `window.fo` and `Ar` and accepting the completion with RET. |
+| `typing` | Type two blocks of statements inside a method (about 270 keys), pausing at `cx.no`, `window.fo` and `Ar` and accepting the completion with RET. |
 | `navigation` | Go to a definition and back, list the references of a project function, move down 20 lines. |
 | `type-during-references` | List the references of std's `HashMap::get` (280 results, about 26 s in rust-analyzer) and keep typing 40 keys without waiting. |
 | `type-during-format` | Format a 3,093 line file and keep typing 38 keys without waiting. |
@@ -72,9 +78,13 @@ enable semantic tokens and inlay hints; lsp-mode enables lens and
 breadcrumb).  The versions and features of each client, and the commit
 of vowls.el, are recorded in the results.
 
-Every session runs with two corfu settings: `default` (`corfu-auto` on,
-the default delay and prefix) and `aggressive` (`corfu-auto-delay` 0,
-`corfu-auto-prefix` 1).
+One session of a client, with one Emacs and one server, replays every
+scene.  The typing scene runs with two corfu settings: `default`
+(`corfu-auto` on, the default delay and prefix) and `aggressive`
+(`corfu-auto-delay` 0, `corfu-auto-prefix` 1).  The other scenes run once,
+with `default` in odd rounds and `aggressive` in even rounds.  The text of
+the first file is put back after each scene.  The references scene is
+last, because a server may go on searching after its client gave up.
 
 ## Fairness
 
@@ -82,24 +92,15 @@ the default delay and prefix) and `aggressive` (`corfu-auto-delay` 0,
   checkout of the target, with the same rust-analyzer.
 - The client order rotates every round.
 - The server is considered ready when the processes under Emacs stay
-  idle (less than 0.25 s of CPU in each of three consecutive 5 s windows),
-  and one completion is run before measuring.
+  idle (less than 0.05 s of CPU in each of five consecutive 1 s windows,
+  after at least 15 s), and one completion is run before measuring.
 - Before each scene, the runner waits until the processes under Emacs
-  are idle again (less than 0.05 s of CPU in each of three consecutive
-  1 s windows, at most 90 s), so work left by the previous scene does
-  not slow the next one.  The stall timer starts after this wait.
-- Before each session, the runner waits until the 1-minute load average
-  is below `--max-load` (default: the number of cores), at most
-  `--load-wait` seconds (default 300).  The load at the start and the
-  end of each session is recorded.
+  are idle again (three consecutive 0.5 s windows, at most 30 s).  The
+  stall timer starts after this wait.
+- The load average at the start and the end of each session is in the
+  report.  Run on a machine that does nothing else.
 - The references window is displayed without being selected, so the keys
   typed while waiting go to the source buffer for every client.
-
-A session counts when the 1-minute load average was at most 6 when it
-started and at most 12 when it ended.  `report create` leaves out every
-round that has a session that does not count, for all clients, and
-prints the rounds it left out.  Pass a long `--load-wait` so the runner
-waits for a calm machine.
 
 ## Display and key input
 

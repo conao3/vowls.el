@@ -22,7 +22,6 @@
 ;; environment:
 ;;
 ;;   VOWLS_BENCH_CLIENT        client file name in bench/clients/ without .el
-;;   VOWLS_BENCH_CORFU         `default' or `aggressive'
 ;;   VOWLS_BENCH_TARGET        checkout of the target project
 ;;   VOWLS_BENCH_SCENES        scene file to load
 ;;   VOWLS_BENCH_OUT           JSON Lines file to append records to
@@ -44,7 +43,7 @@
 
 (defvar vowls-bench-dir (file-name-directory (or load-file-name buffer-file-name)))
 (defvar vowls-bench-client (getenv "VOWLS_BENCH_CLIENT"))
-(defvar vowls-bench-corfu (or (getenv "VOWLS_BENCH_CORFU") "default"))
+(defvar vowls-bench-corfu "default" "Corfu profile in use: `default' or `aggressive'.")
 (defvar vowls-bench-target (file-name-as-directory (getenv "VOWLS_BENCH_TARGET")))
 (defvar vowls-bench-out (getenv "VOWLS_BENCH_OUT"))
 (defvar vowls-bench-round (string-to-number (or (getenv "VOWLS_BENCH_ROUND") "1")))
@@ -55,7 +54,7 @@
   (let ((record (append (list :type (symbol-name type) :client vowls-bench-client
                               :corfu vowls-bench-corfu :round vowls-bench-round
                               :input vowls-bench-input
-                              :scene (or vowls-bench-scene :null))
+                              :scene (or vowls-bench-scene :null) :time (float-time))
                         plist)))
     (write-region (concat (json-serialize record :null-object :null :false-object :false) "\n")
                   nil vowls-bench-out 'append 'silent)))
@@ -75,11 +74,19 @@
 (add-to-list 'auto-mode-alist '("\\.rs\\'" . rust-mode))
 
 (require 'corfu)
-(pcase vowls-bench-corfu
-  ("default" (setq corfu-auto t))
-  ("aggressive" (setq corfu-auto t corfu-auto-delay 0 corfu-auto-prefix 1))
-  (other (error "Unknown corfu profile: %s" other)))
+(require 'corfu-auto)
+(setq corfu-auto t)
+(defvar vowls-bench--corfu-defaults (cons corfu-auto-delay corfu-auto-prefix))
 (global-corfu-mode 1)
+
+(defun vowls-bench-use-corfu (profile)
+  "Switch corfu to PROFILE, `default' or `aggressive'."
+  (setq vowls-bench-corfu profile)
+  (pcase profile
+    ("default" (setq corfu-auto-delay (car vowls-bench--corfu-defaults)
+                     corfu-auto-prefix (cdr vowls-bench--corfu-defaults)))
+    ("aggressive" (setq corfu-auto-delay 0 corfu-auto-prefix 1))
+    (_ (error "Unknown corfu profile: %s" profile))))
 
 ;;; Client
 
@@ -398,10 +405,10 @@ MAX-ELAPSED seconds when MAX-ELAPSED is non-nil."
 
 (defun vowls-bench--wait-ready (then)
   "Call THEN once the server has finished indexing.
-Ready means less than 0.25 s of CPU in each of 3 consecutive 5 s
-windows, after at least 30 s."
+Ready means less than 0.05 s of CPU in each of 5 consecutive 1 s
+windows, after at least 15 s, or at once without a server."
   (vowls-bench--wait-quiet
-   5 3 0.25 30 nil
+   1 5 0.05 (if (equal vowls-bench-client "none") 0 15) 240
    (lambda (elapsed)
      (vowls-bench-record 'ready :elapsed (* 1000 elapsed))
      (funcall then))))
@@ -419,8 +426,8 @@ windows, after at least 30 s."
 (defun vowls-bench--run-steps (steps then)
   "Run STEPS ((SECONDS . FUNCTION) ...) at their scheduled times, then THEN.
 Each time is cumulative from the first step, so a late step does not
-shift the ones after it.  THEN runs 3 s after every injected key has
-finished and the operation in flight has shown its results, or 120 s
+shift the ones after it.  THEN runs 1 s after every injected key has
+finished and the operation in flight has shown its results, or 90 s
 after the last step when the results never come.  Keys that stay
 pending for 15 s while no key finishes and none waits in
 `unread-command-events' are counted as lost."
@@ -431,7 +438,7 @@ pending for 15 s while no key finishes and none waits in
         (run-at-time (- at (float-time)) nil (lambda () (funcall f at)))))
     (run-at-time (+ acc 1.0) nil
                  (lambda ()
-                   (let ((deadline (+ t0 acc 120.0)))
+                   (let ((deadline (+ t0 acc 90.0)))
                      (cl-labels ((check ()
                                    (if (and (or unread-command-events
                                                 vowls-bench--operation
@@ -439,7 +446,7 @@ pending for 15 s while no key finishes and none waits in
                                                      (< (- (float-time) vowls-bench--last-finish) 15)))
                                             (< (float-time) deadline))
                                        (run-at-time 0.5 nil #'check)
-                                     (run-at-time 3.0 nil then))))
+                                     (run-at-time 1.0 nil then))))
                        (check)))))))
 
 (defvar vowls-bench--expected-text nil
@@ -514,7 +521,30 @@ Return :null when EXPECTED is nil and :false when STRING is missing."
       (setq vowls-bench--operation nil))))
 
 (defvar vowls-bench-scenes nil
-  "List of (NAME . STEPS-FUNCTION) defined by the scene file.")
+  "List of (NAME STEPS-FUNCTION PROFILE...) defined by the scene file.
+The scene runs once with each corfu PROFILE, or once with the profile
+of the round when it names none.")
+
+(defun vowls-bench--round-profile ()
+  "Return the corfu profile of scenes that name none, which alternates by round."
+  (if (cl-oddp vowls-bench-round) "default" "aggressive"))
+
+(defun vowls-bench--expand-scenes (scenes)
+  "Return SCENES as a list of (NAME STEPS-FUNCTION PROFILE), one per run."
+  (cl-loop for (name function . profiles) in scenes
+           nconc (cl-loop for p in (or profiles (list (vowls-bench--round-profile)))
+                          collect (list name function p))))
+
+(defun vowls-bench--restore (buffer text)
+  "Put TEXT back into BUFFER, so the next scene starts from the same text."
+  (with-current-buffer buffer
+    (unless (string= text (buffer-substring-no-properties (point-min) (point-max)))
+      (with-temp-buffer
+        (insert text)
+        (let ((source (current-buffer)))
+          (with-current-buffer buffer
+            (replace-buffer-contents source))))
+      (set-buffer-modified-p nil))))
 
 (defun vowls-bench--run-scenes (scenes)
   "Replay SCENES one after another, then quit."
@@ -523,11 +553,16 @@ Return :null when EXPECTED is nil and :false when STRING is missing."
         (dolist (b (buffer-list)) (with-current-buffer b (set-buffer-modified-p nil)))
         (vowls-bench-record 'done)
         (kill-emacs 0))
-    (let ((scene (car scenes)))
+    (let* ((scene (car scenes))
+           (buffer (find-buffer-visiting
+                    (expand-file-name (car vowls-bench-first-file) vowls-bench-target)))
+           (text (with-current-buffer buffer
+                   (buffer-substring-no-properties (point-min) (point-max)))))
+      (vowls-bench-use-corfu (nth 2 scene))
       ;; Let the server finish the work the previous scene left, so that
       ;; it does not slow this scene down.
       (vowls-bench--wait-quiet
-       1 3 0.05 0 90
+       0.5 3 0.05 0 30
        (lambda (elapsed)
          ;; Start the stall timer afresh, so the work done before the
          ;; scene (waiting, the warm-up) is not counted in it.
@@ -541,10 +576,11 @@ Return :null when EXPECTED is nil and :false when STRING is missing."
          (vowls-bench-record 'settle :elapsed (* 1000 elapsed))
          (vowls-bench--profile-start)
          (vowls-bench--run-steps
-          (funcall (cdr scene))
+          (funcall (nth 1 scene))
           (lambda ()
             (vowls-bench--finish-scene)
             (setq vowls-bench-scene nil)
+            (vowls-bench--restore buffer text)
             (vowls-bench--run-scenes (cdr scenes)))))))))
 
 (load (getenv "VOWLS_BENCH_SCENES") nil t)
@@ -570,9 +606,10 @@ Return :null when EXPECTED is nil and :false when STRING is missing."
    (lambda ()
      (when vowls-bench-warm-up-function (funcall vowls-bench-warm-up-function))
      (vowls-bench--run-scenes
-      (if vowls-bench-scene-names
-          (seq-filter (lambda (s) (member (car s) vowls-bench-scene-names)) vowls-bench-scenes)
-        vowls-bench-scenes)))))
+      (vowls-bench--expand-scenes
+       (if vowls-bench-scene-names
+           (seq-filter (lambda (s) (member (car s) vowls-bench-scene-names)) vowls-bench-scenes)
+         vowls-bench-scenes))))))
 
 (run-at-time 1 nil #'vowls-bench-main)
 

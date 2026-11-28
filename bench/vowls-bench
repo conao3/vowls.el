@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # vowls-bench: replay editing sessions with several LSP clients and report responsiveness.
 #
-#   vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
+#   vowls-bench session run [--clients NAME ...] [--rounds N] [--time-budget SECONDS]
 #                           [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
 #                           [--session-timeout SECONDS] [--key-input unread|xdotool] [--first-round N] [--scenes NAME ...]
-#                           [--max-load LOAD] [--load-wait SECONDS]
 #   vowls-bench report create --input-dir DIR
 #   vowls-bench help
 #
@@ -21,16 +20,13 @@ EMACS="${VOWLS_BENCH_EMACS:-emacs}"
 
 usage() {
   cat <<'EOF'
-vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
+vowls-bench session run [--clients NAME ...] [--rounds N] [--time-budget SECONDS]
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
-                        [--first-round N] [--scenes NAME ...]
-                        [--max-load LOAD] [--load-wait SECONDS]
-vowls-bench report create --input-dir DIR
+                        [--first-round N] [--scenes NAME ...]vowls-bench report create --input-dir DIR
 vowls-bench help
 
 Clients:        none eglot eglot-booster-io control-async lsp-mode lsp-mode-booster vowls
-Corfu profiles: default aggressive
 EOF
 }
 
@@ -38,13 +34,11 @@ fail_usage() { echo "{\"Error\":\"$1\"}" >&2; exit 252; }
 event() { printf '%s\n' "$1"; }
 
 session_run() {
-  local clients=(eglot eglot-booster-io lsp-mode lsp-mode-booster)
-  local profiles=(default aggressive)
-  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread first_round=1 scene_names="" max_load="$(nproc)" load_wait=300
+  local clients=(none eglot lsp-mode vowls)
+  local rounds=2 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=600 time_budget=1800 key_input=unread first_round=1 scene_names="" 
   while [ $# -gt 0 ]; do
     case "$1" in
       --clients) shift; clients=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do clients+=("$1"); shift; done ;;
-      --corfu-profiles) shift; profiles=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do profiles+=("$1"); shift; done ;;
       --rounds) rounds="${2:?}"; shift 2 ;;
       --output-dir) output_dir="${2:?}"; shift 2 ;;
       --target-dir) target_dir="${2:?}"; shift 2 ;;
@@ -52,8 +46,7 @@ session_run() {
       --session-timeout) timeout="${2:?}"; shift 2 ;;
       --key-input) key_input="${2:?}"; shift 2 ;;
       --first-round) first_round="${2:?}"; shift 2 ;;
-      --max-load) max_load="${2:?}"; shift 2 ;;
-      --load-wait) load_wait="${2:?}"; shift 2 ;;
+      --time-budget) time_budget="${2:?}"; shift 2 ;;
       --scenes) shift; scene_names=""; while [ $# -gt 0 ] && [[ "$1" != --* ]]; do scene_names="${scene_names:+$scene_names,}$1"; shift; done ;;
       *) fail_usage "unknown parameter: $1" ;;
     esac
@@ -62,9 +55,6 @@ session_run() {
   [ -n "$target_dir" ] || target_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vowls-bench/rust-t3code-gpui"
   for c in "${clients[@]}"; do
     [ -f "$BENCH_DIR/clients/$c.el" ] || fail_usage "unknown client: $c"
-  done
-  for p in "${profiles[@]}"; do
-    case "$p" in default|aggressive) ;; *) fail_usage "unknown corfu profile: $p" ;; esac
   done
   case "$key_input" in unread|xdotool) ;; *) fail_usage "unknown key input: $key_input" ;; esac
 
@@ -101,38 +91,48 @@ session_run() {
   "Display": "$( [ -n "$XVFB_PID" ] && echo Xvfb || echo external )",
   "KeyInput": "$key_input",
   "VowlsRev": "${VOWLS_BENCH_REV:-unknown}",
-  "MaxLoad": $max_load
+  "TimeBudgetSeconds": $time_budget
 }
 EOF
 
-  local r i
+  # The development shell of the target is evaluated once, not per session.
+  local dev_env
+  dev_env="$(mktemp)"
+  nix print-dev-env "$target_dir" > "$dev_env" 2>/dev/null
+
+  local r i c started=$SECONDS
   for r in $(seq "$first_round" $((first_round + rounds - 1))); do
     # Rotate the client order every round so no client always runs first.
     local order=()
     for i in "${!clients[@]}"; do order+=("${clients[$(((i + r - 1) % ${#clients[@]}))]}"); done
-    for p in "${profiles[@]}"; do
-      for c in "${order[@]}"; do
-        local load status=0 waited=0
-        # Wait for other work on the machine to calm down, up to --load-wait seconds.
-        while awk -v max="$max_load" '{ exit !($1 > max) }' /proc/loadavg && [ "$waited" -lt "$load_wait" ]; do
-          sleep 10; waited=$((waited + 10))
-        done
-        load="$(cut -d' ' -f1-3 /proc/loadavg)"
-        event "{\"Event\":\"SessionStarted\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"LoadAverage\":\"$load\"}"
-        timeout "$timeout" nix develop "$target_dir" --command env \
+    for c in "${order[@]}"; do
+      local load status=0 begin=$SECONDS left=$((time_budget - (SECONDS - started)))
+      if [ "$left" -lt 60 ]; then
+        event "{\"Event\":\"TimeBudgetReached\",\"Round\":$r,\"Client\":\"$c\"}"
+        break 2
+      fi
+      load="$(cut -d' ' -f1-3 /proc/loadavg)"
+      event "{\"Event\":\"SessionStarted\",\"Client\":\"$c\",\"Round\":$r,\"LoadAverage\":\"$load\",\"SecondsLeft\":$left}"
+      (
+        set +eu
+        # shellcheck disable=SC1090
+        source "$dev_env" >/dev/null 2>&1
+        exec timeout "$((left < timeout ? left : timeout))" env \
           DISPLAY="$display" \
-          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" VOWLS_BENCH_PROFILE="${VOWLS_BENCH_PROFILE:-}" VOWLS_BENCH_PROFILE_MODE="${VOWLS_BENCH_PROFILE_MODE:-cpu}" VOWLS_BENCH_TRACE_WAITS="${VOWLS_BENCH_TRACE_WAITS:-}" \
+          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" \
+          VOWLS_BENCH_PROFILE="${VOWLS_BENCH_PROFILE:-}" VOWLS_BENCH_PROFILE_MODE="${VOWLS_BENCH_PROFILE_MODE:-cpu}" VOWLS_BENCH_TRACE_WAITS="${VOWLS_BENCH_TRACE_WAITS:-}" \
           VOWLS_BENCH_TARGET="$target_dir" VOWLS_BENCH_OUT="$(realpath "$records")" \
           VOWLS_BENCH_SCENES="$BENCH_DIR/scenes/rust-t3code-gpui.el" \
-          "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1 || status=$?
-        event "{\"Event\":\"SessionFinished\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"ExitStatus\":$status}"
-        printf '{"type":"session","client":"%s","corfu":"%s","round":%s,"exit":%s,"load":"%s","load_end":"%s","load_wait":%s}\n' \
-          "$c" "$p" "$r" "$status" "$load" "$(cut -d' ' -f1-3 /proc/loadavg)" "$waited" >> "$records"
-        git -C "$target_dir" checkout --quiet -- .
-      done
+          "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1
+      ) || status=$?
+      event "{\"Event\":\"SessionFinished\",\"Client\":\"$c\",\"Round\":$r,\"ExitStatus\":$status,\"Seconds\":$((SECONDS - begin))}"
+      printf '{"type":"session","client":"%s","round":%s,"exit":%s,"seconds":%s,"load":"%s","load_end":"%s"}\n' \
+        "$c" "$r" "$status" "$((SECONDS - begin))" "$load" "$(cut -d' ' -f1-3 /proc/loadavg)" >> "$records"
+      git -C "$target_dir" checkout --quiet -- .
     done
   done
-  event "{\"Event\":\"RunFinished\",\"OutputDir\":\"$output_dir\"}"
+  rm -f "$dev_env"
+  event "{\"Event\":\"RunFinished\",\"OutputDir\":\"$output_dir\",\"Seconds\":$((SECONDS - started))}"
 }
 
 report_create() {
