@@ -14,6 +14,7 @@ CONFIG is a JSON object:
   diagnostics       list of diagnostics published after each change
   content_modified  list of methods whose first request fails with ContentModified
   partial           true to send references as partial results
+  watch             true to register a watcher of **/*.txt after initialization
 
 Besides LSP, it answers these requests:
 
@@ -96,8 +97,26 @@ def capabilities():
         "referencesProvider": True,
         "definitionProvider": True,
         "hoverProvider": True,
+        "signatureHelpProvider": {"triggerCharacters": ["("]},
         "documentFormattingProvider": True,
+        "renameProvider": True,
+        "codeActionProvider": True,
+        "executeCommandProvider": {"commands": ["fake.apply"]},
+        "workspaceSymbolProvider": True,
+        "documentSymbolProvider": True,
     }
+
+
+def whole_first_word(uri, text):
+    """Return a text edit replacing the first word of the document URI with TEXT."""
+    doc = DOCS.get(uri, "")
+    word = len(doc) - len(doc.lstrip("abcdefghijklmnopqrstuvwxyz"))
+    return {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": word}},
+            "newText": text}
+
+
+def first_uri():
+    return next(iter(DOCS), None)
 
 
 def answer(message):
@@ -127,6 +146,30 @@ def answer(message):
         return {"contents": {"kind": "plaintext", "value": CONFIG.get("name", "fake") + " hover"}}
     if method == "textDocument/formatting":
         return CONFIG.get("formatting", [])
+    if method == "textDocument/signatureHelp":
+        return {"signatures": [{"label": "f(a, b)", "parameters": [{"label": "a"}, {"label": "b"}]}],
+                "activeSignature": 0, "activeParameter": 1}
+    if method == "textDocument/rename":
+        uri = params["textDocument"]["uri"]
+        return {"changes": {uri: [whole_first_word(uri, params["newName"])]}}
+    if method == "textDocument/codeAction":
+        uri = params["textDocument"]["uri"]
+        return [{"title": "Shout", "kind": "quickfix",
+                 "edit": {"changes": {uri: [whole_first_word(uri, "SHOUT")]}}},
+                {"title": "Apply by command", "command": {"title": "apply", "command": "fake.apply"}}]
+    if method == "workspace/executeCommand":
+        uri = first_uri()
+        send({"jsonrpc": "2.0", "id": "applyEdit-1", "method": "workspace/applyEdit",
+              "params": {"edit": {"changes": {uri: [whole_first_word(uri, "applied")]}}}})
+        return None
+    if method == "workspace/symbol":
+        uri = first_uri()
+        return [{"name": "fred", "kind": 12,
+                 "location": {"uri": uri, "range": {"start": {"line": 1, "character": 0},
+                                                    "end": {"line": 1, "character": 4}}}}]
+    if method == "textDocument/documentSymbol":
+        rng = {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}
+        return [{"name": "fred", "kind": 12, "range": rng, "selectionRange": rng}]
     if method == "fake/text":
         return DOCS.get(params["uri"])
     if method == "fake/log":
@@ -173,6 +216,7 @@ def main():
             return
         method = message.get("method")
         if method is None:
+            LOG.append("response:" + str(message.get("id")))
             continue
         LOG.append(method)
         params = message.get("params") or {}
@@ -180,6 +224,10 @@ def main():
             respond(message, CONFIG.get("delays", {}).get(method, 0))
         elif method == "exit":
             return
+        elif method == "initialized" and CONFIG.get("watch"):
+            send({"jsonrpc": "2.0", "id": "register-1", "method": "client/registerCapability",
+                  "params": {"registrations": [{"id": "watch", "method": "workspace/didChangeWatchedFiles",
+                                                "registerOptions": {"watchers": [{"globPattern": "**/*.txt"}]}}]}})
         elif method == "$/cancelRequest":
             CANCELLED.add(params["id"])
         elif method == "textDocument/didOpen":

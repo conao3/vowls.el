@@ -343,4 +343,101 @@ Return the number of references and whether the source window stayed selected."
               (vowls--lookup 'foo-mode nil))
             '("foolang" ("x")))))
 
+;;; Commands and features
+
+(defun vowls-tests--rename ()
+  "Rename the first word; return the text."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "fred x\n"
+    (vowls-rename "barney")
+    (vowls-tests--wait-until (lambda () (string-prefix-p "barney" (buffer-string))) 5)
+    (buffer-string)))
+
+(defun vowls-tests--code-action (title)
+  "Run the code action whose title starts with TITLE; return the text."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "fred x\n"
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt choices &rest _)
+                 (car (cl-find-if (lambda (c) (string-prefix-p title (car c))) choices)))))
+      (vowls-code-actions (point) (point))
+      (vowls-tests--wait-until (lambda () (not (string-prefix-p "fred" (buffer-string)))) 5))
+    (buffer-string)))
+
+(defun vowls-tests--symbols ()
+  "Return the workspace symbols for `fr' and the imenu index."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\nfred\n"
+    (list (length (xref-backend-apropos 'vowls "fr"))
+          (mapcar #'car (vowls-imenu-create-index)))))
+
+(defun vowls-tests--eldoc ()
+  "Return the hover and the signature eldoc shows at point."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "f(a, b)\n"
+    (let (hover signature)
+      (vowls-eldoc-hover (lambda (s &rest _) (setq hover s)))
+      (vowls-eldoc-signature (lambda (s &rest _) (setq signature s)))
+      (vowls-tests--wait-until (lambda () (and hover signature)) 5)
+      (list hover (substring-no-properties signature)
+            (and (memq 'eldoc-highlight-function-argument
+                       (ensure-list (get-text-property 5 'face signature)))
+                 t)))))
+
+(defun vowls-tests--format-on-save (late)
+  "Save with `vowls-format-on-save'; when LATE, edit after the formatting was computed.
+Return the saved file and whether the buffer is unmodified."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :formatting (vector (vowls-tests--edit '(0 . 2) '(0 . 4) " "))))
+      "fn  x()\n"
+    (setq-local vowls-format-on-save t)
+    (vowls--prepare-save-format)
+    (vowls-tests--wait-until (lambda () vowls--save-format) 5)
+    (goto-char (point-max))
+    (insert (if late "y\n" ""))
+    (set-buffer-modified-p t)
+    (save-buffer)
+    (let ((saved (lambda () (with-temp-buffer (insert-file-contents file) (buffer-string)))))
+      (vowls-tests--wait-until (lambda () (string-prefix-p "fn x" (funcall saved))) 5)
+      (list (funcall saved) (not (buffer-modified-p))))))
+
+(defun vowls-tests--slow-definition ()
+  "Ask for a definition slower than `vowls-xref-wait'.
+Return the error message and how many results were shown later."
+  (let ((shown nil) (message nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :delays '(:textDocument/definition 0.8)
+                                    :references (vector (vowls-tests--location 0))))
+        "fred\n"
+      (cl-letf (((symbol-function 'xref-show-xrefs)
+                 (lambda (fetcher _display) (setq shown (length (funcall fetcher))))))
+        (let ((vowls-xref-wait 0.2))
+          (condition-case err
+              (xref-backend-definitions 'vowls (xref-backend-identifier-at-point 'vowls))
+            (user-error (setq message (error-message-string err)))))
+        (vowls-tests--wait-until (lambda () shown) 5)))
+    (list (and message (string-match-p "Still searching" message) t) shown)))
+
+(defun vowls-tests--file-watch ()
+  "Return whether the server's file watcher is registered and reports a new file."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :watch t)) "x\n"
+    (let ((server (car vowls--servers)))
+      (vowls-tests--wait-until (lambda () (gethash (cons server "watch") vowls--file-watches)) 5)
+      (list (and (gethash (cons server "watch") vowls--file-watches) t)
+            (progn
+              (vowls--file-changed server (list nil 'created (expand-file-name "new.txt" default-directory))
+                                   (list (vowls--glob-regexp "**/*.txt")))
+              (and (seq-contains-p (plist-get (vowls-tests--log server) :methods)
+                                   "workspace/didChangeWatchedFiles")
+                   t))))))
+
+(cort-deftest vowls/commands
+  '((:equal (vowls-tests--rename) "barney x\n")
+    (:equal (vowls-tests--code-action "Shout") "SHOUT x\n")
+    ;; The server answers the command with workspace/applyEdit.
+    (:equal (vowls-tests--code-action "Apply by command") "applied x\n")
+    (:equal (vowls-tests--symbols) '(1 ("fred")))
+    (:equal (vowls-tests--eldoc) '("fake hover" "f(a, b)" t))
+    (:equal (vowls-tests--format-on-save nil) '("fn x()\n" t))
+    (:equal (vowls-tests--format-on-save t) '("fn x()\ny\n" t))
+    (:equal (vowls-tests--slow-definition) '(t 1))
+    (:equal (vowls-tests--file-watch) '(t t))
+    (:eq (and (string-match-p (vowls--glob-regexp "**/*.{rs,toml}") "/a/b/Cargo.toml") t) t)))
+
 ;;; vowls-tests.el ends here

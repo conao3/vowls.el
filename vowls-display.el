@@ -527,7 +527,7 @@ Directories are added a few at a time from timers."
 (defun vowls--add-watches (server key dirs regexps)
   "Watch DIRS for SERVER under KEY in chunks, notifying changes matching REGEXPS."
   (let ((chunk (seq-take dirs 50)) (rest (seq-drop dirs 50)))
-    (when (and (vowls-server-live-p server) (gethash key vowls--file-watches 'gone)
+    (when (and (vowls-server-live-p server)
                (not (eq (gethash key vowls--file-watches 'gone) 'gone)))
       (dolist (dir chunk)
         (if (>= (vowls--watch-count) vowls-max-file-watches)
