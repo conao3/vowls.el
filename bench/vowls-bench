@@ -3,7 +3,7 @@
 #
 #   vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
 #                           [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
-#                           [--session-timeout SECONDS]
+#                           [--session-timeout SECONDS] [--key-input unread|xdotool] [--first-round N]
 #   vowls-bench report create --input-dir DIR
 #   vowls-bench help
 #
@@ -23,6 +23,7 @@ usage() {
 vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
+                        [--first-round N]
 vowls-bench report create --input-dir DIR
 vowls-bench help
 
@@ -37,7 +38,7 @@ event() { printf '%s\n' "$1"; }
 session_run() {
   local clients=(eglot eglot-booster-io lsp-mode lsp-mode-booster)
   local profiles=(default aggressive)
-  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread
+  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread first_round=1
   while [ $# -gt 0 ]; do
     case "$1" in
       --clients) shift; clients=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do clients+=("$1"); shift; done ;;
@@ -48,6 +49,7 @@ session_run() {
       --display) display="${2:?}"; shift 2 ;;
       --session-timeout) timeout="${2:?}"; shift 2 ;;
       --key-input) key_input="${2:?}"; shift 2 ;;
+      --first-round) first_round="${2:?}"; shift 2 ;;
       *) fail_usage "unknown parameter: $1" ;;
     esac
   done
@@ -83,7 +85,7 @@ session_run() {
 
   mkdir -p "$output_dir"
   local records="$output_dir/records.jsonl"
-  cat > "$output_dir/environment.json" <<EOF
+  [ -f "$output_dir/environment.json" ] || cat > "$output_dir/environment.json" <<EOF
 {
   "Date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "Cpu": "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')",
@@ -92,13 +94,12 @@ session_run() {
   "Target": "$TARGET_URL",
   "TargetRev": "$TARGET_REV",
   "Display": "$( [ -n "$XVFB_PID" ] && echo Xvfb || echo external )",
-  "Rounds": $rounds,
   "KeyInput": "$key_input"
 }
 EOF
 
   local r i
-  for r in $(seq 1 "$rounds"); do
+  for r in $(seq "$first_round" $((first_round + rounds - 1))); do
     # Rotate the client order every round so no client always runs first.
     local order=()
     for i in "${!clients[@]}"; do order+=("${clients[$(((i + r - 1) % ${#clients[@]}))]}"); done
