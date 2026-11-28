@@ -50,6 +50,7 @@ def summarize(records):
     operations = collections.defaultdict(list)
     sessions = collections.defaultdict(list)
     stalls = collections.defaultdict(list)
+    popup_records = collections.defaultdict(list)
     features = {}
     for r in records:
         t = r["type"]
@@ -68,13 +69,15 @@ def summarize(records):
             sessions[group].append(r)
         elif t == "stall":
             stalls[group + (r["scene"],)].append(r)
+        elif t == "popup":
+            popup_records[group].append(r)
         elif t == "start":
             features[r["client"]] = r.get("features")
-    return keys, mismatches, errors, scene_ends, operations, sessions, stalls, features
+    return keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features
 
 
 def write_report(directory, records):
-    keys, mismatches, errors, scene_ends, operations, sessions, stalls, features = summarize(records)
+    keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features = summarize(records)
     env = json.loads((directory / "environment.json").read_text())
     profiles = sorted({g[0] for g in sessions})
     clients = [c for c in CLIENT_LABELS if any(g[1] == c for g in sessions)]
@@ -139,6 +142,22 @@ def write_report(directory, records):
                 out.append(f"| {scene} | {CLIENT_LABELS[client]} | {len(long)} | {fmt(max(x['ms'] for x in long))} "
                            f"| {', '.join(f'`{c}` ×{n}' for c, n in common)} |")
         out.append("")
+        rounds = max(1, len({r["round"] for r in records if r["type"] == "session"}))
+        places = {c: popup_records.get((profile, c), []) for c in clients}
+        if any(places.values()):
+            out.append("Completion popups in the typing scene, per round: how many opened, at how many places "
+                       "(the text of the line up to point), and the median time from the last key.")
+            out.append("")
+            out.append("| client | popups | places | median ms |")
+            out.append("|---|---|---|---|")
+            for c in clients:
+                ps = [x for x in places[c] if x.get("scene") == "typing"]
+                if not ps:
+                    continue
+                out.append(f"| {CLIENT_LABELS[c]} | {len(ps) / rounds:.1f} | "
+                           f"{len({(x['round'], x['line'].strip()) for x in ps}) / rounds:.1f} | "
+                           f"{fmt(statistics.median(x['ms'] for x in ps))} |")
+            out.append("")
         errs = [(g, n) for g, n in errors.items() if g[0] == profile]
         if errs:
             out.append("Commands that signaled an error: " + ", ".join(f"{CLIENT_LABELS[g[1]]} {g[2]} `{g[3]}` ×{n}" for g, n in errs))

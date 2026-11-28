@@ -6,7 +6,7 @@ It is the yardstick for vowls.el: vowls aims to keep every key fast while
 returning the same results as Eglot and lsp-mode.
 
 ```sh
-nix run .#bench -- session run --clients eglot eglot-booster-io lsp-mode lsp-mode-booster --rounds 5
+nix run .#bench -- session run --clients none eglot eglot-booster-io control-async lsp-mode lsp-mode-booster vowls --rounds 5
 nix run .#bench -- report create --input-dir bench/results/<run>
 ```
 
@@ -28,13 +28,19 @@ and run through the real command loop.
 - **Key latency**: from the scheduled time of a key until its command has
   finished and the frame is redisplayed. When Emacs is busy, the timer
   that injects the key fires late, and that delay counts too.
-- **Main-thread stall**: the delay of a 10 ms repeating timer.
+- **Main-thread stall**: the delay of a 10 ms repeating timer.  Each
+  stall over 50 ms is recorded with its time in the scene and the
+  command that ran last.
+- **Garbage collection**: the number of collections and their time in
+  each scene.
 - **Operation results**: for go-to-definition and find-references, the
   time until the results are shown and how many there are. A client that
   times out or shows nothing is reported as "without results", not as
   fast.
-- **Completion popups**: how many times corfu opened its popup and how
-  long after the last key.
+- **Completion popups**: how many times corfu opened its popup, how
+  long after the last key, and the line it opened on.
+- **Formatting**: the formatting scene inserts one unformatted line at
+  the top first, and records whether it was formatted.
 
 Every key record also checks that the key Emacs read
 (`last-command-event`) is the key that was injected.
@@ -53,15 +59,18 @@ Every key record also checks that the key Emacs read
 
 | Client | Setup |
 |---|---|
+| `none` | No language server: rust-mode and corfu only.  Its latencies are the floor of what the editor costs on the machine. |
 | `eglot` | Eglot with its default settings. |
 | `eglot-booster-io` | Eglot with the events buffer off and emacs-lsp-booster in I/O only mode, as eglot-booster recommends on Emacs 30 and later. |
 | `control-async` | Positive control: Eglot with the events buffer off, where `M-?` sends the references request with `jsonrpc-async-request` and shows the results when they arrive. It shows that the harness tells a client that does not wait from one that does. |
 | `lsp-mode` | lsp-mode byte-compiled with `LSP_USE_PLISTS=true`, as its performance guide recommends. |
 | `lsp-mode-booster` | The same lsp-mode wrapped with emacs-lsp-booster as the booster README describes. |
+| `vowls` | vowls with its default settings, using rust-analyzer from `eglot-server-programs`.  When the bench directory is inside a checkout, the checkout is loaded (byte-compile it with `make build`); otherwise the package of the flake. |
 
-Each client runs with its own defaults otherwise (Eglot enables semantic
-tokens and inlay hints; lsp-mode enables lens and breadcrumb). The
-versions and features of each client are recorded in the results.
+Each client runs with its own defaults otherwise (Eglot and vowls
+enable semantic tokens and inlay hints; lsp-mode enables lens and
+breadcrumb).  The versions and features of each client, and the commit
+of vowls.el, are recorded in the results.
 
 Every session runs with two corfu settings: `default` (`corfu-auto` on,
 the default delay and prefix) and `aggressive` (`corfu-auto-delay` 0,
@@ -75,6 +84,14 @@ the default delay and prefix) and `aggressive` (`corfu-auto-delay` 0,
 - The server is considered ready when the processes under Emacs stay
   idle (less than 0.25 s of CPU in each of three consecutive 5 s windows),
   and one completion is run before measuring.
+- Before each scene, the runner waits until the processes under Emacs
+  are idle again (less than 0.05 s of CPU in each of three consecutive
+  1 s windows, at most 90 s), so work left by the previous scene does
+  not slow the next one.  The stall timer starts after this wait.
+- Before each session, the runner waits until the 1-minute load average
+  is below `--max-load` (default: the number of cores), at most
+  `--load-wait` seconds (default 300).  The load at the start and the
+  end of each session is recorded.
 - The references window is displayed without being selected, so the keys
   typed while waiting go to the source buffer for every client.
 
@@ -92,3 +109,17 @@ same popups (8), the same wait while the std references were pending
 (26 to 28 s) and the same tail while formatting (p99 0.6 s). The
 xdotool medians were 10 to 15 ms higher, the cost of spawning xdotool
 for each key, so the runs use `unread-command-events`.
+
+## Finding causes
+
+- `VOWLS_BENCH_PROFILE=<dir>` writes a CPU profile of each scene to
+  `<dir>/<client>-<corfu>-<round>-<scene>.txt`: the hot functions with
+  their callers, then the call tree.  With
+  `VOWLS_BENCH_PROFILE_MODE=mem` it profiles allocations instead.
+- `VOWLS_BENCH_TRACE_WAITS=1` records every call of
+  `process-send-string`, `accept-process-output`, `sit-for` and
+  `sleep-for` that takes over 10 ms, with its callers.  A key that is
+  slow while the stall timer keeps running waits in one of these, for
+  example a write to a server whose input pipe is full.
+- `VOWLS_BENCH_DIR=$PWD/bench` runs the harness of the checkout instead
+  of the copy in the flake.
