@@ -27,15 +27,61 @@
             version = "0.0.1";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
-              filter = path: _: baseNameOf path != "test";
+              filter =
+                path: _:
+                !(builtins.elem (baseNameOf path) [
+                  "test"
+                  "bench"
+                ]);
             };
           };
           emacsWithPackage = emacs.pkgs.withPackages (_: [ pkg ]);
+          # The Emacs the benchmark runs: eglot and lsp-mode from nixpkgs (their versions
+          # are recorded in the results), lsp-mode byte-compiled with plists as its
+          # performance guide recommends.
+          benchEmacs = emacs.pkgs.withPackages (
+            epkgs: with epkgs; [
+              corfu
+              rust-mode
+              eglot
+              eglot-booster
+              (lsp-mode.overrideAttrs (old: {
+                env = (old.env or { }) // {
+                  LSP_USE_PLISTS = "true";
+                };
+              }))
+              pkg
+            ]
+          );
+          bench = pkgs.writeShellApplication {
+            name = "vowls-bench";
+            runtimeInputs = [
+              pkgs.git
+              pkgs.xvfb
+              pkgs.openbox
+              pkgs.python3
+              pkgs.emacs-lsp-booster
+              pkgs.coreutils
+              pkgs.gnugrep
+              pkgs.xdotool
+            ];
+            text = ''
+              export VOWLS_BENCH_EMACS=${benchEmacs}/bin/emacs
+              export VOWLS_BENCH_DIR="''${VOWLS_BENCH_DIR:-${./bench}}"
+              exec bash ${./bench/vowls-bench} "$@"
+            '';
+          };
         in
         {
           packages.default = pkgs.writeShellApplication {
             name = "vowls";
             text = ''exec ${emacsWithPackage}/bin/emacs -Q --eval "(require 'vowls)" "$@"'';
+          };
+
+          packages.bench = bench;
+          apps.bench = {
+            type = "app";
+            program = "${bench}/bin/vowls-bench";
           };
 
           devShells.default = pkgs.mkShell {

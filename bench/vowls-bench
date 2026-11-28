@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# vowls-bench: replay editing sessions with several LSP clients and report responsiveness.
+#
+#   vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
+#                           [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
+#                           [--session-timeout SECONDS]
+#   vowls-bench report create --input-dir DIR
+#   vowls-bench help
+#
+# Environment: VOWLS_BENCH_EMACS (the Emacs to run), VOWLS_BENCH_DIR (the bench directory).
+set -euo pipefail
+
+TARGET_URL="https://github.com/conao3/rust-t3code-gpui"
+TARGET_REV="d5cfde166d3b47a036a587e88ef74b29ee783747"
+
+XVFB_PID=""
+WM_PID=""
+BENCH_DIR="${VOWLS_BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+EMACS="${VOWLS_BENCH_EMACS:-emacs}"
+
+usage() {
+  cat <<'EOF'
+vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
+                        [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
+                        [--session-timeout SECONDS] [--key-input unread|xdotool]
+vowls-bench report create --input-dir DIR
+vowls-bench help
+
+Clients:        eglot eglot-booster-io control-async lsp-mode lsp-mode-booster (and vowls)
+Corfu profiles: default aggressive
+EOF
+}
+
+fail_usage() { echo "{\"Error\":\"$1\"}" >&2; exit 252; }
+event() { printf '%s\n' "$1"; }
+
+session_run() {
+  local clients=(eglot eglot-booster-io lsp-mode lsp-mode-booster)
+  local profiles=(default aggressive)
+  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --clients) shift; clients=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do clients+=("$1"); shift; done ;;
+      --corfu-profiles) shift; profiles=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do profiles+=("$1"); shift; done ;;
+      --rounds) rounds="${2:?}"; shift 2 ;;
+      --output-dir) output_dir="${2:?}"; shift 2 ;;
+      --target-dir) target_dir="${2:?}"; shift 2 ;;
+      --display) display="${2:?}"; shift 2 ;;
+      --session-timeout) timeout="${2:?}"; shift 2 ;;
+      --key-input) key_input="${2:?}"; shift 2 ;;
+      *) fail_usage "unknown parameter: $1" ;;
+    esac
+  done
+  [ -n "$output_dir" ] || output_dir="bench/results/$(date -u +%Y%m%dT%H%M%SZ)"
+  [ -n "$target_dir" ] || target_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vowls-bench/rust-t3code-gpui"
+  for c in "${clients[@]}"; do
+    [ -f "$BENCH_DIR/clients/$c.el" ] || fail_usage "unknown client: $c"
+  done
+  for p in "${profiles[@]}"; do
+    case "$p" in default|aggressive) ;; *) fail_usage "unknown corfu profile: $p" ;; esac
+  done
+  case "$key_input" in unread|xdotool) ;; *) fail_usage "unknown key input: $key_input" ;; esac
+
+  if [ ! -d "$target_dir/.git" ]; then
+    mkdir -p "$(dirname "$target_dir")"
+    git clone --quiet "$TARGET_URL" "$target_dir"
+  fi
+  git -C "$target_dir" fetch --quiet origin "$TARGET_REV" 2>/dev/null || true
+  git -C "$target_dir" checkout --quiet --detach "$TARGET_REV"
+  git -C "$target_dir" reset --quiet --hard "$TARGET_REV"
+
+  if [ -z "$display" ]; then
+    local n=99
+    while [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ]; do n=$((n + 1)); done
+    display=":$n"
+    Xvfb "$display" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
+    XVFB_PID=$!
+    sleep 1
+    DISPLAY="$display" openbox >/dev/null 2>&1 &
+    WM_PID=$!
+    trap 'kill "$WM_PID" "$XVFB_PID" 2>/dev/null || true' EXIT
+  fi
+
+  mkdir -p "$output_dir"
+  local records="$output_dir/records.jsonl"
+  cat > "$output_dir/environment.json" <<EOF
+{
+  "Date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "Cpu": "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')",
+  "Cores": $(nproc),
+  "Emacs": "$("$EMACS" --batch --eval '(princ emacs-version)' 2>/dev/null)",
+  "Target": "$TARGET_URL",
+  "TargetRev": "$TARGET_REV",
+  "Display": "$( [ -n "$XVFB_PID" ] && echo Xvfb || echo external )",
+  "Rounds": $rounds,
+  "KeyInput": "$key_input"
+}
+EOF
+
+  local r i
+  for r in $(seq 1 "$rounds"); do
+    # Rotate the client order every round so no client always runs first.
+    local order=()
+    for i in "${!clients[@]}"; do order+=("${clients[$(((i + r - 1) % ${#clients[@]}))]}"); done
+    for p in "${profiles[@]}"; do
+      for c in "${order[@]}"; do
+        local load status=0
+        load="$(cut -d' ' -f1-3 /proc/loadavg)"
+        event "{\"Event\":\"SessionStarted\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"LoadAverage\":\"$load\"}"
+        timeout "$timeout" nix develop "$target_dir" --command env \
+          DISPLAY="$display" \
+          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" \
+          VOWLS_BENCH_TARGET="$target_dir" VOWLS_BENCH_OUT="$(realpath "$records")" \
+          VOWLS_BENCH_SCENES="$BENCH_DIR/scenes/rust-t3code-gpui.el" \
+          "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1 || status=$?
+        event "{\"Event\":\"SessionFinished\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"ExitStatus\":$status}"
+        printf '{"type":"session","client":"%s","corfu":"%s","round":%s,"exit":%s,"load":"%s"}\n' \
+          "$c" "$p" "$r" "$status" "$load" >> "$records"
+        git -C "$target_dir" checkout --quiet -- .
+      done
+    done
+  done
+  event "{\"Event\":\"RunFinished\",\"OutputDir\":\"$output_dir\"}"
+}
+
+report_create() {
+  local input_dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --input-dir) input_dir="${2:?}"; shift 2 ;;
+      *) fail_usage "unknown parameter: $1" ;;
+    esac
+  done
+  [ -n "$input_dir" ] || fail_usage "--input-dir is required"
+  python3 -I "$BENCH_DIR/report.py" "$input_dir"
+}
+
+case "${1:-help} ${2:-}" in
+  "session run") shift 2; session_run "$@" ;;
+  "report create") shift 2; report_create "$@" ;;
+  "help "*|"session help"|"report help") usage ;;
+  *) usage >&2; exit 252 ;;
+esac

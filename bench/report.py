@@ -1,0 +1,163 @@
+"""Summarize bench records (records.jsonl) into report.md and SVG charts.
+
+Usage: python3 report.py DIR
+"""
+
+import collections
+import json
+import pathlib
+import statistics
+import sys
+
+CLIENT_LABELS = {
+    "eglot": "eglot",
+    "eglot-booster-io": "eglot + booster (I/O)",
+    "control-async": "control: eglot + async references",
+    "lsp-mode": "lsp-mode (plists)",
+    "lsp-mode-booster": "lsp-mode + booster",
+    "vowls": "vowls",
+}
+SCENES = ["typing", "navigation", "type-during-references", "type-during-format", "scroll"]
+
+SURFACE, TEXT, TEXT2, BLUE = "#fcfcfb", "#0b0b0b", "#52514e", "#2a78d6"
+
+
+def percentile(values, p):
+    if not values:
+        return None
+    v = sorted(values)
+    return v[min(len(v) - 1, int(p * len(v)))]
+
+
+def fmt(x, digits=0):
+    return "-" if x is None else f"{x:,.{digits}f}"
+
+
+def load(directory):
+    records = []
+    for line in (directory / "records.jsonl").read_text().splitlines():
+        if line.strip():
+            records.append(json.loads(line))
+    return records
+
+
+def summarize(records):
+    keys = collections.defaultdict(list)
+    mismatches = collections.Counter()
+    errors = collections.Counter()
+    scene_ends = collections.defaultdict(list)
+    operations = collections.defaultdict(list)
+    sessions = collections.defaultdict(list)
+    features = {}
+    for r in records:
+        t = r["type"]
+        group = (r.get("corfu"), r.get("client"))
+        if t == "key":
+            keys[group + (r["scene"],)].append(r["latency"])
+            if not r["match"]:
+                mismatches[group + (r["scene"],)] += 1
+            if r["error"]:
+                errors[group + (r["scene"], r["command"])] += 1
+        elif t == "scene-end":
+            scene_ends[group + (r["scene"],)].append(r)
+        elif t == "operation":
+            operations[group + (r["name"],)].append(r)
+        elif t == "session":
+            sessions[group].append(r)
+        elif t == "start":
+            features[r["client"]] = r.get("features")
+    return keys, mismatches, errors, scene_ends, operations, sessions, features
+
+
+def write_report(directory, records):
+    keys, mismatches, errors, scene_ends, operations, sessions, features = summarize(records)
+    env = json.loads((directory / "environment.json").read_text())
+    profiles = sorted({g[0] for g in sessions})
+    clients = [c for c in CLIENT_LABELS if any(g[1] == c for g in sessions)]
+    out = ["# Benchmark report", ""]
+    out.append(f"Emacs {env['Emacs']}, {env['Cpu']} ({env['Cores']} threads), target {env['Target']} at `{env['TargetRev'][:7]}`, "
+               f"{env['Rounds']} rounds, display: {env['Display']}, date {env['Date']}.")
+    out.append("")
+    failed = [(g, s) for g, ss in sessions.items() for s in ss if s["exit"] != 0]
+    if failed:
+        out.append("Sessions that did not finish: " + ", ".join(f"{g[1]}/{g[0]}/round {s['round']} (exit {s['exit']})" for g, s in failed))
+        out.append("")
+    for profile in profiles:
+        out.append(f"## Corfu profile: {profile}")
+        out.append("")
+        out.append("Key latency in ms, from the scheduled time of a key until its command has finished and the frame is redisplayed.")
+        out.append("")
+        out.append("| scene | client | keys | p50 | p95 | p99 | max | stall max | popups | key mismatches |")
+        out.append("|---|---|---|---|---|---|---|---|---|---|")
+        for scene in SCENES:
+            for client in clients:
+                lat = keys.get((profile, client, scene), [])
+                ends = scene_ends.get((profile, client, scene), [])
+                if not lat and not ends:
+                    continue
+                stall = max((e["stall-max"] for e in ends), default=None)
+                popups = statistics.mean([e["popups"] for e in ends]) if ends else None
+                out.append(f"| {scene} | {CLIENT_LABELS[client]} | {len(lat)} | {fmt(percentile(lat, .5))} | {fmt(percentile(lat, .95))} "
+                           f"| {fmt(percentile(lat, .99))} | {fmt(max(lat) if lat else None)} | {fmt(stall)} | {fmt(popups, 1)} "
+                           f"| {mismatches.get((profile, client, scene), 0)} |")
+        out.append("")
+        out.append("Operations: time from the key until the results are shown, and the number of results (median over rounds).")
+        out.append("")
+        out.append("| operation | client | results | elapsed ms | rounds without results |")
+        out.append("|---|---|---|---|---|")
+        for name in ["definition", "references-local", "references-std"]:
+            for client in clients:
+                ops = operations.get((profile, client, name), [])
+                if not ops:
+                    continue
+                done = [o for o in ops if o["count"] is not None]
+                counts = sorted({o["count"] for o in done})
+                elapsed = statistics.median([o["elapsed"] for o in done]) if done else None
+                out.append(f"| {name} | {CLIENT_LABELS[client]} | {', '.join(map(str, counts)) or '-'} | {fmt(elapsed)} | {len(ops) - len(done)} |")
+        out.append("")
+        errs = [(g, n) for g, n in errors.items() if g[0] == profile]
+        if errs:
+            out.append("Commands that signaled an error: " + ", ".join(f"{CLIENT_LABELS[g[1]]} {g[2]} `{g[3]}` ×{n}" for g, n in errs))
+            out.append("")
+        chart(directory / f"{profile}-p99.svg",
+              f"Keys per second at the p99 latency (1000 / p99 ms, higher is better), corfu profile {profile}",
+              [(f"{scene} / {CLIENT_LABELS[c]}", 1000 / max(1.0, percentile(keys.get((profile, c, scene), []), .99)))
+               for scene in SCENES for c in clients if keys.get((profile, c, scene))])
+        out.append(f"![Keys per second at the p99 latency, corfu profile {profile} (higher is better)]({profile}-p99.svg)")
+        out.append("")
+    out.append("## Client features")
+    out.append("")
+    for client, f in features.items():
+        out.append(f"- {CLIENT_LABELS.get(client, client)}: `{json.dumps(f)}`")
+    out.append("")
+    (directory / "report.md").write_text("\n".join(out))
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;")
+
+
+def chart(path, title, rows):
+    rows = [(label, v) for label, v in rows if v is not None]
+    if not rows:
+        return
+    label_w, bar_w = 420, 360
+    vmax = max(v for _, v in rows) or 1
+    body = [f'<text x="10" y="22" font-size="15" fill="{TEXT}">{esc(title)}</text>']
+    y = 40
+    for label, v in rows:
+        w = max(2, bar_w * v / vmax)
+        body.append(f'<text x="{label_w - 8}" y="{y + 15}" text-anchor="end" fill="{TEXT}">{esc(label)}</text>')
+        body.append(f'<rect x="{label_w}" y="{y}" width="{w:.1f}" height="22" rx="4" fill="{BLUE}"/>')
+        body.append(f'<text x="{label_w + w + 6:.1f}" y="{y + 15}" fill="{TEXT2}">{v:,.1f}</text>')
+        y += 30
+    width = label_w + bar_w + 90
+    path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y + 10}" viewBox="0 0 {width} {y + 10}" '
+                    f'font-family="sans-serif" font-size="13">\n<rect width="{width}" height="{y + 10}" fill="{SURFACE}"/>\n'
+                    + "\n".join(body) + "\n</svg>\n")
+
+
+if __name__ == "__main__":
+    directory = pathlib.Path(sys.argv[1])
+    write_report(directory, load(directory))
+    print(json.dumps({"Report": str(directory / "report.md")}))
