@@ -10,6 +10,7 @@ import statistics
 import sys
 
 CLIENT_LABELS = {
+    "none": "no LSP (floor)",
     "eglot": "eglot",
     "eglot-booster-io": "eglot + booster (I/O)",
     "control-async": "control: eglot + async references",
@@ -48,6 +49,7 @@ def summarize(records):
     scene_ends = collections.defaultdict(list)
     operations = collections.defaultdict(list)
     sessions = collections.defaultdict(list)
+    stalls = collections.defaultdict(list)
     features = {}
     for r in records:
         t = r["type"]
@@ -64,13 +66,15 @@ def summarize(records):
             operations[group + (r["name"],)].append(r)
         elif t == "session":
             sessions[group].append(r)
+        elif t == "stall":
+            stalls[group + (r["scene"],)].append(r)
         elif t == "start":
             features[r["client"]] = r.get("features")
-    return keys, mismatches, errors, scene_ends, operations, sessions, features
+    return keys, mismatches, errors, scene_ends, operations, sessions, stalls, features
 
 
 def write_report(directory, records):
-    keys, mismatches, errors, scene_ends, operations, sessions, features = summarize(records)
+    keys, mismatches, errors, scene_ends, operations, sessions, stalls, features = summarize(records)
     env = json.loads((directory / "environment.json").read_text())
     profiles = sorted({g[0] for g in sessions})
     clients = [c for c in CLIENT_LABELS if any(g[1] == c for g in sessions)]
@@ -87,8 +91,8 @@ def write_report(directory, records):
         out.append("")
         out.append("Key latency in ms, from the scheduled time of a key until its command has finished and the frame is redisplayed.")
         out.append("")
-        out.append("| scene | client | keys | p50 | p95 | p99 | max | stall max | popups | keys lost | typed text kept | key mismatches |")
-        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        out.append("| scene | client | keys | p50 | p95 | p99 | max | stall max | popups | keys lost | typed text kept | formatted | key mismatches |")
+        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for scene in SCENES:
             for client in clients:
                 lat = keys.get((profile, client, scene), [])
@@ -100,9 +104,11 @@ def write_report(directory, records):
                 lost = sum(e.get("keys-lost", 0) for e in ends)
                 kept = [e.get("typed-text-present") for e in ends if e.get("typed-text-present") is not None]
                 kept_cell = f"{sum(1 for k in kept if k)}/{len(kept)}" if kept else "-"
+                formatted = [e.get("formatted") for e in ends if e.get("formatted") is not None]
+                formatted_cell = f"{sum(1 for k in formatted if k)}/{len(formatted)}" if formatted else "-"
                 out.append(f"| {scene} | {CLIENT_LABELS[client]} | {len(lat)} | {fmt(percentile(lat, .5))} | {fmt(percentile(lat, .95))} "
                            f"| {fmt(percentile(lat, .99))} | {fmt(max(lat) if lat else None)} | {fmt(stall)} | {fmt(popups, 1)} "
-                           f"| {lost} | {kept_cell} | {mismatches.get((profile, client, scene), 0)} |")
+                           f"| {lost} | {kept_cell} | {formatted_cell} | {mismatches.get((profile, client, scene), 0)} |")
         out.append("")
         out.append("Operations: time from the key until the results are shown, and the number of results (median over rounds).")
         out.append("")
@@ -117,6 +123,19 @@ def write_report(directory, records):
                 counts = sorted({o["count"] for o in done})
                 elapsed = statistics.median([o["elapsed"] for o in done]) if done else None
                 out.append(f"| {name} | {CLIENT_LABELS[client]} | {', '.join(map(str, counts)) or '-'} | {fmt(elapsed)} | {len(ops) - len(done)} |")
+        out.append("")
+        out.append("Main-thread stalls over 100 ms: how many, and the command that ran last before the most common ones.")
+        out.append("")
+        out.append("| scene | client | stalls over 100 ms | longest ms | most common last commands |")
+        out.append("|---|---|---|---|---|")
+        for scene in SCENES:
+            for client in clients:
+                long = [x for x in stalls.get((profile, client, scene), []) if x["ms"] > 100]
+                if not long:
+                    continue
+                common = collections.Counter(x["command"] for x in long).most_common(3)
+                out.append(f"| {scene} | {CLIENT_LABELS[client]} | {len(long)} | {fmt(max(x['ms'] for x in long))} "
+                           f"| {', '.join(f'`{c}` ×{n}' for c, n in common)} |")
         out.append("")
         errs = [(g, n) for g, n in errors.items() if g[0] == profile]
         if errs:

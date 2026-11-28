@@ -81,10 +81,12 @@
    (vowls-bench-type "let total = 1 + 2 + 3 + 4 + 5 + 6 + 7;")))
 
 (defun vowls-bench-scene-type-during-format ()
-  "Format a 3,000 line file and keep typing at its end without waiting."
+  "Format a 3,000 line file and keep typing at its end without waiting.
+One unformatted line is inserted at the top first, so the end of the
+scene can tell whether the formatting was applied."
   (append
    (list (cons 0.5 (vowls-bench-visit vowls-bench-composer))
-         (cons 8.0 (vowls-bench-call #'ignore))
+         (cons 8.0 (vowls-bench-insert-unformatted "fn  bench_format ( )  {  }" "fn bench_format() {}"))
          (cons 0.0 (vowls-bench-key ?\M->))
          (cons 0.0 (vowls-bench-expect-text "fn bench_typing() { let x = 1 + 2; }"))
          (cons 0.5 (vowls-bench-key 'f5))

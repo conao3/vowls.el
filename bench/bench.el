@@ -94,10 +94,19 @@
 
 (defvar vowls-bench--tick-last nil)
 (defvar vowls-bench--stalls nil "Delays of the 10 ms timer in seconds.")
+(defvar vowls-bench--scene-start nil "Time the scene being replayed started.")
 (run-with-timer 0 0.01 (lambda ()
                          (let ((now (float-time)))
                            (when vowls-bench--tick-last
-                             (push (- now vowls-bench--tick-last 0.01) vowls-bench--stalls))
+                             (let ((delay (- now vowls-bench--tick-last 0.01)))
+                               (push delay vowls-bench--stalls)
+                               ;; Record each long stall with what ran last, to find its cause.
+                               (when (and vowls-bench-scene (> delay 0.05))
+                                 (vowls-bench-record
+                                  'stall :ms (* 1000 delay)
+                                  :at (* 1000 (- vowls-bench--tick-last vowls-bench--scene-start))
+                                  :command (format "%s" last-command)
+                                  :pending-keys (length vowls-bench--pending)))))
                            (setq vowls-bench--tick-last now))))
 
 ;;; Keys
@@ -225,39 +234,132 @@ ERROR is non-nil when the command signaled."
     (when (string-prefix-p "*xref" (buffer-name (window-buffer w)))
       (delete-window w))))
 
+;;; Profiles
+
+(defvar vowls-bench-profile-dir (let ((dir (getenv "VOWLS_BENCH_PROFILE")))
+                                  (and dir (not (string-empty-p dir)) dir))
+  "Directory to write a CPU profile of each scene to, or nil.")
+
+(defun vowls-bench--profile-start ()
+  "Start the CPU profiler for a scene when profiles are asked for."
+  (when vowls-bench-profile-dir
+    (require 'profiler)
+    (when (profiler-running-p) (profiler-stop))
+    (profiler-reset)
+    (profiler-start 'cpu)))
+
+(defun vowls-bench--profile-entry (entry)
+  "Return a short text for the profiler ENTRY."
+  (if (symbolp entry)
+      (symbol-name entry)
+    (truncate-string-to-width
+     (let ((print-length 4) (print-level 3)) (prin1-to-string entry))
+     120)))
+
+(defun vowls-bench--profile-tree (tree depth-limit)
+  "Insert TREE, a profiler call tree, down to DEPTH-LIMIT."
+  (profiler-calltree-sort tree #'profiler-calltree-count>)
+  (cl-labels ((walk (node depth)
+                (when (and (< depth depth-limit) (>= (profiler-calltree-count node) 5))
+                  (insert (format "%s%6d %s\n" (make-string depth ?\s)
+                                  (profiler-calltree-count node)
+                                  (vowls-bench--profile-entry (profiler-calltree-entry node))))
+                  (dolist (c (profiler-calltree-children node)) (walk c (1+ depth))))))
+    (dolist (c (profiler-calltree-children tree)) (walk c 0))))
+
+(defun vowls-bench--profile-write ()
+  "Write the scene's CPU profile as text: the callers of the hot functions, then the calls."
+  (when (and vowls-bench-profile-dir (profiler-running-p))
+    (profiler-stop)
+    (let ((log profiler-cpu-log)
+          (file (expand-file-name (format "%s-%s-%d-%s.txt" vowls-bench-client vowls-bench-corfu
+                                          vowls-bench-round vowls-bench-scene)
+                                  vowls-bench-profile-dir)))
+      (when log
+        (make-directory vowls-bench-profile-dir t)
+        (with-temp-file file
+          (insert "* Hot functions and their callers (samples of about 1 ms)\n")
+          (vowls-bench--profile-tree (profiler-calltree-build log :reverse t) 8)
+          (insert "\n* Call tree\n")
+          (vowls-bench--profile-tree (profiler-calltree-build log) 40))))))
+
 ;;; Readiness
 
-(defun vowls-bench--wait-ready (then)
-  "Call THEN once the server processes stay idle.
+(defun vowls-bench--descendants ()
+  "Return the PIDs of the descendants of this Emacs.
+On Linux they are read from the children files of /proc, which is
+cheap; elsewhere from the attributes of every process."
+  (if (file-readable-p (format "/proc/%d/task" (emacs-pid)))
+      (let ((result nil) (queue (list (emacs-pid))))
+        (while queue
+          (let ((pid (pop queue)))
+            (dolist (task (ignore-errors (directory-files (format "/proc/%d/task" pid) nil "\\`[0-9]+\\'")))
+              (with-temp-buffer
+                (ignore-errors (insert-file-contents (format "/proc/%d/task/%s/children" pid task)))
+                (dolist (child (split-string (buffer-string)))
+                  (let ((n (string-to-number child)))
+                    (unless (memq n result)
+                      (push n result)
+                      (push n queue))))))))
+        result)
+    (let* ((attrs (mapcar (lambda (pid) (cons pid (process-attributes pid)))
+                          (list-system-processes)))
+           (mine (list (emacs-pid))) (changed t))
+      (while changed
+        (setq changed nil)
+        (dolist (a attrs)
+          (when (and (memq (alist-get 'ppid (cdr a)) mine) (not (memq (car a) mine)))
+            (push (car a) mine)
+            (setq changed t))))
+      (delq (emacs-pid) mine))))
+
+(defun vowls-bench--cpu-time (pid)
+  "Return the CPU seconds PID has used, or nil when it is gone."
+  (if (file-readable-p (format "/proc/%d/stat" pid))
+      (with-temp-buffer
+        (when (ignore-errors (insert-file-contents (format "/proc/%d/stat" pid)) t)
+          (let ((fields (split-string (substring (buffer-string)
+                                                 (1+ (or (cl-position ?\) (buffer-string) :from-end t) 0))))))
+            ;; utime and stime are fields 14 and 15, in clock ticks of 1/100 s.
+            (/ (+ (string-to-number (nth 11 fields)) (string-to-number (nth 12 fields))) 100.0))))
+    (let ((a (process-attributes pid)))
+      (and a (+ (float-time (alist-get 'utime a)) (float-time (alist-get 'stime a)))))))
+
+(defun vowls-bench--wait-quiet (window windows threshold min-elapsed max-elapsed then)
+  "Call THEN with the seconds waited once the server processes stay idle.
 The CPU time of the descendants of this Emacs is summed per process, so
-a child that exits does not lower the total.  Ready means less than
-0.25 s of CPU in each of 3 consecutive 5 s windows, after at least 30 s."
+a child that exits does not lower the total.  Idle means less than
+THRESHOLD seconds of CPU in each of WINDOWS consecutive WINDOW second
+windows, after at least MIN-ELAPSED seconds.  THEN is also called after
+MAX-ELAPSED seconds when MAX-ELAPSED is non-nil."
   (let ((start (float-time)) (seen (make-hash-table)) (quiet 0))
     (cl-labels ((delta ()
-                  (let* ((attrs (mapcar (lambda (pid) (cons pid (process-attributes pid)))
-                                        (list-system-processes)))
-                         (mine (list (emacs-pid))) (changed t) (sum 0.0))
-                    (while changed
-                      (setq changed nil)
-                      (dolist (a attrs)
-                        (when (and (memq (alist-get 'ppid (cdr a)) mine) (not (memq (car a) mine)))
-                          (push (car a) mine)
-                          (setq changed t))))
-                    (dolist (a attrs)
-                      (when (and (memq (car a) mine) (/= (car a) (emacs-pid)))
-                        (let ((cpu (+ (float-time (alist-get 'utime (cdr a)))
-                                      (float-time (alist-get 'stime (cdr a))))))
-                          (setq sum (+ sum (max 0 (- cpu (gethash (car a) seen 0.0)))))
-                          (puthash (car a) cpu seen))))
+                  (let ((sum 0.0))
+                    (dolist (pid (vowls-bench--descendants))
+                      (when-let* ((cpu (vowls-bench--cpu-time pid)))
+                        (setq sum (+ sum (max 0 (- cpu (gethash pid seen 0.0)))))
+                        (puthash pid cpu seen)))
                     sum))
                 (poll ()
-                  (setq quiet (if (< (delta) 0.25) (1+ quiet) 0))
-                  (if (and (> (- (float-time) start) 30) (>= quiet 3))
-                      (progn
-                        (vowls-bench-record 'ready :elapsed (* 1000 (- (float-time) start)))
-                        (funcall then))
-                    (run-at-time 5 nil #'poll))))
-      (poll))))
+                  (setq quiet (if (< (delta) threshold) (1+ quiet) 0))
+                  (let ((elapsed (- (float-time) start)))
+                    (if (or (and (>= elapsed min-elapsed) (>= quiet windows))
+                            (and max-elapsed (>= elapsed max-elapsed)))
+                        (funcall then elapsed)
+                      (run-at-time window nil #'poll)))))
+      ;; The first poll only takes the baseline of the CPU times.
+      (delta)
+      (run-at-time window nil #'poll))))
+
+(defun vowls-bench--wait-ready (then)
+  "Call THEN once the server has finished indexing.
+Ready means less than 0.25 s of CPU in each of 3 consecutive 5 s
+windows, after at least 30 s."
+  (vowls-bench--wait-quiet
+   5 3 0.25 30 nil
+   (lambda (elapsed)
+     (vowls-bench-record 'ready :elapsed (* 1000 elapsed))
+     (funcall then))))
 
 ;;; Scenes
 
@@ -298,13 +400,41 @@ pending for 15 s while no key finishes and none waits in
 (defvar vowls-bench--expected-text nil
   "(BUFFER . STRING) the scene expects to find typed into BUFFER.")
 
+(defvar vowls-bench--expected-format nil
+  "(BUFFER . STRING) the scene expects to find in BUFFER once it is formatted.")
+
 (defun vowls-bench-expect-text (string)
   "Return a step that expects STRING to be typed into the selected window's buffer."
   (lambda (_scheduled)
     (setq vowls-bench--expected-text (cons (window-buffer (selected-window)) string))))
 
+(defun vowls-bench-insert-unformatted (string formatted)
+  "Return a step that inserts STRING at the top of the selected window's buffer.
+FORMATTED is how STRING reads once the buffer is formatted, which the
+end of the scene looks for."
+  (lambda (_scheduled)
+    (with-current-buffer (window-buffer (selected-window))
+      (save-excursion
+        (goto-char (point-min))
+        (insert string "\n"))
+      (setq vowls-bench--expected-format (cons (current-buffer) formatted)))))
+
+(defun vowls-bench--buffer-contains (expected)
+  "Return t if the buffer of EXPECTED, (BUFFER . STRING), contains STRING.
+Return :null when EXPECTED is nil and :false when STRING is missing."
+  (cond ((null expected) :null)
+        ((with-current-buffer (car expected)
+           (save-excursion
+             (goto-char (point-min))
+             (search-forward (cdr expected) nil t)))
+         t)
+        (t :false)))
+
 (defun vowls-bench--finish-scene ()
   "Record the stalls, popups and lost keys of the scene that just ended."
+  (condition-case err
+      (vowls-bench--profile-write)
+    (error (message "vowls-bench: profile not written: %S" err)))
   (vowls-bench-close-xref)
   (let ((stalls vowls-bench--stalls))
     (vowls-bench-record
@@ -315,13 +445,12 @@ pending for 15 s while no key finishes and none waits in
          (with-current-buffer (car vowls-bench--expected-text)
            (buffer-substring-no-properties (max (point-min) (- (point-max) 160)) (point-max)))
        :null)
-     :typed-text-present
-     (if vowls-bench--expected-text
-         (if (with-current-buffer (car vowls-bench--expected-text)
-               (save-excursion
-                 (goto-char (point-min))
-                 (search-forward (cdr vowls-bench--expected-text) nil t)))
-             t :false)
+     :typed-text-present (vowls-bench--buffer-contains vowls-bench--expected-text)
+     :formatted (vowls-bench--buffer-contains vowls-bench--expected-format)
+     :buffer-head
+     (if vowls-bench--expected-format
+         (with-current-buffer (car vowls-bench--expected-format)
+           (buffer-substring-no-properties (point-min) (min (point-max) (+ (point-min) 160))))
        :null)
      :stall-max (* 1000 (apply #'max 0 stalls))
      :stalls-over-50ms (cl-count-if (lambda (x) (> x 0.05)) stalls)
@@ -344,16 +473,27 @@ pending for 15 s while no key finishes and none waits in
         (vowls-bench-record 'done)
         (kill-emacs 0))
     (let ((scene (car scenes)))
-      (setq vowls-bench-scene (car scene)
-            vowls-bench--expected-text nil
-            vowls-bench--stalls nil vowls-bench--popups nil
-            vowls-bench--pending nil vowls-bench--last-key-time nil)
-      (vowls-bench--run-steps
-       (funcall (cdr scene))
-       (lambda ()
-         (vowls-bench--finish-scene)
-         (setq vowls-bench-scene nil)
-         (vowls-bench--run-scenes (cdr scenes)))))))
+      ;; Let the server finish the work the previous scene left, so that
+      ;; it does not slow this scene down.
+      (vowls-bench--wait-quiet
+       1 3 0.05 0 90
+       (lambda (elapsed)
+         ;; Start the stall timer afresh, so the work done before the
+         ;; scene (waiting, the warm-up) is not counted in it.
+         (setq vowls-bench--tick-last nil)
+         (setq vowls-bench-scene (car scene)
+               vowls-bench--scene-start (float-time)
+               vowls-bench--expected-text nil vowls-bench--expected-format nil
+               vowls-bench--stalls nil vowls-bench--popups nil
+               vowls-bench--pending nil vowls-bench--last-key-time nil)
+         (vowls-bench-record 'settle :elapsed (* 1000 elapsed))
+         (vowls-bench--profile-start)
+         (vowls-bench--run-steps
+          (funcall (cdr scene))
+          (lambda ()
+            (vowls-bench--finish-scene)
+            (setq vowls-bench-scene nil)
+            (vowls-bench--run-scenes (cdr scenes)))))))))
 
 (load (getenv "VOWLS_BENCH_SCENES") nil t)
 

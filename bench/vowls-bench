@@ -4,6 +4,7 @@
 #   vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
 #                           [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
 #                           [--session-timeout SECONDS] [--key-input unread|xdotool] [--first-round N] [--scenes NAME ...]
+#                           [--max-load LOAD] [--load-wait SECONDS]
 #   vowls-bench report create --input-dir DIR
 #   vowls-bench help
 #
@@ -24,10 +25,11 @@ vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
                         [--first-round N] [--scenes NAME ...]
+                        [--max-load LOAD] [--load-wait SECONDS]
 vowls-bench report create --input-dir DIR
 vowls-bench help
 
-Clients:        eglot eglot-booster-io control-async lsp-mode lsp-mode-booster (and vowls)
+Clients:        none eglot eglot-booster-io control-async lsp-mode lsp-mode-booster vowls
 Corfu profiles: default aggressive
 EOF
 }
@@ -38,7 +40,7 @@ event() { printf '%s\n' "$1"; }
 session_run() {
   local clients=(eglot eglot-booster-io lsp-mode lsp-mode-booster)
   local profiles=(default aggressive)
-  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread first_round=1 scene_names=""
+  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread first_round=1 scene_names="" max_load="$(nproc)" load_wait=300
   while [ $# -gt 0 ]; do
     case "$1" in
       --clients) shift; clients=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do clients+=("$1"); shift; done ;;
@@ -50,6 +52,8 @@ session_run() {
       --session-timeout) timeout="${2:?}"; shift 2 ;;
       --key-input) key_input="${2:?}"; shift 2 ;;
       --first-round) first_round="${2:?}"; shift 2 ;;
+      --max-load) max_load="${2:?}"; shift 2 ;;
+      --load-wait) load_wait="${2:?}"; shift 2 ;;
       --scenes) shift; scene_names=""; while [ $# -gt 0 ] && [[ "$1" != --* ]]; do scene_names="${scene_names:+$scene_names,}$1"; shift; done ;;
       *) fail_usage "unknown parameter: $1" ;;
     esac
@@ -106,18 +110,22 @@ EOF
     for i in "${!clients[@]}"; do order+=("${clients[$(((i + r - 1) % ${#clients[@]}))]}"); done
     for p in "${profiles[@]}"; do
       for c in "${order[@]}"; do
-        local load status=0
+        local load status=0 waited=0
+        # Wait for other work on the machine to calm down, up to --load-wait seconds.
+        while awk -v max="$max_load" '{ exit !($1 > max) }' /proc/loadavg && [ "$waited" -lt "$load_wait" ]; do
+          sleep 10; waited=$((waited + 10))
+        done
         load="$(cut -d' ' -f1-3 /proc/loadavg)"
         event "{\"Event\":\"SessionStarted\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"LoadAverage\":\"$load\"}"
         timeout "$timeout" nix develop "$target_dir" --command env \
           DISPLAY="$display" \
-          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" \
+          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" VOWLS_BENCH_PROFILE="${VOWLS_BENCH_PROFILE:-}" \
           VOWLS_BENCH_TARGET="$target_dir" VOWLS_BENCH_OUT="$(realpath "$records")" \
           VOWLS_BENCH_SCENES="$BENCH_DIR/scenes/rust-t3code-gpui.el" \
           "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1 || status=$?
         event "{\"Event\":\"SessionFinished\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"ExitStatus\":$status}"
-        printf '{"type":"session","client":"%s","corfu":"%s","round":%s,"exit":%s,"load":"%s"}\n' \
-          "$c" "$p" "$r" "$status" "$load" >> "$records"
+        printf '{"type":"session","client":"%s","corfu":"%s","round":%s,"exit":%s,"load":"%s","load_wait":%s}\n' \
+          "$c" "$p" "$r" "$status" "$load" "$waited" >> "$records"
         git -C "$target_dir" checkout --quiet -- .
       done
     done
