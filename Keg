@@ -1,0 +1,9 @@
+;; Keg
+
+(source gnu melpa)
+
+(package
+ (vowls
+  (recipe . (vowls :fetcher github :repo "conao3/vowls.el"))))
+
+(dev-dependency cort)
