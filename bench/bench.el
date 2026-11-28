@@ -466,12 +466,16 @@ end of the scene looks for."
 
 (defun vowls-bench--buffer-contains (expected)
   "Return t if the buffer of EXPECTED, (BUFFER . STRING), contains STRING.
+Whitespace may differ, so text that a formatter reindented still counts.
 Return :null when EXPECTED is nil and :false when STRING is missing."
   (cond ((null expected) :null)
         ((with-current-buffer (car expected)
            (save-excursion
              (goto-char (point-min))
-             (search-forward (cdr expected) nil t)))
+             (re-search-forward
+              (mapconcat #'regexp-quote (split-string (cdr expected) "[[:space:]]+" t)
+                         "[[:space:]]*")
+              nil t)))
          t)
         (t :false)))
 

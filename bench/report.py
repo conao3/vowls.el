@@ -42,6 +42,26 @@ def load(directory):
     return records
 
 
+EXPECTED_TEXT = {
+    "type-during-references": "let total = 1 + 2 + 3 + 4 + 5 + 6 + 7;",
+    "type-during-format": "fn bench_typing() { let x = 1 + 2; }",
+}
+
+
+def squeeze(text):
+    return "".join(text.split())
+
+
+def kept_text(record):
+    """Return whether the typed text was kept, ignoring whitespace a formatter changed."""
+    kept = record.get("typed-text-present")
+    tail = record.get("buffer-tail")
+    expected = EXPECTED_TEXT.get(record.get("scene"))
+    if kept is False and tail and expected and squeeze(expected) in squeeze(tail):
+        return True
+    return kept
+
+
 def summarize(records):
     keys = collections.defaultdict(list)
     mismatches = collections.Counter()
@@ -62,6 +82,7 @@ def summarize(records):
             if r["error"]:
                 errors[group + (r["scene"], r["command"])] += 1
         elif t == "scene-end":
+            r["typed-text-present"] = kept_text(r)
             scene_ends[group + (r["scene"],)].append(r)
         elif t == "operation":
             operations[group + (r["name"],)].append(r)
