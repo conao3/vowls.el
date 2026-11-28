@@ -340,7 +340,11 @@ Painting starts at the first token of the line of BEG."
   (save-excursion
     (save-restriction
       (widen)
-      (remove-overlays beg end 'vowls-inlay-hint t)
+      ;; `remove-overlays' misses the empty overlays at END, so delete
+      ;; the hints of the region one by one.
+      (dolist (o (overlays-in beg (min (point-max) (1+ end))))
+        (when (and (overlay-get o 'vowls-inlay-hint) (<= beg (overlay-start o) end))
+          (delete-overlay o)))
       (seq-doseq (hint hints)
         (let* ((pos (vowls-lsp-to-pos (plist-get hint :position) server))
                (label (plist-get hint :label))
@@ -597,7 +601,8 @@ Directories are added a few at a time from timers."
   (vowls--eldoc-cancel)
   (vowls-token-cancel (plist-get vowls--semantic :token))
   (vowls-token-cancel vowls--inlay-token)
-  (remove-overlays (point-min) (point-max) 'vowls-inlay-hint t)
+  (dolist (o (overlays-in (point-min) (point-max)))
+    (when (overlay-get o 'vowls-inlay-hint) (delete-overlay o)))
   (setq vowls--semantic nil)
   (font-lock-flush))
 

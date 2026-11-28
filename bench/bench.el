@@ -247,7 +247,7 @@ ERROR is non-nil when the command signaled."
     (require 'profiler)
     (when (profiler-running-p) (profiler-stop))
     (profiler-reset)
-    (profiler-start 'cpu)))
+    (profiler-start (if (equal (getenv "VOWLS_BENCH_PROFILE_MODE") "mem") 'mem 'cpu))))
 
 (defun vowls-bench--profile-entry (entry)
   "Return a short text for the profiler ENTRY."
@@ -261,7 +261,8 @@ ERROR is non-nil when the command signaled."
   "Insert TREE, a profiler call tree, down to DEPTH-LIMIT."
   (profiler-calltree-sort tree #'profiler-calltree-count>)
   (cl-labels ((walk (node depth)
-                (when (and (< depth depth-limit) (>= (profiler-calltree-count node) 5))
+                (when (and (< depth depth-limit)
+                           (>= (profiler-calltree-count node) (if profiler-cpu-log 5 1000000)))
                   (insert (format "%s%6d %s\n" (make-string depth ?\s)
                                   (profiler-calltree-count node)
                                   (vowls-bench--profile-entry (profiler-calltree-entry node))))
@@ -272,14 +273,16 @@ ERROR is non-nil when the command signaled."
   "Write the scene's CPU profile as text: the callers of the hot functions, then the calls."
   (when (and vowls-bench-profile-dir (profiler-running-p))
     (profiler-stop)
-    (let ((log profiler-cpu-log)
+    (let ((log (or profiler-cpu-log profiler-memory-log))
           (file (expand-file-name (format "%s-%s-%d-%s.txt" vowls-bench-client vowls-bench-corfu
                                           vowls-bench-round vowls-bench-scene)
                                   vowls-bench-profile-dir)))
       (when log
         (make-directory vowls-bench-profile-dir t)
         (with-temp-file file
-          (insert "* Hot functions and their callers (samples of about 1 ms)\n")
+          (insert (if profiler-cpu-log
+                      "* Hot functions and their callers (samples of about 1 ms)\n"
+                    "* Functions that allocate and their callers (bytes)\n"))
           (vowls-bench--profile-tree (profiler-calltree-build log :reverse t) 8)
           (insert "\n* Call tree\n")
           (vowls-bench--profile-tree (profiler-calltree-build log) 40))))))
