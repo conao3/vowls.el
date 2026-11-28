@@ -4,8 +4,8 @@
 
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; Version: 0.0.1
-;; Keywords: convenience
-;; Package-Requires: ((emacs "31.1"))
+;; Keywords: tools languages
+;; Package-Requires: ((emacs "31.1") (vow "0.1.0"))
 ;; URL: https://github.com/conao3/vowls.el
 
 ;; This program is free software: you can redistribute it and/or modify
@@ -23,15 +23,214 @@
 
 ;;; Commentary:
 
-;; Non-blocking LSP client for many servers per buffer.
-
+;; vowls is a Language Server Protocol client that attaches several
+;; servers to one buffer and never waits for a server on the main
+;; thread.  Every request returns a vow (see the vow package) and is
+;; cancelled when typing or a newer request makes it useless, so
+;; completion, references, formatting and the rest keep Emacs
+;; responsive however slow the server is.
+;;
+;; Start it with `vowls-ensure' in the hooks of the major modes:
+;;
+;;   (add-hook 'rust-mode-hook #'vowls-ensure)
+;;
+;; The servers come from `vowls-server-programs', which has the format
+;; of `eglot-server-programs' and lists several servers for one mode:
+;;
+;;   (setq vowls-server-programs
+;;         '((python-ts-mode . (("ruff" "server") ("ty" "server")))))
+;;
+;; Modes missing from it use `eglot-server-programs'.
 
 ;;; Code:
 
-(defgroup vowls nil
-  "Non-blocking LSP client for many servers per buffer."
-  :group 'convenience
-  :link '(url-link :tag "Github" "https://github.com/conao3/vowls.el"))
+(require 'cl-lib)
+(require 'vowls-server)
+(require 'vowls-document)
+(require 'vowls-route)
+(require 'vowls-diagnostics)
+(require 'vowls-completion)
+(require 'vowls-xref)
+(require 'vowls-edit)
+(require 'vowls-display)
+
+(defvar eglot-server-programs)
+
+(defcustom vowls-server-programs nil
+  "Servers for each major mode, in the format of `eglot-server-programs'.
+Each element is (MODES . CONTACTS).  MODES is a major mode, a list of
+them, or (MODE :language-id ID).  CONTACTS is one contact, a list of
+contacts, or a function returning either.  A contact is a list of the
+program and its arguments, optionally followed by a plist with
+`:initializationOptions', `:vowls-features' (the features to ask the
+server for) and `:vowls-priority' (larger is asked first for features
+one server answers).  Major modes missing here use
+`eglot-server-programs'."
+  :type '(alist :key-type sexp :value-type sexp)
+  :group 'vowls)
+
+(defcustom vowls-autoshutdown t
+  "Non-nil means shut a server down when its last buffer is killed."
+  :type 'boolean
+  :group 'vowls)
+
+(defvar-keymap vowls-mode-map
+  :doc "Keymap of `vowls-mode'."
+  "<remap> <xref-find-references>" #'vowls-find-references
+  "C-c C-l r" #'vowls-rename
+  "C-c C-l a" #'vowls-code-actions
+  "C-c C-l f" #'vowls-format
+  "C-c C-l s" #'vowls-workspace-symbol
+  "C-c C-l q" #'vowls-shutdown)
+
+
+;;; Finding servers
+
+(defun vowls--mode-matches (key mode)
+  "Return the language id when KEY of a server program entry matches MODE.
+Return t when KEY matches without giving a language id, nil otherwise."
+  (cl-flet ((one (k)
+              (cond ((symbolp k) (and (provided-mode-derived-p mode k) t))
+                    ((and (consp k) (symbolp (car k)) (keywordp (cadr k)))
+                     (and (provided-mode-derived-p mode (car k))
+                          (or (plist-get (cdr k) :language-id) t))))))
+    (if (and (consp key) (not (keywordp (cadr key))))
+        (cl-some #'one key)
+      (one key))))
+
+(defun vowls--contacts (value project)
+  "Return the list of contacts of the server program VALUE for PROJECT."
+  (let ((value (if (functionp value)
+                   (if (= (car (func-arity value)) 0)
+                       (funcall value)
+                     (funcall value nil project))
+                 value)))
+    (cond ((null value) nil)
+          ((stringp (car-safe value)) (list value))
+          ((and (consp value) (consp (car value)) (stringp (caar value))) value)
+          ((and (consp value) (symbolp (car value)) (stringp (cadr value))) (list (cdr value)))
+          (t (user-error "[vowls] Unsupported server program: %S" value)))))
+
+(defun vowls--language-id (mode)
+  "Return the LSP language identifier guessed from MODE."
+  (string-remove-suffix "-mode" (string-remove-suffix "-ts-mode" (symbol-name mode))))
+
+(defun vowls--lookup (mode project)
+  "Return (LANGUAGE-ID . CONTACTS) of the servers for MODE in PROJECT."
+  (cl-loop for programs in (list vowls-server-programs
+                                 (and (boundp 'eglot-server-programs) eglot-server-programs))
+           thereis (cl-loop for (key . value) in programs
+                            for id = (vowls--mode-matches key mode)
+                            when id
+                            return (cons (if (stringp id) id (vowls--language-id mode))
+                                         (vowls--contacts value project)))))
+
+
+;;; The minor mode
+
+(defun vowls--mode-line ()
+  "Return the mode line text of the servers of the current buffer."
+  (concat
+   " vowls["
+   (mapconcat (lambda (server)
+                (let ((name (file-name-nondirectory (car (vowls--command (vowls-server-contact server))))))
+                  (concat name
+                          (pcase (vowls-server-status server)
+                            ('starting ":starting")
+                            ('exited ":exited")
+                            (_ (cond ((vowls-server-progress server)
+                                      (format ":%s" (cdar (vowls-server-progress server))))
+                                     ((vowls-server-busy server) ":busy")
+                                     (t "")))))))
+              vowls--servers ",")
+   "]"))
+
+(define-minor-mode vowls-mode
+  "Minor mode for buffers whose documents vowls keeps in its servers.
+\\{vowls-mode-map}"
+  :lighter (:eval (vowls--mode-line))
+  :keymap vowls-mode-map
+  (if vowls-mode
+      (progn
+        (add-hook 'before-change-functions #'vowls--before-change nil t)
+        (add-hook 'after-change-functions #'vowls--after-change nil t)
+        (add-hook 'after-save-hook #'vowls--did-save nil t)
+        (add-hook 'kill-buffer-hook #'vowls--buffer-killed nil t)
+        (add-hook 'change-major-mode-hook #'vowls--buffer-killed nil t)
+        (vowls--diagnostics-setup)
+        (vowls--completion-setup)
+        (vowls--xref-setup)
+        (vowls--edit-setup)
+        (vowls--display-setup)
+        (flymake-mode 1)
+        (dolist (server vowls--servers) (vowls--did-open server)))
+    (remove-hook 'before-change-functions #'vowls--before-change t)
+    (remove-hook 'after-change-functions #'vowls--after-change t)
+    (remove-hook 'after-save-hook #'vowls--did-save t)
+    (remove-hook 'kill-buffer-hook #'vowls--buffer-killed t)
+    (remove-hook 'change-major-mode-hook #'vowls--buffer-killed t)
+    (vowls--diagnostics-teardown)
+    (vowls--completion-teardown)
+    (vowls--xref-teardown)
+    (vowls--edit-teardown)
+    (vowls--display-teardown)
+    (vowls--did-close)
+    (setq vowls--servers nil vowls--pending-changes nil)))
+
+(defun vowls--buffer-killed ()
+  "Close the document of the current buffer and shut idle servers down."
+  (let ((servers vowls--servers))
+    (when vowls-mode (vowls-mode -1))
+    (when vowls-autoshutdown
+      (dolist (server servers)
+        (unless (cl-some #'buffer-live-p
+                         (delq (current-buffer) (vowls-server-buffers server)))
+          (run-at-time 0 nil #'vowls-server-shutdown server))))))
+
+;;;###autoload
+(defun vowls-ensure ()
+  "Attach the servers of the current major mode to the current buffer.
+Servers are started and initialized in the background, so this
+returns at once."
+  (interactive)
+  (when (and buffer-file-name (not (file-remote-p buffer-file-name)))
+    (let* ((project (or (project-current) (cons 'transient default-directory)))
+           (found (vowls--lookup major-mode project)))
+      (if (null (cdr found))
+          (when (called-interactively-p 'interactive)
+            (user-error "[vowls] No server program for %s" major-mode))
+        (setq vowls--language-id (car found))
+        (let ((servers (vowls--sort-servers
+                        (delq nil (mapcar (lambda (contact)
+                                            (condition-case err
+                                                (vowls-server-start project contact (car found))
+                                              (user-error (message "%s" (error-message-string err)) nil)))
+                                          (cdr found))))))
+          (when servers
+            (setq vowls--servers servers)
+            (if vowls-mode
+                (progn (vowls--diagnostics-setup)
+                       (dolist (s servers) (vowls--did-open s)))
+              (vowls-mode 1))))))))
+
+(defun vowls-shutdown (&optional server)
+  "Shut SERVER down, or the servers of the current buffer."
+  (interactive)
+  (dolist (s (if server (list server) vowls--servers))
+    (dolist (buffer (vowls-server-buffers s))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer (when vowls-mode (vowls-mode -1)))))
+    (vowls-server-shutdown s)))
+
+(defun vowls-reconnect ()
+  "Restart the servers of the current buffer."
+  (interactive)
+  (let ((buffers (cl-loop for s in vowls--servers append (vowls-server-buffers s))))
+    (vowls-shutdown)
+    (run-at-time 0.5 nil
+                 (lambda ()
+                   (dolist (b (delete-dups buffers))
+                     (when (buffer-live-p b) (with-current-buffer b (vowls-ensure))))))))
 
 (provide 'vowls)
 

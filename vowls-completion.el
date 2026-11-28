@@ -1,0 +1,517 @@
+;;; vowls-completion.el --- Completion that never waits for the servers  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/vowls.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; `vowls-completion-at-point' returns at once with the candidates it
+;; already has.  A completion session spans the input that starts at
+;; the same place and grows from the input the session started with.
+;; Within a session the latest answer of each server is filtered
+;; locally, also when the server said it is incomplete, and a new
+;; request is sent only when an answer is incomplete or missing, at
+;; most one per server at a time.  When an answer arrives, the popup is
+;; redrawn: `vowls-completion-refresh-function' calls corfu by default.
+;;
+;; vowls filters and sorts the candidates itself, by a fuzzy score of
+;; the input against each `filterText' and then by `sortText', and the
+;; category `vowls' uses the `vowls-passthrough' completion style so
+;; the UI does not filter them again.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'vowls-route)
+
+(defcustom vowls-completion-wait 0.3
+  "Seconds an explicit completion waits for the first answer.
+Only `completion-at-point' and similar commands wait, and only while
+no input arrives; automatic completion never waits."
+  :type 'number
+  :group 'vowls)
+
+(defcustom vowls-completion-resolve-prefetch 10
+  "Number of the first candidates resolved in advance when an answer arrives."
+  :type 'natnum
+  :group 'vowls)
+
+(defcustom vowls-completion-refresh-function #'vowls-completion-refresh-corfu
+  "Function called in the buffer when new candidates arrive.
+It is called with no arguments and redraws the completion UI."
+  :type 'function
+  :group 'vowls)
+
+(defcustom vowls-completion-explicit-commands
+  '(completion-at-point complete-symbol corfu-complete indent-for-tab-command)
+  "Commands that call the capf explicitly and wait for the first answer."
+  :type '(repeat symbol)
+  :group 'vowls)
+
+(defvar-local vowls--completion-session nil
+  "The completion session of the current buffer.")
+
+(cl-defstruct (vowls--session (:constructor vowls--session-create)
+                              (:copier nil))
+  "Candidates of one completion field."
+  buffer
+  (beg nil :documentation "Marker at the start of the field.")
+  (start-input "" :documentation "Input when the session started.")
+  (answers nil :documentation "Alist of (SERVER . ANSWER) of the latest answers.")
+  (inflight nil :documentation "Alist of (SERVER . TOKEN) of requests in flight.")
+  (generation 0 :documentation "Incremented when the answers change.")
+  (filtered nil :documentation "(GENERATION INPUT . CANDIDATES) of the last filtering.")
+  (resolved (make-hash-table :test #'eq) :documentation "Map items to their resolved items.")
+  (version 0 :documentation "Document version when the session started."))
+
+(cl-defstruct (vowls--answer (:constructor vowls--answer-create)
+                             (:copier nil))
+  "The answer of one server."
+  input incomplete candidates version)
+
+(defconst vowls--completion-kinds
+  [nil text method function constructor field variable class interface module
+       property unit value enum keyword snippet color file reference folder
+       enum-member constant struct event operator type-parameter]
+  "Symbols of the LSP CompletionItemKind values, for `:company-kind'.")
+
+
+;;; Filtering
+
+(defun vowls--fuzzy-regexp (input)
+  "Return a regexp matching strings with the characters of INPUT in order."
+  (mapconcat (lambda (c) (regexp-quote (char-to-string c))) input ".*"))
+
+(defun vowls--fuzzy-score (input string)
+  "Return the score of STRING for INPUT, higher is better, or nil.
+The characters of INPUT must appear in STRING in order, ignoring case."
+  (let ((ilen (length input)) (slen (length string)))
+    (cond
+     ((= ilen 0) 0)
+     ((string-prefix-p input string) (- 1000 slen))
+     ((string-prefix-p input string t) (- 900 slen))
+     (t
+      (let ((i 0) (j 0) (score 0) (prev -2))
+        (while (and (< i ilen) (< j slen))
+          (let ((ic (aref input i)) (sc (aref string j)))
+            (when (= (downcase ic) (downcase sc))
+              (setq score (+ score
+                             (cond ((= j (1+ prev)) 8)
+                                   ((or (= j 0) (memq (aref string (1- j)) '(?_ ?- ?: ?.))
+                                        (and (/= sc (downcase sc))
+                                             (= (aref string (1- j)) (downcase (aref string (1- j))))))
+                                    6)
+                                   (t (- (min 5 (- j prev 1)))))))
+              (setq prev j i (1+ i))))
+          (setq j (1+ j)))
+        (when (= i ilen) (- (+ 500 score) slen)))))))
+
+(defun vowls--session-candidates (session input)
+  "Return the candidates of SESSION filtered and sorted for INPUT."
+  (let ((cache (vowls--session-filtered session))
+        (generation (vowls--session-generation session)))
+    (if (and cache (= (car cache) generation) (equal (cadr cache) input))
+        (cddr cache)
+      (let* ((regexp (and (> (length input) 0) (vowls--fuzzy-regexp input)))
+             (case-fold-search t)
+             (scored nil))
+        (dolist (entry (vowls--session-answers session))
+          (dolist (c (vowls--answer-candidates (cdr entry)))
+            (let ((filter (get-text-property 0 'vowls-filter c)))
+              (when (or (null regexp) (string-match-p regexp filter))
+                (when-let* ((score (vowls--fuzzy-score input filter)))
+                  (push (cons score c) scored))))))
+        (let ((sorted (mapcar #'cdr
+                              (sort scored
+                                    (lambda (a b)
+                                      (or (> (car a) (car b))
+                                          (and (= (car a) (car b))
+                                               (string< (get-text-property 0 'vowls-sort (cdr a))
+                                                        (get-text-property 0 'vowls-sort (cdr b))))))))))
+          (setf (vowls--session-filtered session) (cons generation (cons input sorted)))
+          sorted)))))
+
+(defun vowls--highlight (input)
+  "Return a function that highlights the characters of INPUT in a candidate."
+  (lambda (candidate)
+    (let ((string (copy-sequence candidate))
+          (filter (or (get-text-property 0 'vowls-filter candidate) candidate))
+          (i 0) (j 0))
+      (when (string= filter string)
+        (while (and (< i (length input)) (< j (length string)))
+          (when (= (downcase (aref input i)) (downcase (aref string j)))
+            (add-face-text-property j (1+ j) 'completions-common-part nil string)
+            (setq i (1+ i)))
+          (setq j (1+ j))))
+      string)))
+
+(defun vowls-passthrough-try-completion (_string table pred _point)
+  "Return the common prefix of TABLE with PRED, which vowls already filtered."
+  (let* ((completion-ignore-case t)
+         (try (try-completion "" table pred))
+         (newstr (or (and (stringp try) try) "")))
+    (cons newstr (length newstr))))
+
+(defun vowls-passthrough-all-completions (string table pred point)
+  "Return the candidates of TABLE with PRED as vowls filtered them.
+STRING and POINT give the input, used to highlight the candidates."
+  (let ((completion-ignore-case t))
+    (when (bound-and-true-p completion-lazy-hilit)
+      (setq completion-lazy-hilit-fn (vowls--highlight (substring string 0 point))))
+    (all-completions "" table pred)))
+
+(add-to-list 'completion-styles-alist
+             '(vowls-passthrough vowls-passthrough-try-completion
+                                 vowls-passthrough-all-completions
+                                 "Use the candidates as vowls filtered them."))
+
+(add-to-list 'completion-category-defaults '(vowls (styles vowls-passthrough)))
+
+
+;;; Requests
+
+(defun vowls--completion-bounds ()
+  "Return (BEG . END) of the symbol being completed at point."
+  (save-excursion
+    (let ((end (progn (skip-syntax-forward "w_") (point)))
+          (beg (progn (skip-syntax-backward "w_") (point))))
+      (cons beg end))))
+
+(defun vowls--item-candidate (item server)
+  "Return the candidate string of the LSP completion ITEM from SERVER."
+  (let* ((label (string-trim (plist-get item :label)))
+         (filter (or (plist-get item :filterText) label)))
+    (propertize label
+                'vowls-item item 'vowls-server server
+                'vowls-filter filter
+                'vowls-sort (or (plist-get item :sortText) label))))
+
+(defun vowls--trigger-kind (input server)
+  "Return the CompletionContext for INPUT sent to SERVER."
+  (let* ((triggers (append (vowls-server-capable server :completionProvider :triggerCharacters) nil))
+         (before (and (string-empty-p input) (char-before)
+                      (char-to-string (char-before)))))
+    (if (and before (member before triggers))
+        (list :triggerKind 2 :triggerCharacter before)
+      (list :triggerKind 1))))
+
+(defun vowls--session-input (session)
+  "Return the input of SESSION in its buffer, or nil if point left the field."
+  (let ((beg (vowls--session-beg session)))
+    (when (and (eq (marker-buffer beg) (current-buffer))
+               (<= beg (point)))
+      (let ((input (buffer-substring-no-properties beg (point))))
+        (when (string-match-p "\\`\\(?:\\sw\\|\\s_\\)*\\'" input)
+          input)))))
+
+(defun vowls--session-live-p (session)
+  "Return non-nil if SESSION is the current session of its buffer."
+  (and (buffer-live-p (vowls--session-buffer session))
+       (eq session (buffer-local-value 'vowls--completion-session
+                                       (vowls--session-buffer session)))))
+
+(defun vowls--completion-request (session server input)
+  "Ask SERVER for the candidates of SESSION for INPUT."
+  (let ((token (vowls-token-create))
+        (buffer (current-buffer))
+        (version vowls--version))
+    (setf (alist-get server (vowls--session-inflight session)) token)
+    (vow-then
+     (vowls-request server :textDocument/completion
+                    (append (vowls-position-params server)
+                            (list :context
+                                  (if (assq server (vowls--session-answers session))
+                                      (list :triggerKind 3)
+                                    (vowls--trigger-kind input server))))
+                    :token token)
+     (lambda (result)
+       (when (vowls--session-live-p session)
+         (with-current-buffer buffer
+           (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
+           (let* ((items (if (plist-member result :items) (plist-get result :items) result))
+                  (incomplete (eq (plist-get result :isIncomplete) t)))
+             (setf (alist-get server (vowls--session-answers session))
+                   (vowls--answer-create
+                    :input input :incomplete incomplete :version version
+                    :candidates (mapcar (lambda (item) (vowls--item-candidate item server))
+                                        (append items nil))))
+             (cl-incf (vowls--session-generation session))
+             (vowls--completion-update session)
+             (vowls--completion-prefetch session server)
+             (funcall vowls-completion-refresh-function)))))
+     (lambda (reason)
+       (when (vowls--session-live-p session)
+         (with-current-buffer buffer
+           (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
+           ;; The server dropped the request because the document changed;
+           ;; ask again for the current input.
+           (when (and (vowls-cancelled-p reason)
+                      (not (eq (car-safe reason) 'vowls-cancelled)))
+             (vowls--completion-update session))))))))
+
+(defun vowls--completion-update (session)
+  "Send the requests SESSION needs for the current input."
+  (when-let* ((input (vowls--session-input session)))
+    (dolist (server (vowls-servers-for :completion))
+      (unless (assq server (vowls--session-inflight session))
+        (let ((answer (alist-get server (vowls--session-answers session))))
+          (when (or (null answer)
+                    (and (vowls--answer-incomplete answer)
+                         (not (equal (vowls--answer-input answer) input))))
+            (vowls--completion-request session server input)))))))
+
+(defun vowls--completion-prefetch (session server)
+  "Resolve the first candidates of SESSION from SERVER in advance."
+  (when (and (> vowls-completion-resolve-prefetch 0)
+             (vowls-server-capable server :completionProvider :resolveProvider))
+    (let ((resolved (vowls--session-resolved session))
+          (input (or (vowls--session-input session) "")))
+      (cl-loop for c in (vowls--session-candidates session input)
+               repeat vowls-completion-resolve-prefetch
+               when (eq (get-text-property 0 'vowls-server c) server)
+               do (vowls--completion-resolve c resolved)))))
+
+(defun vowls--completion-resolve (candidate resolved)
+  "Return a vow for the resolved item of CANDIDATE, kept in the RESOLVED table."
+  (let* ((item (get-text-property 0 'vowls-item candidate))
+         (server (get-text-property 0 'vowls-server candidate))
+         (probe (gethash item resolved)))
+    (cond
+     ((vow-p probe) probe)
+     (probe (vow-resolved probe))
+     ((not (vowls-server-capable server :completionProvider :resolveProvider))
+      (vow-resolved item))
+     (t
+      (let ((vow (vow-then (vowls-request server :completionItem/resolve item)
+                           (lambda (r) (puthash item r resolved) r)
+                           (lambda (_) (puthash item item resolved) item))))
+        (puthash item vow resolved)
+        vow)))))
+
+(defun vowls--completion-session-at (beg)
+  "Return the session for the field starting at BEG, starting a new one if needed."
+  (let ((session vowls--completion-session)
+        (input (buffer-substring-no-properties beg (point))))
+    (if (and session
+             (= (vowls--session-beg session) beg)
+             (string-prefix-p (vowls--session-start-input session) input))
+        session
+      (when session (vowls--completion-abandon session))
+      (setq vowls--completion-session
+            (vowls--session-create :buffer (current-buffer)
+                                   :beg (copy-marker beg)
+                                   :start-input input
+                                   :version vowls--version)))))
+
+(defun vowls--completion-abandon (session)
+  "Cancel the requests of SESSION."
+  (dolist (entry (vowls--session-inflight session))
+    (vowls-token-cancel (cdr entry)))
+  (setf (vowls--session-inflight session) nil)
+  (set-marker (vowls--session-beg session) nil))
+
+
+;;; Capf
+
+(defun vowls--completion-table (session)
+  "Return the completion table of SESSION."
+  (lambda (string pred action)
+    (cond
+     ((eq action 'metadata)
+      '(metadata (category . vowls)
+                 (display-sort-function . identity)
+                 (cycle-sort-function . identity)))
+     ((eq (car-safe action) 'boundaries) nil)
+     (t
+      (let ((candidates (vowls--session-candidates
+                         session (or (vowls--session-input session) string))))
+        (complete-with-action action candidates string pred))))))
+
+(defun vowls--completion-annotation (candidate)
+  "Return the annotation of CANDIDATE."
+  (let* ((item (get-text-property 0 'vowls-item candidate))
+         (detail (or (plist-get (plist-get item :labelDetails) :detail)
+                     (plist-get item :detail))))
+    (when (and detail (not (string-empty-p detail)))
+      (concat " " (string-trim (car (split-string detail "\n")))))))
+
+(defun vowls--completion-kind (candidate)
+  "Return the kind of CANDIDATE as a symbol."
+  (when-let* ((kind (plist-get (get-text-property 0 'vowls-item candidate) :kind)))
+    (and (< kind (length vowls--completion-kinds)) (aref vowls--completion-kinds kind))))
+
+(defun vowls--documentation-string (doc)
+  "Return the text of the LSP documentation DOC, a string or MarkupContent."
+  (cond ((stringp doc) doc)
+        ((listp doc) (plist-get doc :value))))
+
+(defun vowls--completion-doc-buffer (session)
+  "Return a function that shows the documentation of a candidate of SESSION."
+  (lambda (candidate)
+    (let* ((item (get-text-property 0 'vowls-item candidate))
+           (probe (gethash item (vowls--session-resolved session)))
+           (resolved (if (and probe (not (vow-p probe))) probe item))
+           (doc (vowls--documentation-string (plist-get resolved :documentation)))
+           (detail (plist-get resolved :detail)))
+      (unless probe
+        (vowls--completion-resolve candidate (vowls--session-resolved session)))
+      (when (or doc detail)
+        (with-current-buffer (get-buffer-create " *vowls doc*")
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (when detail (insert detail "\n\n"))
+            (when doc (insert doc)))
+          (current-buffer))))))
+
+(defun vowls--snippet-to-text (snippet)
+  "Return SNIPPET with its placeholders replaced by their default text."
+  (let ((text snippet))
+    (while (string-match "\\${[0-9]+:\\([^}]*\\)}" text)
+      (setq text (replace-match "\\1" t nil text)))
+    (replace-regexp-in-string "\\$[0-9]+\\|\\${[0-9]+}" "" text)))
+
+(defun vowls--completion-insert (item server start)
+  "Replace the text from START to point with the completion ITEM from SERVER."
+  (let* ((edit (plist-get item :textEdit))
+         (text (or (plist-get edit :newText) (plist-get item :insertText)
+                   (plist-get item :label)))
+         (snippet (eql (plist-get item :insertTextFormat) 2))
+         (beg (if edit
+                  (min start (vowls-lsp-to-pos (plist-get (or (plist-get edit :range)
+                                                              (plist-get edit :insert))
+                                                          :start)
+                                               server))
+                start)))
+    (if (and snippet (fboundp 'yas-expand-snippet))
+        (progn (delete-region beg (point))
+               (funcall 'yas-expand-snippet text))
+      (delete-region beg (point))
+      (insert (if snippet (vowls--snippet-to-text text) text)))))
+
+(defun vowls--completion-exit (session)
+  "Return the exit function of SESSION."
+  (lambda (candidate status)
+    (when (memq status '(finished exact sole))
+      (when-let* ((item (get-text-property 0 'vowls-item candidate))
+                  (server (get-text-property 0 'vowls-server candidate)))
+        (let* ((start (marker-position (vowls--session-beg session)))
+               (probe (gethash item (vowls--session-resolved session)))
+               (resolved (if (and probe (not (vow-p probe))) probe item))
+               (buffer (current-buffer)))
+          (when start
+            (vowls--completion-insert resolved server start))
+          (let ((edits (plist-get resolved :additionalTextEdits)))
+            (cond
+             (edits (vowls-apply-text-edits edits server))
+             ((and (not probe) (not (plist-member item :additionalTextEdits))
+                   (vowls-server-capable server :completionProvider :resolveProvider))
+              ;; Apply the edits that resolving brings when they arrive,
+              ;; moved over the typing since.
+              (let ((version (vowls-snapshot)))
+                (vowls-ignore-cancelled
+                 (vow-then (vowls--completion-resolve candidate (vowls--session-resolved session))
+                           (lambda (r)
+                             (when-let* ((late (plist-get r :additionalTextEdits)))
+                               (when (buffer-live-p buffer)
+                                 (with-current-buffer buffer
+                                   (vowls-apply-text-edits late server version)))))))))))
+          (when-let* ((command (plist-get resolved :command)))
+            (vowls-ignore-cancelled
+             (vowls-request server :workspace/executeCommand
+                            (list :command (plist-get command :command)
+                                  :arguments (plist-get command :arguments))))))
+        (when (vowls--session-live-p session)
+          (vowls--completion-abandon session)
+          (setq vowls--completion-session nil))))))
+
+(defun vowls--completion-has-candidates (session)
+  "Return non-nil if SESSION has an answer from any server."
+  (vowls--session-answers session))
+
+(defun vowls-completion-at-point ()
+  "Return the completion of the symbol at point without waiting.
+The candidates are those the servers already sent for this field;
+missing or incomplete answers are requested and shown when they
+arrive."
+  (when (vowls-servers-for :completion)
+    (pcase-let* ((`(,beg . ,end) (vowls--completion-bounds))
+                 (session (vowls--completion-session-at beg)))
+      (vowls--completion-update session)
+      (when (and (memq this-command vowls-completion-explicit-commands)
+                 (not (vowls--completion-has-candidates session)))
+        (while-no-input
+          (let ((deadline (+ (float-time) vowls-completion-wait)))
+            (while (and (not (vowls--completion-has-candidates session))
+                        (vowls--session-inflight session)
+                        (< (float-time) deadline))
+              (if (bound-and-true-p vow--jobs-head)
+                  (vow--drain)
+                (accept-process-output nil 0.01))))))
+      (list beg end (vowls--completion-table session)
+            :annotation-function #'vowls--completion-annotation
+            :company-kind #'vowls--completion-kind
+            :company-doc-buffer (vowls--completion-doc-buffer session)
+            :company-deprecated
+            (lambda (c)
+              (let ((item (get-text-property 0 'vowls-item c)))
+                (or (eq (plist-get item :deprecated) t)
+                    (seq-contains-p (plist-get item :tags) 1))))
+            :exit-function (vowls--completion-exit session)
+            :exclusive 'no))))
+
+
+;;; Corfu
+
+(defvar corfu--input)
+(defvar corfu-auto)
+(defvar corfu-mode)
+(defvar completion-in-region-mode)
+(declare-function corfu--exhibit "corfu")
+(declare-function corfu-auto--complete-deferred "corfu-auto")
+
+(defun vowls-completion-refresh-corfu ()
+  "Show the candidates that arrived in corfu.
+Redraw the popup when it is open, or start automatic completion when
+`corfu-auto' is on and point is still in the completion field."
+  (let ((session vowls--completion-session))
+    (when (and session
+               (bound-and-true-p corfu-mode)
+               (eq (window-buffer (selected-window)) (current-buffer))
+               (vowls--session-input session))
+      (cond
+       ((and completion-in-region-mode (fboundp 'corfu--exhibit))
+        (setq corfu--input nil)
+        (condition-case nil (corfu--exhibit) (error nil)))
+       ((and (bound-and-true-p corfu-auto) (fboundp 'corfu-auto--complete-deferred)
+             (not (minibufferp)))
+        (condition-case nil (corfu-auto--complete-deferred) (error nil)))))))
+
+(defun vowls--completion-setup ()
+  "Use vowls completion in the current buffer."
+  (add-hook 'completion-at-point-functions #'vowls-completion-at-point nil t))
+
+(defun vowls--completion-teardown ()
+  "Stop using vowls completion in the current buffer."
+  (remove-hook 'completion-at-point-functions #'vowls-completion-at-point t)
+  (when vowls--completion-session
+    (vowls--completion-abandon vowls--completion-session)
+    (setq vowls--completion-session nil)))
+
+(provide 'vowls-completion)
+
+;;; vowls-completion.el ends here

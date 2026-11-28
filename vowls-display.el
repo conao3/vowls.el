@@ -1,0 +1,606 @@
+;;; vowls-display.el --- Eldoc, semantic tokens, inlay hints and more  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/vowls.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Hover and signature help go through the asynchronous callback of
+;; eldoc.  Semantic tokens are kept with an index of the first token of
+;; each line, so painting a region starts at its first line.  Inlay
+;; hints are asked for the visible part of each window.  Document
+;; symbols for imenu are fetched in the background, and imenu shows the
+;; latest ones.  File watches registered by the servers are added a few
+;; directories at a time, up to `vowls-max-file-watches'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'eldoc)
+(require 'imenu)
+(require 'filenotify)
+(require 'vowls-route)
+
+(defcustom vowls-semantic-tokens t
+  "Non-nil means paint the buffers with the semantic tokens of the servers."
+  :type 'boolean
+  :group 'vowls)
+
+(defcustom vowls-inlay-hints t
+  "Non-nil means show the inlay hints of the servers."
+  :type 'boolean
+  :group 'vowls)
+
+(defcustom vowls-display-idle-time 0.3
+  "Seconds of idle time after a change before tokens and hints are asked again."
+  :type 'number
+  :group 'vowls)
+
+(defcustom vowls-max-file-watches 1000
+  "Maximum number of directories watched for the servers."
+  :type 'natnum
+  :group 'vowls)
+
+(defface vowls-inlay-hint '((t :inherit shadow :height 0.9))
+  "Face of inlay hints."
+  :group 'vowls)
+
+(defface vowls-type-hint '((t :inherit vowls-inlay-hint))
+  "Face of type inlay hints."
+  :group 'vowls)
+
+(defface vowls-parameter-hint '((t :inherit vowls-inlay-hint))
+  "Face of parameter inlay hints."
+  :group 'vowls)
+
+(eval-and-compile
+(defconst vowls--semantic-token-types
+  '(("namespace" . font-lock-keyword-face) ("type" . font-lock-type-face)
+    ("class" . font-lock-type-face) ("enum" . font-lock-type-face)
+    ("interface" . font-lock-type-face) ("struct" . font-lock-type-face)
+    ("typeParameter" . font-lock-type-face) ("parameter" . font-lock-variable-name-face)
+    ("variable" . font-lock-variable-name-face) ("property" . font-lock-property-use-face)
+    ("enumMember" . font-lock-constant-face) ("event" . font-lock-variable-name-face)
+    ("function" . font-lock-function-name-face) ("method" . font-lock-function-name-face)
+    ("macro" . font-lock-preprocessor-face) ("keyword" . font-lock-keyword-face)
+    ("modifier" . font-lock-function-name-face) ("comment" . font-lock-comment-face)
+    ("string" . font-lock-string-face) ("number" . font-lock-constant-face)
+    ("regexp" . font-lock-string-face) ("operator" . font-lock-function-name-face)
+    ("decorator" . font-lock-type-face))
+  "Semantic token types and the faces their faces inherit from.")
+
+(defconst vowls--semantic-token-modifiers
+  '(("declaration" . font-lock-function-name-face) ("definition" . font-lock-function-name-face)
+    ("readonly" . font-lock-constant-face) ("static" . font-lock-keyword-face)
+    ("deprecated" . flymake-note) ("abstract" . font-lock-keyword-face)
+    ("async" . font-lock-preprocessor-face) ("modification" . font-lock-function-name-face)
+    ("documentation" . font-lock-doc-face) ("defaultLibrary" . font-lock-builtin-face))
+  "Semantic token modifiers and the faces their faces inherit from."))
+
+(defmacro vowls--define-semantic-faces ()
+  "Define a face for each semantic token type and modifier."
+  `(progn
+     ,@(cl-loop for (name . parent) in (append vowls--semantic-token-types
+                                               vowls--semantic-token-modifiers)
+                collect `(defface ,(intern (format "vowls-semantic-%s" name))
+                           '((t :inherit ,parent))
+                           ,(format "Face of the semantic token `%s'." name)
+                           :group 'vowls))))
+
+(vowls--define-semantic-faces)
+
+(setq vowls-semantic-token-faces
+      (mapcar (lambda (e) (cons (car e) (intern (format "vowls-semantic-%s" (car e)))))
+              vowls--semantic-token-types))
+
+(setq vowls-semantic-token-modifier-faces
+      (mapcar (lambda (e) (cons (car e) (intern (format "vowls-semantic-%s" (car e)))))
+              (cl-remove-if (lambda (e) (member (car e) '("declaration" "definition" "readonly"
+                                                          "static" "abstract" "async"
+                                                          "modification" "documentation")))
+                            vowls--semantic-token-modifiers)))
+
+
+;;; Eldoc
+
+(defvar-local vowls--eldoc-tokens nil
+  "Tokens of the hover and signature requests in flight.")
+
+(defun vowls--markup-string (contents)
+  "Return the text of the LSP hover CONTENTS."
+  (cond ((stringp contents) contents)
+        ((and (listp contents) (plist-member contents :value))
+         (plist-get contents :value))
+        ((vectorp contents)
+         (mapconcat #'vowls--markup-string contents "\n"))
+        ((listp contents) (plist-get contents :value))))
+
+(defun vowls--eldoc-request (feature method params-function render callback)
+  "Ask the servers for FEATURE with METHOD and pass the answers to CALLBACK.
+PARAMS-FUNCTION takes a server and returns the params.  RENDER takes
+an answer and returns a string or nil."
+  (let ((servers (cl-remove-if-not #'vowls-server-ready-p (vowls-servers-for feature)))
+        (buffer (current-buffer))
+        (point (point)))
+    (when servers
+      (let ((token (vowls-token-create)))
+        (push token vowls--eldoc-tokens)
+        (dolist (server servers)
+          (vowls-ignore-cancelled
+           (vow-then (vowls-request server method (funcall params-function server) :token token)
+                     (lambda (answer)
+                       (when (and (buffer-live-p buffer)
+                                  (with-current-buffer buffer (= (point) point)))
+                         (when-let* ((text (and answer (funcall render answer))))
+                           (unless (string-empty-p (string-trim text))
+                             (funcall callback (string-trim text)))))))
+           #'ignore))
+        t))))
+
+(defun vowls-eldoc-hover (callback &rest _)
+  "Show the hover of the symbol at point with eldoc's CALLBACK."
+  (vowls--eldoc-request :hover :textDocument/hover #'vowls-position-params
+                        (lambda (hover) (vowls--markup-string (plist-get hover :contents)))
+                        callback))
+
+(defun vowls--render-signature (help)
+  "Return the text of the LSP signature HELP."
+  (let* ((signatures (plist-get help :signatures))
+         (active (or (plist-get help :activeSignature) 0))
+         (sig (and (> (length signatures) 0) (aref signatures (min active (1- (length signatures)))))))
+    (when sig
+      (let* ((label (copy-sequence (plist-get sig :label)))
+             (params (plist-get sig :parameters))
+             (index (or (plist-get sig :activeParameter) (plist-get help :activeParameter)))
+             (param (and index params (< index (length params)) (aref params index)))
+             (plabel (and param (plist-get param :label))))
+        (cond ((vectorp plabel)
+               (add-face-text-property (min (aref plabel 0) (length label))
+                                       (min (aref plabel 1) (length label))
+                                       'eldoc-highlight-function-argument nil label))
+              ((and (stringp plabel) (string-match (regexp-quote plabel) label))
+               (add-face-text-property (match-beginning 0) (match-end 0)
+                                       'eldoc-highlight-function-argument nil label)))
+        label))))
+
+(defun vowls-eldoc-signature (callback &rest _)
+  "Show the signature of the call at point with eldoc's CALLBACK."
+  (vowls--eldoc-request :signature-help :textDocument/signatureHelp #'vowls-position-params
+                        #'vowls--render-signature callback))
+
+(defun vowls--eldoc-cancel ()
+  "Cancel the eldoc requests when point moves."
+  (mapc #'vowls-token-cancel vowls--eldoc-tokens)
+  (setq vowls--eldoc-tokens nil))
+
+
+;;; Semantic tokens
+
+(defvar-local vowls--semantic nil
+  "Plist of the semantic tokens of the current buffer.
+:server, :version and :data of the latest answer, :lines the index
+of the first token of each line, :result-id, and :token of the
+request in flight.")
+
+(defvar-local vowls--display-timer nil)
+
+(defun vowls--semantic-index (data)
+  "Return (LINES . TOKEN-LINES) for the semantic token DATA.
+TOKEN-LINES holds the zero-based line of each token, and LINES the
+index of the first token on or after each line."
+  (let* ((count (/ (length data) 5))
+         (token-lines (make-vector count 0))
+         (line 0))
+    (dotimes (i count)
+      (setq line (+ line (aref data (* 5 i))))
+      (aset token-lines i line))
+    (let ((lines (make-vector (1+ line) -1)) (next count))
+      (cl-loop for i from (1- count) downto 0
+               do (aset lines (aref token-lines i) i))
+      (cl-loop for l from line downto 0
+               do (if (< (aref lines l) 0) (aset lines l next) (setq next (aref lines l))))
+      (cons lines token-lines))))
+
+(defun vowls--semantic-faces (server type modifiers)
+  "Return the faces of the token TYPE with MODIFIERS for SERVER."
+  (let* ((legend (vowls-server-capable server :semanticTokensProvider :legend))
+         (types (plist-get legend :tokenTypes))
+         (mods (plist-get legend :tokenModifiers))
+         (faces nil))
+    (when (< type (length types))
+      (when-let* ((face (cdr (assoc (aref types type) vowls-semantic-token-faces))))
+        (push face faces)))
+    (dotimes (j (length mods))
+      (when (/= 0 (logand modifiers (ash 1 j)))
+        (when-let* ((face (cdr (assoc (aref mods j) vowls-semantic-token-modifier-faces))))
+          (push face faces))))
+    faces))
+
+(defun vowls--semantic-paint (beg end)
+  "Paint the semantic tokens from BEG to END.
+Painting starts at the first token of the line of BEG."
+  (let* ((state vowls--semantic)
+         (data (plist-get state :data))
+         (server (plist-get state :server))
+         (lines (car (plist-get state :index)))
+         (token-lines (cdr (plist-get state :index)))
+         (cache (plist-get state :faces)))
+    (when (and data lines (eql (plist-get state :version) vowls--version))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (let* ((count (/ (length data) 5))
+                 (first (1- (line-number-at-pos beg t)))
+                 (i (if (< first (length lines)) (aref lines first) count))
+                 (encoding (vowls-server-position-encoding server))
+                 (line 0) (bol (point-min)) (column 0))
+            (when (< i count)
+              (goto-char (point-min))
+              (forward-line (aref token-lines i))
+              (setq line (aref token-lines i) bol (point))
+              (while (and (< i count) (<= bol end))
+                (let* ((j (* 5 i))
+                       (tline (aref token-lines i))
+                       (dc (aref data (1+ j))))
+                  (when (/= tline line)
+                    (goto-char bol)
+                    (forward-line (- tline line))
+                    (setq line tline bol (point)))
+                  (setq column (if (or (= i 0) (> (aref data j) 0)) dc (+ column dc)))
+                  (when (<= bol end)
+                    (goto-char bol)
+                    (vowls--move-to-column column encoding)
+                    (let ((tbeg (point)))
+                      (vowls--move-to-column (aref data (+ j 2)) encoding)
+                      (when (and (< tbeg (point)) (> (point) beg))
+                        (let* ((key (cons (aref data (+ j 3)) (aref data (+ j 4))))
+                               (faces (or (gethash key cache)
+                                          (puthash key (vowls--semantic-faces server (car key) (cdr key))
+                                                   cache))))
+                          (dolist (f faces)
+                            (add-face-text-property (max tbeg beg) (min (point) end) f))))))
+                  (setq i (1+ i)))))))))))
+
+(defun vowls--semantic-font-lock (limit)
+  "Paint the semantic tokens from point to LIMIT, for `font-lock-keywords'."
+  (when vowls--semantic
+    (vowls--semantic-paint (point) limit))
+  nil)
+
+(defun vowls--semantic-apply-delta (data edits)
+  "Return DATA with the semantic token EDITS applied."
+  (let ((pos 0) (parts nil))
+    (dolist (edit (sort (append edits nil) (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))
+      (let ((start (plist-get edit :start)))
+        (push (substring data pos start) parts)
+        (push (or (plist-get edit :data) []) parts)
+        (setq pos (+ start (plist-get edit :deleteCount)))))
+    (push (substring data pos) parts)
+    (apply #'vconcat (nreverse parts))))
+
+(defun vowls--semantic-request ()
+  "Ask for the semantic tokens of the current version and repaint when they arrive."
+  (when-let* ((server (and vowls-semantic-tokens (vowls-server-for :semantic-tokens))))
+    (let* ((buffer (current-buffer))
+           (version vowls--version)
+           (old vowls--semantic)
+           (delta (and (eq (plist-get old :server) server)
+                       (plist-get old :result-id)
+                       (vowls-server-capable server :semanticTokensProvider :full :delta)))
+           (token (vowls-token-create)))
+      (vowls-token-cancel (plist-get old :token))
+      (setq vowls--semantic (plist-put vowls--semantic :token token))
+      (vowls-ignore-cancelled
+       (vow-then
+        (vowls-request server (if delta :textDocument/semanticTokens/full/delta
+                                :textDocument/semanticTokens/full)
+                       (append (list :textDocument (vowls-text-document))
+                               (when delta (list :previousResultId (plist-get old :result-id))))
+                       :token token)
+        (lambda (answer)
+          (when (and answer (buffer-live-p buffer))
+            (with-current-buffer buffer
+              (when (= version vowls--version)
+                (let ((data (if (plist-member answer :edits)
+                                (vowls--semantic-apply-delta (plist-get old :data)
+                                                             (plist-get answer :edits))
+                              (plist-get answer :data))))
+                  (setq vowls--semantic
+                        (list :server server :version version :data data
+                              :index (vowls--semantic-index data)
+                              :faces (or (and (eq (plist-get old :server) server)
+                                              (plist-get old :faces))
+                                         (make-hash-table :test #'equal))
+                              :result-id (plist-get answer :resultId)))
+                  (font-lock-flush)))))))
+       #'ignore))))
+
+
+;;; Inlay hints
+
+(defvar-local vowls--inlay-token nil)
+
+(defun vowls--inlay-paint (hints server beg end)
+  "Replace the inlay hints from BEG to END with HINTS from SERVER."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (remove-overlays beg end 'vowls-inlay-hint t)
+      (seq-doseq (hint hints)
+        (let* ((pos (vowls-lsp-to-pos (plist-get hint :position) server))
+               (label (plist-get hint :label))
+               (text (if (stringp label) label
+                       (mapconcat (lambda (part) (plist-get part :value)) label "")))
+               (kind (plist-get hint :kind))
+               (after (eql kind 1))
+               (text (concat (if (eq (plist-get hint :paddingLeft) t) " " "")
+                             text
+                             (if (eq (plist-get hint :paddingRight) t) " " "")))
+               (ov (if after (make-overlay pos pos nil t nil) (make-overlay pos pos nil nil t))))
+          (overlay-put ov 'vowls-inlay-hint t)
+          (overlay-put ov 'evaporate nil)
+          (overlay-put ov (if after 'after-string 'before-string)
+                       (propertize text 'face (pcase kind
+                                                (1 'vowls-type-hint)
+                                                (2 'vowls-parameter-hint)
+                                                (_ 'vowls-inlay-hint)))))))))
+
+(defun vowls--inlay-request (&optional window)
+  "Ask for the inlay hints of the visible part of WINDOW."
+  (let ((window (or window (selected-window))))
+    (when-let* ((server (and vowls-inlay-hints (vowls-server-for :inlay-hints))))
+      (with-current-buffer (window-buffer window)
+        (let* ((beg (save-excursion (goto-char (window-start window)) (line-beginning-position)))
+               (end (save-excursion (goto-char (window-end window t)) (line-end-position)))
+               (buffer (current-buffer))
+               (version vowls--version)
+               (token (vowls-token-create)))
+          (vowls-token-cancel vowls--inlay-token)
+          (setq vowls--inlay-token token)
+          (vowls-ignore-cancelled
+           (vow-then (vowls-request server :textDocument/inlayHint
+                                    (list :textDocument (vowls-text-document)
+                                          :range (vowls-region-to-lsp-range beg end server))
+                                    :token token)
+                     (lambda (hints)
+                       (when (buffer-live-p buffer)
+                         (with-current-buffer buffer
+                           (when (= version vowls--version)
+                             (vowls--inlay-paint hints server beg end))))))
+           #'ignore))))))
+
+(defun vowls--window-scroll (window _start)
+  "Ask for the inlay hints of WINDOW after it scrolled."
+  (when (buffer-local-value 'vowls--servers (window-buffer window))
+    (with-current-buffer (window-buffer window)
+      (vowls--schedule-display window))))
+
+
+;;; Scheduling
+
+(defun vowls--schedule-display (&optional window &rest _)
+  "Ask for tokens and hints once Emacs is idle.
+The hints are asked for the visible part of WINDOW, or of the window
+showing the buffer."
+  (when vowls--display-timer (cancel-timer vowls--display-timer))
+  (let ((buffer (current-buffer)))
+    (setq vowls--display-timer
+          (run-with-idle-timer
+           vowls-display-idle-time nil
+           (lambda ()
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (setq vowls--display-timer nil)
+                 (vowls--semantic-request)
+                 (let ((w (if (window-live-p window) window (get-buffer-window buffer))))
+                   (when w (vowls--inlay-request w))))))))))
+
+(defun vowls--display-notification (server method _params)
+  "Handle the refresh requests of SERVER for METHOD."
+  (pcase method
+    ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh)
+     (dolist (buffer (vowls-server-buffers server))
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer (vowls--schedule-display)))))))
+
+(add-hook 'vowls-server-notification-functions #'vowls--display-notification)
+
+
+;;; Imenu
+
+(defvar-local vowls--imenu-index nil
+  "(VERSION . INDEX) of the latest document symbols.")
+
+(defvar-local vowls--imenu-token nil)
+
+(defun vowls--imenu-from-symbols (symbols server)
+  "Return the imenu index of the LSP document SYMBOLS from SERVER."
+  (cl-loop for sym across (or symbols [])
+           for children = (plist-get sym :children)
+           for range = (or (plist-get sym :selectionRange) (plist-get sym :range)
+                           (plist-get (plist-get sym :location) :range))
+           for pos = (vowls-lsp-to-pos (plist-get range :start) server)
+           collect (if (and children (> (length children) 0))
+                       (cons (plist-get sym :name)
+                             (cons (cons (plist-get sym :name) pos)
+                                   (vowls--imenu-from-symbols children server)))
+                     (cons (plist-get sym :name) pos))))
+
+(defun vowls--imenu-request ()
+  "Fetch the document symbols of the current version in the background."
+  (when-let* ((server (vowls-server-for :document-symbol)))
+    (let ((buffer (current-buffer)) (version vowls--version) (token (vowls-token-create)))
+      (vowls-token-cancel vowls--imenu-token)
+      (setq vowls--imenu-token token)
+      (vow-then (vowls-request server :textDocument/documentSymbol
+                               (list :textDocument (vowls-text-document)) :token token)
+                (lambda (symbols)
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (setq vowls--imenu-index
+                            (cons version (vowls--imenu-from-symbols symbols server))))))))))
+
+(defun vowls-imenu-create-index ()
+  "Return the latest document symbols, and fetch newer ones in the background.
+When none were fetched yet, wait for them while no input arrives."
+  (let ((vow (unless (eql (car vowls--imenu-index) vowls--version)
+               (vowls--imenu-request))))
+    (when (and vow (null vowls--imenu-index))
+      (while-no-input
+        (condition-case nil (vow-wait vow 1.0) (error nil))))
+    (cdr vowls--imenu-index)))
+
+
+;;; File watches
+
+(defvar vowls--file-watches (make-hash-table :test #'equal)
+  "Map (SERVER . ID) to the file-notify descriptors of a registration.")
+
+(defun vowls--watch-count ()
+  "Return the number of directories watched for all servers."
+  (let ((n 0))
+    (maphash (lambda (_ v) (setq n (+ n (length v)))) vowls--file-watches)
+    n))
+
+(defun vowls--glob-regexp (glob)
+  "Return a regexp matching file names against the LSP GLOB pattern."
+  (let ((case-fold-search nil) (i 0) (out "") (len (length glob)))
+    (while (< i len)
+      (let ((c (aref glob i)))
+        (cond
+         ((and (= c ?*) (< (1+ i) len) (= (aref glob (1+ i)) ?*))
+          (setq out (concat out ".*") i (+ i 2))
+          (when (and (< i len) (= (aref glob i) ?/)) (setq i (1+ i))))
+         ((= c ?*) (setq out (concat out "[^/]*") i (1+ i)))
+         ((= c ??) (setq out (concat out "[^/]") i (1+ i)))
+         ((= c ?{)
+          (let ((close (or (cl-position ?} glob :start i) len)))
+            (setq out (concat out "\\(?:"
+                              (mapconcat #'regexp-quote
+                                         (split-string (substring glob (1+ i) close) ",") "\\|")
+                              "\\)")
+                  i (1+ close))))
+         (t (setq out (concat out (regexp-quote (char-to-string c))) i (1+ i))))))
+    (concat out "\\'")))
+
+(defun vowls--register-watches (server id watchers)
+  "Watch the project directories of SERVER for the file WATCHERS of ID.
+Directories are added a few at a time from timers."
+  (let* ((root (vowls--project-root (vowls-server-project server)))
+         (regexps (mapcar (lambda (w)
+                            (let ((glob (plist-get w :globPattern)))
+                              (vowls--glob-regexp (if (stringp glob) glob (plist-get glob :pattern)))))
+                          (append watchers nil)))
+         (key (cons server id)))
+    (puthash key nil vowls--file-watches)
+    (vowls-ignore-cancelled
+     (vow-then
+      (vow-process "git" "-C" root "ls-files" "--cached" "--others" "--exclude-standard")
+      (lambda (output)
+        (let ((dirs (delete-dups
+                     (cons root
+                           (mapcar (lambda (f) (file-name-directory (expand-file-name f root)))
+                                   (split-string output "\n" t))))))
+          (vowls--add-watches server key dirs regexps)))
+      (lambda (_)
+        (vowls--add-watches server key (list root) regexps))))))
+
+(defun vowls--add-watches (server key dirs regexps)
+  "Watch DIRS for SERVER under KEY in chunks, notifying changes matching REGEXPS."
+  (let ((chunk (seq-take dirs 50)) (rest (seq-drop dirs 50)))
+    (when (and (vowls-server-live-p server) (gethash key vowls--file-watches 'gone)
+               (not (eq (gethash key vowls--file-watches 'gone) 'gone)))
+      (dolist (dir chunk)
+        (if (>= (vowls--watch-count) vowls-max-file-watches)
+            (progn (setq rest nil)
+                   (message "[vowls] Watching only %d directories for %s"
+                            vowls-max-file-watches (vowls-server-name server)))
+          (when (file-directory-p dir)
+            (condition-case nil
+                (push (file-notify-add-watch
+                       dir '(change)
+                       (lambda (event)
+                         (vowls--file-changed server event regexps)))
+                      (gethash key vowls--file-watches))
+              (error nil)))))
+      (when rest
+        (run-at-time 0.05 nil #'vowls--add-watches server key rest regexps)))))
+
+(defun vowls--file-changed (server event regexps)
+  "Tell SERVER about the file EVENT when the file matches REGEXPS."
+  (pcase-let ((`(,_ ,action ,file . ,_) event))
+    (when (and (vowls-server-live-p server)
+               (cl-some (lambda (r) (string-match-p r file)) regexps))
+      (let ((type (pcase action ('created 1) ('changed 2) ('deleted 3))))
+        (when type
+          (vowls-notify server :workspace/didChangeWatchedFiles
+                        (list :changes (vector (list :uri (vowls-path-to-uri file) :type type)))))))))
+
+(defun vowls--unregister-watches (key)
+  "Remove the watches of KEY."
+  (dolist (d (gethash key vowls--file-watches))
+    (ignore-errors (file-notify-rm-watch d)))
+  (remhash key vowls--file-watches))
+
+(defun vowls--watch-notification (server method params)
+  "Handle registrations and the exit of SERVER for METHOD with PARAMS."
+  (pcase method
+    ('vowls/register
+     (when (equal (plist-get params :method) "workspace/didChangeWatchedFiles")
+       (vowls--register-watches server (plist-get params :id)
+                                (plist-get (plist-get params :registerOptions) :watchers))))
+    ('vowls/exited
+     (maphash (lambda (key _) (when (eq (car key) server) (vowls--unregister-watches key)))
+              vowls--file-watches))))
+
+(add-hook 'vowls-server-notification-functions #'vowls--watch-notification)
+
+
+;;; Setup
+
+(defun vowls--display-setup ()
+  "Set up eldoc, semantic tokens, inlay hints and imenu in the current buffer."
+  (add-hook 'eldoc-documentation-functions #'vowls-eldoc-signature nil t)
+  (add-hook 'eldoc-documentation-functions #'vowls-eldoc-hover nil t)
+  (add-hook 'pre-command-hook #'vowls--eldoc-cancel nil t)
+  (eldoc-mode 1)
+  (font-lock-add-keywords nil '((vowls--semantic-font-lock)) 'append)
+  (add-hook 'vowls-document-send-functions #'vowls--schedule-display nil t)
+  (add-hook 'window-scroll-functions #'vowls--window-scroll nil t)
+  (setq-local imenu-create-index-function #'vowls-imenu-create-index)
+  (vowls--schedule-display))
+
+(defun vowls--display-teardown ()
+  "Remove the eldoc, token, hint and imenu settings of the current buffer."
+  (remove-hook 'eldoc-documentation-functions #'vowls-eldoc-signature t)
+  (remove-hook 'eldoc-documentation-functions #'vowls-eldoc-hover t)
+  (remove-hook 'pre-command-hook #'vowls--eldoc-cancel t)
+  (font-lock-remove-keywords nil '((vowls--semantic-font-lock)))
+  (remove-hook 'vowls-document-send-functions #'vowls--schedule-display t)
+  (remove-hook 'window-scroll-functions #'vowls--window-scroll t)
+  (kill-local-variable 'imenu-create-index-function)
+  (vowls--eldoc-cancel)
+  (vowls-token-cancel (plist-get vowls--semantic :token))
+  (vowls-token-cancel vowls--inlay-token)
+  (remove-overlays (point-min) (point-max) 'vowls-inlay-hint t)
+  (setq vowls--semantic nil)
+  (font-lock-flush))
+
+(provide 'vowls-display)
+
+;;; vowls-display.el ends here

@@ -1,0 +1,399 @@
+;;; vowls-document.el --- Document synchronization for vowls  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/vowls.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Keeps the documents of the buffers in sync with every server
+;; attached to them, converts between buffer positions and LSP
+;; positions in the encoding each server chose, and keeps the document
+;; version and a log of the changes since recent versions.  The log
+;; lets an answer computed for an older version be applied to the
+;; current text when the edits since then do not overlap it.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'vowls-server)
+
+(defcustom vowls-send-changes-idle-time 0.2
+  "Seconds of idle time after which changes are sent to the servers.
+Changes are also sent before every request."
+  :type 'number
+  :group 'vowls)
+
+(defvar-local vowls--servers nil
+  "Servers attached to the current buffer, in order of priority.")
+
+(defvar-local vowls--version 0
+  "Version of the document of the current buffer.")
+
+(defvar-local vowls--language-id nil
+  "LSP language identifier of the current buffer.")
+
+(defvar-local vowls--pending-changes nil
+  "Changes not sent yet, newest first.
+Each element is (START-LINE START-PREFIX END-LINE END-PREFIX TEXT), where
+the prefixes are the text of the line before the position, or the
+symbol `full' when the whole document must be sent.")
+
+(defvar-local vowls--before-change nil
+  "(BEG END START-LINE START-PREFIX END-LINE END-PREFIX) of the change in progress.")
+
+(defvar-local vowls--change-log nil
+  "Changes since recent versions, newest first.
+Each element is (VERSION BEG OLD-LENGTH NEW-LENGTH): the change that made
+VERSION replaced OLD-LENGTH characters at BEG with NEW-LENGTH ones.")
+
+(defconst vowls--change-log-limit 2000
+  "Number of changes kept in `vowls--change-log'.")
+
+(defvar-local vowls--send-timer nil)
+
+(defvar-local vowls--opened nil
+  "Servers the document of the current buffer was opened in.")
+
+(defvar vowls-document-change-functions nil
+  "Abnormal hook called in the buffer with (BEG END OLD-LEN) after a change.")
+
+(defvar vowls-document-send-functions nil
+  "Abnormal hook called in the buffer after changes were sent to the servers.")
+
+
+;;; Positions
+
+(defsubst vowls--units (string encoding)
+  "Return the length of STRING in the code units of ENCODING."
+  (pcase encoding
+    ('utf-32 (length string))
+    ('utf-8 (string-bytes (encode-coding-string string 'utf-8-unix t)))
+    (_ (if (= (string-bytes string) (length string))
+           (length string)
+         (+ (length string)
+            (cl-loop for c across string count (> c #xFFFF)))))))
+
+(defun vowls--line-prefix (pos)
+  "Return (LINE . PREFIX) of POS: its zero-based line and the text before it."
+  (save-excursion
+    (goto-char pos)
+    (cons (1- (line-number-at-pos pos t))
+          (buffer-substring-no-properties (line-beginning-position) pos))))
+
+(defun vowls-pos-to-lsp (pos &optional server)
+  "Return the LSP position of POS for SERVER as a plist."
+  (let ((encoding (if server (vowls-server-position-encoding server) 'utf-16)))
+    (save-restriction
+      (widen)
+      (save-excursion
+        (goto-char pos)
+        (list :line (1- (line-number-at-pos pos t))
+              :character (if (eq encoding 'utf-32)
+                             (- pos (line-beginning-position))
+                           (vowls--units (buffer-substring-no-properties
+                                          (line-beginning-position) pos)
+                                         encoding)))))))
+
+(defun vowls--move-to-column (column encoding)
+  "Move forward on the current line by COLUMN code units of ENCODING."
+  (let ((eol (line-end-position)))
+    (pcase encoding
+      ('utf-32 (goto-char (min eol (+ (point) column))))
+      ('utf-8 (goto-char (min eol (or (byte-to-position (+ (position-bytes (point)) column))
+                                      eol))))
+      (_ (let ((left column))
+           (while (and (> left 0) (< (point) eol))
+             (setq left (- left (if (> (char-after) #xFFFF) 2 1)))
+             (forward-char)))))))
+
+(defun vowls-lsp-to-pos (position &optional server)
+  "Return the buffer position of the LSP POSITION plist for SERVER."
+  (let ((encoding (if server (vowls-server-position-encoding server) 'utf-16)))
+    (save-restriction
+      (widen)
+      (save-excursion
+        (goto-char (point-min))
+        (forward-line (plist-get position :line))
+        (vowls--move-to-column (plist-get position :character) encoding)
+        (point)))))
+
+(defun vowls-lsp-range-to-region (range &optional server)
+  "Return (BEG . END) of the LSP RANGE for SERVER."
+  (cons (vowls-lsp-to-pos (plist-get range :start) server)
+        (vowls-lsp-to-pos (plist-get range :end) server)))
+
+(defun vowls-region-to-lsp-range (beg end &optional server)
+  "Return the LSP range of BEG and END for SERVER."
+  (list :start (vowls-pos-to-lsp beg server) :end (vowls-pos-to-lsp end server)))
+
+(defun vowls-text-document (&optional buffer)
+  "Return the TextDocumentIdentifier of BUFFER."
+  (with-current-buffer (or buffer (current-buffer))
+    (list :uri (vowls-path-to-uri (or buffer-file-name default-directory)))))
+
+(defun vowls-position-params (&optional server pos)
+  "Return TextDocumentPositionParams at POS for SERVER."
+  (list :textDocument (vowls-text-document)
+        :position (vowls-pos-to-lsp (or pos (point)) server)))
+
+
+;;; Version mapping
+
+(defun vowls--changes-since (version)
+  "Return the changes since VERSION, oldest first, or `lost'.
+Return `lost' when the change log no longer reaches VERSION."
+  (let ((changes (cl-loop for c in vowls--change-log
+                          while (> (car c) version) collect c)))
+    (cond ((= version vowls--version) nil)
+          ((and changes (= (car (car (last changes))) (1+ version))) (nreverse changes))
+          (t 'lost))))
+
+(defun vowls-map-region (beg end version)
+  "Return (BEG . END), a region at VERSION, in the current text, or nil.
+Return nil when a change since VERSION was made inside the region, or
+when the change log no longer reaches VERSION.  An insertion right at
+END leaves the region before it."
+  (let ((changes (vowls--changes-since version)))
+    (unless (eq changes 'lost)
+      (catch 'conflict
+        (dolist (c changes (cons beg end))
+          (pcase-let ((`(,_ ,cbeg ,old ,new) c))
+            (cond ((>= cbeg end))
+                  ((<= (+ cbeg old) beg)
+                   (setq beg (+ beg (- new old)) end (+ end (- new old))))
+                  (t (throw 'conflict nil)))))))))
+
+(defun vowls-map-position (pos version)
+  "Return POS, a position at VERSION, in the current text, or nil."
+  (car (vowls-map-region pos pos version)))
+
+;;; Sending
+
+(defun vowls--server-sync-kind (server)
+  "Return the text document sync kind of SERVER: 0, 1 (full) or 2 (incremental)."
+  (let ((sync (vowls-server-capable server :textDocumentSync)))
+    (cond ((integerp sync) sync)
+          ((listp sync) (or (plist-get sync :change) 0))
+          (t 0))))
+
+(defun vowls--did-open (server)
+  "Open the document of the current buffer in SERVER once it is ready."
+  (let ((buffer (current-buffer)))
+    (vowls-server-when-ready
+     server
+     (lambda ()
+       (when (and (buffer-live-p buffer) (jsonrpc-running-p server))
+         (with-current-buffer buffer
+           (unless (memq server vowls--opened)
+             (push server vowls--opened)
+             (cl-pushnew buffer (vowls-server-buffers server))
+             (jsonrpc-notify
+              server :textDocument/didOpen
+              (list :textDocument
+                    (list :uri (plist-get (vowls-text-document) :uri)
+                          :languageId (or (vowls-server-language-id server) vowls--language-id "")
+                          :version vowls--version
+                          :text (save-restriction
+                                  (widen)
+                                  (buffer-substring-no-properties (point-min) (point-max)))))))))))))
+
+(defun vowls--change-event (change server)
+  "Return the TextDocumentContentChangeEvent of CHANGE for SERVER."
+  (pcase-let ((`(,sline ,sprefix ,eline ,eprefix ,text) change)
+              (encoding (vowls-server-position-encoding server)))
+    (list :range (list :start (list :line sline :character (vowls--units sprefix encoding))
+                       :end (list :line eline :character (vowls--units eprefix encoding)))
+          :text text)))
+
+(defun vowls-send-changes ()
+  "Send the pending changes of the current buffer to its servers."
+  (when vowls--send-timer
+    (cancel-timer vowls--send-timer)
+    (setq vowls--send-timer nil))
+  (when vowls--pending-changes
+    (let ((changes (reverse vowls--pending-changes))
+          (doc (list :uri (plist-get (vowls-text-document) :uri) :version vowls--version))
+          full-text)
+      (setq vowls--pending-changes nil)
+      (dolist (server vowls--opened)
+        (when (jsonrpc-running-p server)
+          (let ((kind (vowls--server-sync-kind server)))
+            (unless (= kind 0)
+              (jsonrpc-notify
+               server :textDocument/didChange
+               (list :textDocument doc
+                     :contentChanges
+                     (if (or (= kind 1) (cl-some (lambda (c) (eq (cadr c) 'full)) changes))
+                         (vector (list :text (or full-text
+                                                 (setq full-text
+                                                       (save-restriction
+                                                         (widen)
+                                                         (buffer-substring-no-properties
+                                                          (point-min) (point-max)))))))
+                       (vconcat (mapcar (lambda (c) (vowls--change-event c server)) changes))))))))))
+    (run-hooks 'vowls-document-send-functions)))
+
+(defun vowls--before-change (beg end)
+  "Remember the LSP positions of BEG and END before they change."
+  (when vowls--servers
+    (save-restriction
+      (widen)
+      (let ((s (vowls--line-prefix beg))
+            (e (vowls--line-prefix end)))
+        (setq vowls--before-change (list beg end (car s) (cdr s) (car e) (cdr e)))))))
+
+(defun vowls--after-change (beg end old-len)
+  "Record the change of OLD-LEN characters at BEG to END."
+  (when vowls--servers
+    (cl-incf vowls--version)
+    (push (list vowls--version beg old-len (- end beg)) vowls--change-log)
+    (when (> (length vowls--change-log) (* 2 vowls--change-log-limit))
+      (setq vowls--change-log (seq-take vowls--change-log vowls--change-log-limit)))
+    (pcase-let ((`(,bbeg ,bend ,sline ,sprefix ,eline ,eprefix) vowls--before-change)
+                (text (save-restriction
+                        (widen)
+                        (buffer-substring-no-properties beg end))))
+      (setq vowls--before-change nil)
+      (if (and bbeg (= bbeg beg) (= bend (+ beg old-len)))
+          (push (list sline sprefix eline eprefix text) vowls--pending-changes)
+        (push (list 0 'full 0 "" "") vowls--pending-changes)))
+    (run-hook-with-args 'vowls-document-change-functions beg end old-len)
+    (unless vowls--send-timer
+      (let ((buffer (current-buffer)))
+        (setq vowls--send-timer
+              (run-with-idle-timer
+               vowls-send-changes-idle-time nil
+               (lambda ()
+                 (when (buffer-live-p buffer)
+                   (with-current-buffer buffer
+                     (setq vowls--send-timer nil)
+                     (vowls-send-changes))))))))))
+
+(defun vowls--send-changes-before-request (_server)
+  "Send the pending changes of the current buffer before a request."
+  (when vowls--pending-changes
+    (vowls-send-changes)))
+
+(add-hook 'vowls-before-request-functions #'vowls--send-changes-before-request)
+
+(defun vowls--did-save ()
+  "Tell the servers the current buffer was saved."
+  (vowls-send-changes)
+  (dolist (server vowls--opened)
+    (when (jsonrpc-running-p server)
+      (let* ((sync (vowls-server-capable server :textDocumentSync))
+             (save (and (listp sync) (plist-get sync :save)))
+             (include (and (listp save) (eq (plist-get save :includeText) t))))
+        (jsonrpc-notify server :textDocument/didSave
+                        (append (list :textDocument (vowls-text-document))
+                                (when include
+                                  (list :text (save-restriction
+                                                (widen)
+                                                (buffer-substring-no-properties
+                                                 (point-min) (point-max)))))))))))
+
+(defun vowls--did-close ()
+  "Close the document of the current buffer in its servers."
+  (dolist (server vowls--opened)
+    (when (jsonrpc-running-p server)
+      (jsonrpc-notify server :textDocument/didClose
+                      (list :textDocument (vowls-text-document))))
+    (setf (vowls-server-buffers server)
+          (delq (current-buffer) (vowls-server-buffers server))))
+  (setq vowls--opened nil))
+
+
+;;; Text edits
+
+(defun vowls--edit-regions (edits server)
+  "Return the list of (BEG END TEXT) of the LSP text EDITS for SERVER."
+  (mapcar (lambda (edit)
+            (let ((r (vowls-lsp-range-to-region (plist-get edit :range) server)))
+              (list (car r) (cdr r) (plist-get edit :newText))))
+          (append edits nil)))
+
+(defun vowls-edit-regions-at-version (edits server version)
+  "Return the regions of EDITS from SERVER at VERSION in the current text.
+Each element is (BEG END TEXT).  Return nil when an edit overlaps a
+change made since VERSION, or when the text at VERSION is not kept."
+  (if (= version vowls--version)
+      (save-restriction (widen) (vowls--edit-regions edits server))
+    (when-let* ((snapshot (vowls--text-at-version version)))
+      (let ((old (with-temp-buffer
+                   (insert snapshot)
+                   (vowls--edit-regions edits server))))
+        (catch 'conflict
+          (mapcar (lambda (r)
+                    (let ((mapped (vowls-map-region (nth 0 r) (nth 1 r) version)))
+                      (unless mapped (throw 'conflict nil))
+                      (list (car mapped) (cdr mapped) (nth 2 r))))
+                  old))))))
+
+(defun vowls-apply-regions (regions)
+  "Replace each (BEG END TEXT) of REGIONS, which must not overlap.
+Regions with the same start are applied in their order, as LSP says."
+  (let ((i 0))
+    (save-restriction
+      (widen)
+      (atomic-change-group
+        (dolist (r (sort (mapcar (lambda (r) (cons (cl-incf i) r)) regions)
+                         (lambda (a b) (or (> (nth 1 a) (nth 1 b))
+                                           (and (= (nth 1 a) (nth 1 b)) (> (car a) (car b)))))))
+          (pcase-let ((`(,_ ,beg ,end ,text) r))
+            (unless (string= text (buffer-substring-no-properties beg end))
+              (save-excursion
+                (goto-char beg)
+                (delete-region beg end)
+                (insert text)))))))))
+
+(defun vowls-apply-text-edits (edits server &optional version)
+  "Apply the LSP text EDITS from SERVER to the current buffer.
+VERSION is the document version the edits were computed for; when it
+is older than the current one, the edits are moved over the changes
+since then.  Return nil without changing anything when an edit
+overlaps such a change, and t otherwise."
+  (if (seq-empty-p edits)
+      t
+    (when-let* ((regions (vowls-edit-regions-at-version edits server (or version vowls--version))))
+      (vowls-apply-regions regions)
+      t)))
+
+(defvar-local vowls--snapshots nil
+  "Alist of (VERSION . TEXT) of document texts kept for edits that arrive late.")
+
+(defun vowls-snapshot ()
+  "Keep the text of the current version and return the version.
+Call this before a request whose answer edits the buffer, so the
+answer can be applied after later changes."
+  (unless (assq vowls--version vowls--snapshots)
+    (push (cons vowls--version (save-restriction
+                                 (widen)
+                                 (buffer-substring-no-properties (point-min) (point-max))))
+          vowls--snapshots)
+    (when (> (length vowls--snapshots) 4)
+      (setq vowls--snapshots (seq-take vowls--snapshots 4))))
+  vowls--version)
+
+(defun vowls--text-at-version (version)
+  "Return the text of the document at VERSION, or nil if it is not kept."
+  (cdr (assq version vowls--snapshots)))
+
+(provide 'vowls-document)
+
+;;; vowls-document.el ends here

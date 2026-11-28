@@ -6,6 +6,10 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     keg.url = "github:conao3/keg.el";
+    vow = {
+      url = "github:conao3/vow.el";
+      flake = false;
+    };
   };
 
   outputs =
@@ -22,9 +26,15 @@
         { pkgs, system, ... }:
         let
           emacs = pkgs.emacs31;
+          vow = emacs.pkgs.trivialBuild {
+            pname = "vow";
+            version = "0.1.0";
+            src = inputs.vow;
+          };
           pkg = emacs.pkgs.trivialBuild {
             pname = "vowls";
             version = "0.0.1";
+            packageRequires = [ vow ];
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter =
@@ -32,6 +42,7 @@
                 !(builtins.elem (baseNameOf path) [
                   "test"
                   "bench"
+                  ".claude-dev"
                 ]);
             };
           };
@@ -63,6 +74,8 @@
               pkgs.emacs-lsp-booster
               pkgs.coreutils
               pkgs.gnugrep
+              pkgs.gnused
+              pkgs.gawk
               pkgs.xdotool
             ];
             text = ''
@@ -88,6 +101,7 @@
             packages = [
               emacs
               pkgs.gnumake
+              pkgs.python3
               inputs.keg.packages.${system}.default
             ];
           };

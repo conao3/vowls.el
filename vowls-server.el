@@ -1,0 +1,540 @@
+;;; vowls-server.el --- Server connections and requests for vowls  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Naoya Yamashita
+
+;; Author: Naoya Yamashita <conao3@gmail.com>
+;; URL: https://github.com/conao3/vowls.el
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; A `vowls-server' is a JSON-RPC connection to one language server.
+;; Servers are started and initialized asynchronously, and requests
+;; made before the server is ready wait in a queue.  `vowls-request'
+;; sends a request and returns a vow, so the caller never waits on the
+;; main thread.  A `vowls-token' cancels the requests it was given:
+;; cancelling sends `$/cancelRequest' and rejects their vows with
+;; `vowls-cancelled'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'eieio)
+(require 'jsonrpc)
+(require 'project)
+(require 'url-util)
+(require 'vow)
+
+(defgroup vowls nil
+  "Non-blocking LSP client for many servers per buffer."
+  :group 'tools
+  :link '(url-link :tag "Github" "https://github.com/conao3/vowls.el"))
+
+(defcustom vowls-events-buffer-size 0
+  "Number of characters kept in the events buffer of each server.
+0 keeps no events, and nil keeps all of them.  Logging every message
+slows Emacs down with large responses."
+  :type '(choice (const :tag "Unlimited" nil) natnum))
+
+(defcustom vowls-workspace-configuration nil
+  "Settings sent to the servers, in the format of `eglot-workspace-configuration'.
+A plist whose keys are the sections the servers ask for, such as
+\(:rust-analyzer (:check (:command \"clippy\"))), or a function that
+takes the server and returns one.  When nil, the value of
+`eglot-workspace-configuration' is used."
+  :type '(choice plist function))
+
+(defcustom vowls-connect-hook nil
+  "Hook run in no buffer with the server once it has been initialized."
+  :type 'hook)
+
+(define-error 'vowls-error "Vowls error")
+(define-error 'vowls-cancelled "Request was cancelled" 'vowls-error)
+(define-error 'vowls-timeout "Request timed out" 'vowls-error)
+(define-error 'vowls-server-error "Server returned an error" 'vowls-error)
+(define-error 'vowls-server-exited "Server exited" 'vowls-error)
+
+(defconst vowls--content-modified -32801 "LSP error code of ContentModified.")
+(defconst vowls--request-cancelled -32800 "LSP error code of RequestCancelled.")
+
+
+;;; Tokens
+
+(cl-defstruct (vowls-token (:constructor vowls-token-create)
+                           (:copier nil))
+  "A value that cancels the requests it is given to."
+  (cancelled nil :documentation "Non-nil once the token was cancelled.")
+  (-callbacks nil :documentation "Functions called when the token is cancelled."))
+
+(defun vowls-token-cancel (token)
+  "Cancel TOKEN and every request that was made with it.
+Do nothing when TOKEN is nil or already cancelled."
+  (when (and token (not (vowls-token-cancelled token)))
+    (setf (vowls-token-cancelled token) t)
+    (let ((callbacks (vowls-token--callbacks token)))
+      (setf (vowls-token--callbacks token) nil)
+      (mapc #'funcall callbacks))))
+
+(defun vowls-token--add (token function)
+  "Call FUNCTION when TOKEN is cancelled."
+  (when token
+    (if (vowls-token-cancelled token)
+        (funcall function)
+      (push function (vowls-token--callbacks token)))))
+
+(defun vowls-token--remove (token function)
+  "Stop calling FUNCTION when TOKEN is cancelled."
+  (when token
+    (setf (vowls-token--callbacks token)
+          (delq function (vowls-token--callbacks token)))))
+
+(defun vowls-cancelled-p (reason)
+  "Return non-nil if REASON, a rejection reason, means a cancelled request.
+A request is cancelled by its token, or by the server with
+RequestCancelled or ContentModified."
+  (or (eq (car-safe reason) 'vowls-cancelled)
+      (and (eq (car-safe reason) 'vowls-server-error)
+           (memq (nth 1 reason) (list vowls--content-modified vowls--request-cancelled)))))
+
+
+;;; Servers
+
+(defclass vowls-server (jsonrpc-process-connection)
+  ((contact :initarg :contact :accessor vowls-server-contact
+            :documentation "The contact the server was started with.")
+   (project :initarg :project :accessor vowls-server-project
+            :documentation "The project the server works on.")
+   (language-id :initarg :language-id :initform nil :accessor vowls-server-language-id
+                :documentation "LSP language identifier of the documents.")
+   (features :initarg :features :initform nil :accessor vowls-server-features
+             :documentation "Features to ask the server for, or nil for all it supports.")
+   (priority :initarg :priority :initform 0 :accessor vowls-server-priority
+             :documentation "Order of the servers for features one server answers.")
+   (initialization-options :initarg :initialization-options :initform nil
+                           :accessor vowls-server-initialization-options)
+   (capabilities :initform nil :accessor vowls-server-capabilities
+                 :documentation "Server capabilities from the initialize response.")
+   (server-info :initform nil :accessor vowls-server-info)
+   (status :initform 'starting :accessor vowls-server-status
+           :documentation "One of `starting', `ready', `shutdown' and `exited'.")
+   (queue :initform nil :accessor vowls-server--queue
+          :documentation "Functions to call once the server is ready, newest first.")
+   (buffers :initform nil :accessor vowls-server-buffers
+            :documentation "Buffers whose documents are open in the server.")
+   (position-encoding :initform 'utf-16 :accessor vowls-server-position-encoding
+                      :documentation "One of `utf-8', `utf-16' and `utf-32'.")
+   (progress :initform nil :accessor vowls-server-progress
+             :documentation "Alist of (TOKEN . TEXT) of work done progress.")
+   (busy :initform nil :accessor vowls-server-busy
+         :documentation "Non-nil while the server reports it is not quiescent.")
+   (registrations :initform nil :accessor vowls-server-registrations
+                  :documentation "Alist of (ID . STATE) of dynamic registrations."))
+  :documentation "A connection to one language server.")
+
+(defvar vowls--server-table (make-hash-table :test #'equal)
+  "Map (PROJECT-ROOT . CONTACT) to the `vowls-server' started for them.")
+
+(defvar vowls-server-notification-functions nil
+  "Abnormal hook called with (SERVER METHOD PARAMS) for every notification.")
+
+(defvar vowls-server-request-handlers nil
+  "Alist of (METHOD . FUNCTION) handling requests from servers.
+FUNCTION is called with the server and the params and returns the
+result.")
+
+(defun vowls-server-name (server)
+  "Return a short name for SERVER."
+  (jsonrpc-name server))
+
+(defun vowls-server-live-p (server)
+  "Return non-nil if SERVER has not exited."
+  (and server (memq (vowls-server-status server) '(starting ready))
+       (jsonrpc-running-p server)))
+
+(defun vowls-server-ready-p (server)
+  "Return non-nil if SERVER is initialized and running."
+  (and (eq (vowls-server-status server) 'ready) (jsonrpc-running-p server)))
+
+(defun vowls-server-capable (server &rest path)
+  "Return the capability of SERVER at PATH of keywords, or nil.
+A capability of `:json-false' is nil."
+  (let ((value (vowls-server-capabilities server)))
+    (while (and path value)
+      (setq value (and (listp value) (plist-get value (pop path)))))
+    (unless (eq value :json-false) value)))
+
+(defun vowls-server-when-ready (server function)
+  "Call FUNCTION once SERVER is ready, at once if it already is."
+  (if (vowls-server-ready-p server)
+      (funcall function)
+    (push function (vowls-server--queue server))))
+
+(defun vowls--project-root (project)
+  "Return the root directory of PROJECT."
+  (expand-file-name (project-root project)))
+
+(defun vowls-path-to-uri (path)
+  "Return the file URI of PATH."
+  (concat "file://"
+          (url-hexify-string (expand-file-name path) url-path-allowed-chars)))
+
+(defun vowls-uri-to-path (uri)
+  "Return the file name of the file URI."
+  (let ((path (url-unhex-string (string-remove-prefix "file://" uri))))
+    (decode-coding-string path 'utf-8)))
+
+(defun vowls--command (contact)
+  "Return the command list of CONTACT, a list of strings and a plist."
+  (cl-loop for x in contact while (stringp x) collect x))
+
+(defun vowls--contact-plist (contact)
+  "Return the plist after the command of CONTACT."
+  (cl-loop for tail on contact unless (stringp (car tail)) return tail))
+
+(defvar vowls-semantic-token-faces nil
+  "Alist of (TYPE . FACE) of the semantic token types vowls asks for.")
+(defvar vowls-semantic-token-modifier-faces nil
+  "Alist of (MODIFIER . FACE) of the semantic token modifiers vowls asks for.")
+
+(defun vowls--client-capabilities ()
+  "Return the capabilities of vowls."
+  (list
+   :workspace (list
+               :applyEdit t
+               :workspaceEdit '(:documentChanges t)
+               :didChangeWatchedFiles '(:dynamicRegistration t :relativePatternSupport t)
+               :symbol '(:dynamicRegistration :json-false)
+               :executeCommand '(:dynamicRegistration :json-false)
+               :semanticTokens '(:refreshSupport t)
+               :inlayHint '(:refreshSupport t)
+               :configuration t
+               :workspaceFolders t)
+   :textDocument
+   (list
+    :synchronization '(:dynamicRegistration :json-false :willSave :json-false
+                       :willSaveWaitUntil :json-false :didSave t)
+    :completion (list :dynamicRegistration :json-false
+                      :completionItem
+                      (list :snippetSupport (if (fboundp 'yas-expand-snippet) t :json-false)
+                            :deprecatedSupport t
+                            :documentationFormat ["markdown" "plaintext"]
+                            :resolveSupport '(:properties ["documentation" "detail"
+                                                           "additionalTextEdits"])
+                            :tagSupport '(:valueSet [1])
+                            :insertReplaceSupport :json-false)
+                      :contextSupport t)
+    :hover '(:dynamicRegistration :json-false :contentFormat ["markdown" "plaintext"])
+    :signatureHelp '(:dynamicRegistration :json-false
+                     :signatureInformation (:parameterInformation (:labelOffsetSupport t)
+                                            :documentationFormat ["markdown" "plaintext"]
+                                            :activeParameterSupport t))
+    :references '(:dynamicRegistration :json-false)
+    :definition '(:dynamicRegistration :json-false :linkSupport t)
+    :declaration '(:dynamicRegistration :json-false :linkSupport t)
+    :implementation '(:dynamicRegistration :json-false :linkSupport t)
+    :typeDefinition '(:dynamicRegistration :json-false :linkSupport t)
+    :documentSymbol '(:dynamicRegistration :json-false :hierarchicalDocumentSymbolSupport t)
+    :codeAction '(:dynamicRegistration :json-false
+                  :resolveSupport (:properties ["edit" "command"])
+                  :dataSupport t
+                  :codeActionLiteralSupport
+                  (:codeActionKind (:valueSet ["quickfix" "refactor" "refactor.extract"
+                                               "refactor.inline" "refactor.rewrite"
+                                               "source" "source.organizeImports"]))
+                  :isPreferredSupport t)
+    :formatting '(:dynamicRegistration :json-false)
+    :rangeFormatting '(:dynamicRegistration :json-false)
+    :onTypeFormatting '(:dynamicRegistration :json-false)
+    :rename '(:dynamicRegistration :json-false :prepareSupport :json-false)
+    :semanticTokens (list :dynamicRegistration :json-false
+                          :requests '(:full (:delta t))
+                          :overlappingTokenSupport t
+                          :multilineTokenSupport t
+                          :tokenTypes (vconcat (mapcar #'car vowls-semantic-token-faces))
+                          :tokenModifiers (vconcat (mapcar #'car vowls-semantic-token-modifier-faces))
+                          :formats ["relative"])
+    :inlayHint '(:dynamicRegistration :json-false)
+    :diagnostic '(:dynamicRegistration :json-false)
+    :publishDiagnostics '(:relatedInformation :json-false :versionSupport t
+                          :tagSupport (:valueSet [1 2])))
+   :window '(:workDoneProgress t :showDocument (:support :json-false))
+   :general '(:positionEncodings ["utf-32" "utf-8" "utf-16"])
+   :experimental '(:serverStatusNotification t)))
+
+(defun vowls--workspace-configuration (server)
+  "Return the workspace configuration plist for SERVER."
+  (let ((config (or vowls-workspace-configuration
+                    (bound-and-true-p eglot-workspace-configuration))))
+    (if (functionp config) (funcall config server) config)))
+
+(defun vowls--configuration-section (config section)
+  "Return the value of SECTION, a dotted string, in CONFIG."
+  (if (null section)
+      config
+    (let ((value config))
+      (dolist (key (split-string section "\\." t))
+        (setq value (and (listp value) (plist-get value (intern (concat ":" key))))))
+      value)))
+
+(defun vowls--handle-request (server method params)
+  "Answer the request METHOD with PARAMS from SERVER."
+  (pcase method
+    ('workspace/configuration
+     (let ((config (vowls--workspace-configuration server)))
+       (vconcat (mapcar (lambda (item)
+                          (vowls--configuration-section config (plist-get item :section)))
+                        (plist-get params :items)))))
+    ((or 'window/workDoneProgress/create 'client/unregisterCapability) nil)
+    ('client/registerCapability
+     (dolist (reg (append (plist-get params :registrations) nil))
+       (run-hook-with-args 'vowls-server-notification-functions
+                           server 'vowls/register reg))
+     nil)
+    ('workspace/workspaceFolders
+     (vector (list :uri (vowls-path-to-uri (vowls--project-root (vowls-server-project server)))
+                   :name (vowls--project-root (vowls-server-project server)))))
+    ('window/showMessageRequest
+     (message "[%s] %s" (vowls-server-name server) (plist-get params :message))
+     nil)
+    ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh
+         'workspace/diagnostic/refresh 'workspace/codeLens/refresh)
+     (run-hook-with-args 'vowls-server-notification-functions server method params)
+     nil)
+    (_
+     (if-let* ((handler (alist-get method vowls-server-request-handlers)))
+         (funcall handler server params)
+       (signal 'jsonrpc-error `((jsonrpc-error-code . -32601)
+                                (jsonrpc-error-message . "Unhandled method")))))))
+
+(defun vowls--handle-notification (server method params)
+  "Handle the notification METHOD with PARAMS from SERVER."
+  (pcase method
+    ('window/showMessage
+     (message "[%s] %s" (vowls-server-name server) (plist-get params :message)))
+    ('$/progress
+     (let* ((token (plist-get params :token))
+            (value (plist-get params :value))
+            (text (pcase (plist-get value :kind)
+                    ("end" nil)
+                    (_ (string-join (delq nil (list (plist-get value :title)
+                                                    (plist-get value :message)
+                                                    (when-let* ((p (plist-get value :percentage)))
+                                                      (format "%d%%" p))))
+                                    " ")))))
+       (setf (vowls-server-progress server)
+             (if text
+                 (cons (cons token text) (assoc-delete-all token (vowls-server-progress server)))
+               (assoc-delete-all token (vowls-server-progress server))))
+       (force-mode-line-update t)))
+    ('experimental/serverStatus
+     (setf (vowls-server-busy server) (not (eq (plist-get params :quiescent) t)))
+     (force-mode-line-update t)))
+  (run-hook-with-args 'vowls-server-notification-functions server method params))
+
+(defun vowls--start-process (name command)
+  "Start the server process NAME running COMMAND."
+  (make-process
+   :name name
+   :command command
+   :connection-type 'pipe
+   :coding 'utf-8-emacs-unix
+   :noquery t
+   :stderr (get-buffer-create (format "*%s stderr*" name))
+   :file-handler t))
+
+(defun vowls--initialize (server)
+  "Send initialize to SERVER and make it ready when it answers."
+  (let ((root (vowls--project-root (vowls-server-project server))))
+    (jsonrpc-async-request
+     server :initialize
+     (list :processId (emacs-pid)
+           :clientInfo '(:name "vowls")
+           :rootPath root
+           :rootUri (vowls-path-to-uri root)
+           :initializationOptions (or (vowls-server-initialization-options server)
+                                      (make-hash-table))
+           :capabilities (vowls--client-capabilities)
+           :workspaceFolders (vector (list :uri (vowls-path-to-uri root) :name root)))
+     :success-fn
+     (lambda (result)
+       (setf (vowls-server-capabilities server) (plist-get result :capabilities)
+             (vowls-server-info server) (plist-get result :serverInfo)
+             (vowls-server-position-encoding server)
+             (pcase (plist-get (plist-get result :capabilities) :positionEncoding)
+               ("utf-8" 'utf-8) ("utf-32" 'utf-32) (_ 'utf-16))
+             (vowls-server-status server) 'ready)
+       (jsonrpc-notify server :initialized (make-hash-table))
+       (when-let* ((config (vowls--workspace-configuration server)))
+         (jsonrpc-notify server :workspace/didChangeConfiguration (list :settings config)))
+       (let ((queue (reverse (vowls-server--queue server))))
+         (setf (vowls-server--queue server) nil)
+         (mapc #'funcall queue))
+       (run-hook-with-args 'vowls-connect-hook server)
+       (force-mode-line-update t))
+     :error-fn
+     (lambda (err)
+       (message "[%s] initialize failed: %s" (jsonrpc-name server) (plist-get err :message)))
+     :timeout nil)))
+
+(defun vowls--on-shutdown (server)
+  "Forget SERVER, whose process has exited."
+  (setf (vowls-server-status server) 'exited)
+  (maphash (lambda (key value)
+             (when (eq value server)
+               (remhash key vowls--server-table)))
+           vowls--server-table)
+  (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited nil)
+  (force-mode-line-update t))
+
+(defun vowls-server-start (project contact &optional language-id)
+  "Return the server for PROJECT and CONTACT, starting it if needed.
+CONTACT is a list of the program and its arguments, followed by an
+optional plist with `:initializationOptions', `:vowls-features' and
+`:vowls-priority'.  LANGUAGE-ID is the LSP language of the documents."
+  (let* ((key (cons (vowls--project-root project) contact))
+         (server (gethash key vowls--server-table)))
+    (if (vowls-server-live-p server)
+        server
+      (let* ((command (vowls--command contact))
+             (plist (vowls--contact-plist contact))
+             (name (format "vowls: %s %s" (file-name-nondirectory (car command))
+                           (file-name-nondirectory
+                            (directory-file-name (vowls--project-root project)))))
+             (default-directory (vowls--project-root project)))
+        (unless (executable-find (car command))
+          (user-error "[vowls] Program not found: %s" (car command)))
+        (setq server
+              (vowls-server
+               :name name
+               :process (lambda () (vowls--start-process name command))
+               :events-buffer-config (list :size vowls-events-buffer-size :format 'full)
+               :request-dispatcher #'vowls--handle-request
+               :notification-dispatcher #'vowls--handle-notification
+               :on-shutdown #'vowls--on-shutdown
+               :contact contact
+               :project project
+               :language-id language-id
+               :features (plist-get plist :vowls-features)
+               :priority (or (plist-get plist :vowls-priority) 0)
+               :initialization-options (plist-get plist :initializationOptions)))
+        (puthash key server vowls--server-table)
+        (vowls--initialize server)
+        server))))
+
+(defun vowls-server-shutdown (server)
+  "Ask SERVER to shut down and exit, without waiting."
+  (when (vowls-server-live-p server)
+    (setf (vowls-server-status server) 'shutdown)
+    (jsonrpc-async-request
+     server :shutdown :jsonrpc-omit
+     :success-fn (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))
+     :error-fn (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))
+     :timeout 3
+     :timeout-fn (lambda () (ignore-errors (delete-process (jsonrpc--process server)))))))
+
+(defun vowls-servers ()
+  "Return the list of running servers."
+  (let (servers)
+    (maphash (lambda (_ s) (when (vowls-server-live-p s) (push s servers))) vowls--server-table)
+    servers))
+
+
+;;; Requests
+
+(defvar vowls-before-request-functions nil
+  "Abnormal hook called with the server before a request is sent.
+The documents of the current buffer use it to send pending changes.")
+
+(cl-defun vowls-request (server method params &key token timeout)
+  "Send METHOD with PARAMS to SERVER and return a vow for the result.
+The vow is fulfilled with the result.  It is rejected with
+\(vowls-server-error CODE MESSAGE) when the server answers with an
+error, with (vowls-cancelled METHOD) when TOKEN is cancelled, and with
+\(vowls-timeout METHOD) after TIMEOUT seconds.  The request waits until
+SERVER is ready.  Nothing waits on the main thread."
+  (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers))
+              (buffer (current-buffer)))
+    (if (and token (vowls-token-cancelled token))
+        (funcall reject (list 'vowls-cancelled method))
+      (let* ((done nil) (id nil) (cancel nil)
+             (finish (lambda () (setq done t) (vowls-token--remove token cancel)))
+             (send
+              (lambda ()
+                (unless done
+                  (if (not (jsonrpc-running-p server))
+                      (progn (funcall finish)
+                             (funcall reject (list 'vowls-server-exited (vowls-server-name server))))
+                    (with-current-buffer (if (buffer-live-p buffer) buffer (current-buffer))
+                      (run-hook-with-args 'vowls-before-request-functions server))
+                    (setq id
+                          (car (jsonrpc-async-request
+                                server method params
+                                :success-fn (lambda (result)
+                                              (unless done
+                                                (funcall finish)
+                                                (funcall resolve result)))
+                                :error-fn (lambda (err)
+                                            (unless done
+                                              (funcall finish)
+                                              (funcall reject
+                                                       (list 'vowls-server-error
+                                                             (plist-get err :code)
+                                                             (plist-get err :message)))))
+                                :timeout timeout
+                                :timeout-fn (lambda ()
+                                              (unless done
+                                                (funcall finish)
+                                                (ignore-errors
+                                                  (jsonrpc-notify server :$/cancelRequest
+                                                                  (list :id id)))
+                                                (funcall reject (list 'vowls-timeout method))))))))))))
+        (setq cancel (lambda ()
+                       (unless done
+                         (setq done t)
+                         (when (and id (jsonrpc-running-p server))
+                           (ignore-errors (jsonrpc-notify server :$/cancelRequest (list :id id))))
+                         (funcall reject (list 'vowls-cancelled method)))))
+        (vowls-token--add token cancel)
+        (vowls-server-when-ready server send)))
+    vow))
+
+(defun vowls-notify (server method params)
+  "Send the notification METHOD with PARAMS to SERVER once it is ready."
+  (vowls-server-when-ready
+   server (lambda ()
+            (when (jsonrpc-running-p server)
+              (jsonrpc-notify server method params)))))
+
+(defun vowls-ignore-cancelled (vow &optional function)
+  "Return VOW with cancellations ignored.
+Other rejections are passed to FUNCTION, or shown with `message'."
+  (vow-catch vow (lambda (reason)
+                   (cond ((vowls-cancelled-p reason) nil)
+                         (function (funcall function reason))
+                         (t (message "[vowls] %s" (vowls-error-message reason)) nil)))))
+
+(defun vowls-error-message (reason)
+  "Return a message describing the rejection REASON."
+  (pcase reason
+    (`(vowls-server-error ,_code ,message) (or message "server error"))
+    (`(vowls-timeout ,method) (format "%s timed out" method))
+    (`(vowls-server-exited ,name) (format "%s exited" name))
+    ((pred (lambda (r) (and (consp r) (symbolp (car r)) (get (car r) 'error-conditions))))
+     (error-message-string reason))
+    (_ (format "%S" reason))))
+
+(provide 'vowls-server)
+
+;;; vowls-server.el ends here
