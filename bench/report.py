@@ -200,7 +200,89 @@ def chart(path, title, rows):
                     + "\n".join(body) + "\n</svg>\n")
 
 
+SUMMARY_CLIENTS = [("none", "#8a8984"), ("eglot", "#eb6834"), ("lsp-mode", "#1baf7a"), ("vowls", "#2a78d6")]
+SUMMARY_SCENES = [("typing", "Typing with completion"),
+                  ("type-during-references", "Typing while std references are searched"),
+                  ("type-during-format", "Typing while a 3,093 line file is formatted"),
+                  ("scroll", "Scrolling")]
+
+
+def summary_chart(path, title, groups):
+    """Write grouped horizontal bars: GROUPS is [(scene label, [(client, color, value, note)])]."""
+    label_w, bar_w, row = 150, 430, 24
+    values = [v for _, rows in groups for _, _, v, _ in rows if v]
+    vmax = max(values) if values else 1
+    body = [f'<text x="10" y="24" font-size="15" font-weight="600" fill="{TEXT}">{esc(title)}</text>']
+    y = 44
+    for scene, rows in groups:
+        body.append(f'<text x="10" y="{y + 14}" font-size="13" font-weight="600" fill="{TEXT}">{esc(scene)}</text>')
+        y += 22
+        for client, color, v, note in rows:
+            w = 0 if not v else max(2.0, bar_w * v / vmax)
+            body.append(f'<text x="{label_w - 8}" y="{y + 15}" text-anchor="end" fill="{TEXT2}">{esc(CLIENT_LABELS[client])}</text>')
+            if w:
+                body.append(f'<rect x="{label_w}" y="{y + 2}" width="{w:.1f}" height="{row - 6}" rx="4" fill="{color}"/>')
+            text = note or f"{v:,.1f}"
+            body.append(f'<text x="{label_w + w + 6:.1f}" y="{y + 15}" fill="{TEXT}">{esc(text)}</text>')
+            y += row
+        y += 8
+    width = label_w + bar_w + 140
+    path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y + 6}" viewBox="0 0 {width} {y + 6}" '
+                    f'font-family="sans-serif" font-size="13">\n<rect width="{width}" height="{y + 6}" fill="{SURFACE}"/>\n'
+                    + "\n".join(body) + "\n</svg>\n")
+
+
+def write_summary(directory, records):
+    """Write summary.md and summary-<profile>.svg: p99 of the main scenes for the main clients."""
+    keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features = summarize(records)
+    profiles = sorted({g[0] for g in sessions})
+    out = ["Key latency p99 in ms (lower is better), main-thread stall max in ms, and what each client did.", ""]
+    for profile in profiles:
+        out.append(f"corfu profile `{profile}`:")
+        out.append("")
+        out.append("| scene | " + " | ".join(CLIENT_LABELS[c] for c, _ in SUMMARY_CLIENTS) + " |")
+        out.append("|---|" + "---|" * len(SUMMARY_CLIENTS))
+        groups = []
+        for scene, label in SUMMARY_SCENES:
+            cells, rows = [], []
+            for client, color in SUMMARY_CLIENTS:
+                lat = keys.get((profile, client, scene), [])
+                ends = scene_ends.get((profile, client, scene), [])
+                if not lat and not ends:
+                    cells.append("-")
+                    continue
+                p99 = percentile(lat, .99)
+                stall = max((e["stall-max"] for e in ends), default=0)
+                lost = sum(e.get("keys-lost", 0) for e in ends)
+                kept = [e.get("typed-text-present") for e in ends if e.get("typed-text-present") is not None]
+                fmtd = [e.get("formatted") for e in ends if e.get("formatted") is not None]
+                notes = []
+                if lost:
+                    notes.append(f"{lost} keys lost")
+                if kept and not all(kept):
+                    notes.append(f"typed text kept {sum(1 for k in kept if k)}/{len(kept)}")
+                if scene == "type-during-format" and fmtd and client != "none":
+                    notes.append(f"formatted {sum(1 for k in fmtd if k)}/{len(fmtd)}")
+                if scene == "type-during-references" and client != "none":
+                    ops = operations.get((profile, client, "references-std"), [])
+                    counts = sorted({o["count"] for o in ops if o["count"] is not None})
+                    notes.append("results " + (", ".join(map(str, counts)) or "none"))
+                cells.append(f"{fmt(p99)} (stall {fmt(stall)})" + (f"; {'; '.join(notes)}" if notes else ""))
+                bad = lost or (kept and not all(kept))
+                rows.append((client, color, None if bad or not p99 else 1000 / max(1.0, p99),
+                             "no result: keys lost" if bad else None))
+            out.append(f"| {scene} | " + " | ".join(cells) + " |")
+            groups.append((label, rows))
+        out.append("")
+        summary_chart(directory / f"summary-{profile}.svg",
+                      f"Keys per second at the p99 latency, corfu {profile} (higher is better)", groups)
+        out.append(f"![Keys per second at the p99 latency, corfu {profile} (higher is better)](summary-{profile}.svg)")
+        out.append("")
+    (directory / "summary.md").write_text("\n".join(out))
+
+
 if __name__ == "__main__":
     directory = pathlib.Path(sys.argv[1])
     write_report(directory, load(directory))
+    write_summary(directory, load(directory))
     print(json.dumps({"Report": str(directory / "report.md")}))
