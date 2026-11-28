@@ -87,8 +87,8 @@ def write_report(directory, records):
         out.append("")
         out.append("Key latency in ms, from the scheduled time of a key until its command has finished and the frame is redisplayed.")
         out.append("")
-        out.append("| scene | client | keys | p50 | p95 | p99 | max | stall max | popups | key mismatches |")
-        out.append("|---|---|---|---|---|---|---|---|---|---|")
+        out.append("| scene | client | keys | p50 | p95 | p99 | max | stall max | popups | keys lost | typed text kept | key mismatches |")
+        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for scene in SCENES:
             for client in clients:
                 lat = keys.get((profile, client, scene), [])
@@ -97,9 +97,12 @@ def write_report(directory, records):
                     continue
                 stall = max((e["stall-max"] for e in ends), default=None)
                 popups = statistics.mean([e["popups"] for e in ends]) if ends else None
+                lost = sum(e.get("keys-lost", 0) for e in ends)
+                kept = [e.get("typed-text-present") for e in ends if e.get("typed-text-present") is not None]
+                kept_cell = f"{sum(1 for k in kept if k)}/{len(kept)}" if kept else "-"
                 out.append(f"| {scene} | {CLIENT_LABELS[client]} | {len(lat)} | {fmt(percentile(lat, .5))} | {fmt(percentile(lat, .95))} "
                            f"| {fmt(percentile(lat, .99))} | {fmt(max(lat) if lat else None)} | {fmt(stall)} | {fmt(popups, 1)} "
-                           f"| {mismatches.get((profile, client, scene), 0)} |")
+                           f"| {lost} | {kept_cell} | {mismatches.get((profile, client, scene), 0)} |")
         out.append("")
         out.append("Operations: time from the key until the results are shown, and the number of results (median over rounds).")
         out.append("")

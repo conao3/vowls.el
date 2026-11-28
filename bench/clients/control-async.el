@@ -29,26 +29,35 @@
 
 (setq eglot-events-buffer-config '(:size 0 :format full))
 
+(defun vowls-bench-control--request-references (server name buffer params)
+  "Send the references request with PARAMS to SERVER and show the results.
+NAME is the identifier shown in the results, BUFFER the source buffer.
+rust-analyzer answers ContentModified or RequestCancelled when the
+document changes during the request; send it again then."
+  (jsonrpc-async-request
+   server :textDocument/references params
+   :success-fn
+   (lambda (locations)
+     (with-current-buffer buffer
+       (let ((xrefs (eglot--collecting-xrefs (collect)
+                      (mapc (lambda (location)
+                              (eglot--dcase location
+                                (((Location) uri range)
+                                 (collect (eglot--xref-make-match name uri range)))))
+                            locations))))
+         (xref-show-xrefs (lambda () xrefs) nil))))
+   :error-fn
+   (lambda (err)
+     (when (memq (plist-get err :code) '(-32801 -32800))
+       (vowls-bench-control--request-references server name buffer params)))
+   :timeout nil))
+
 (defun vowls-bench-control-find-references ()
   "List the references of the symbol at point without waiting for them."
   (interactive)
-  (let ((server (eglot--current-server-or-lose))
-        (name (symbol-name (symbol-at-point)))
-        (buffer (current-buffer)))
-    (jsonrpc-async-request
-     server :textDocument/references
-     (append (eglot--TextDocumentPositionParams) '(:context (:includeDeclaration t)))
-     :success-fn
-     (lambda (locations)
-       (with-current-buffer buffer
-         (let ((xrefs (eglot--collecting-xrefs (collect)
-                        (mapc (lambda (location)
-                                (eglot--dcase location
-                                  (((Location) uri range)
-                                   (collect (eglot--xref-make-match name uri range)))))
-                              locations))))
-           (xref-show-xrefs (lambda () xrefs) nil))))
-     :timeout nil)))
+  (vowls-bench-control--request-references
+   (eglot--current-server-or-lose) (symbol-name (symbol-at-point)) (current-buffer)
+   (append (eglot--TextDocumentPositionParams) '(:context (:includeDeclaration t)))))
 
 (global-set-key (kbd "M-?") #'vowls-bench-control-find-references)
 

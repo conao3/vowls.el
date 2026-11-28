@@ -75,10 +75,10 @@
          (cons 0.3 (vowls-bench-key ?\C-b))
          (cons 0.5 (vowls-bench-start-operation "references-std"))
          (cons 0.0 (vowls-bench-key ?\M-?))
+         (cons 0.0 (vowls-bench-expect-text "let total = 1 + 2 + 3 + 4 + 5 + 6 + 7;"))
          (cons 0.3 (vowls-bench-key ?\C-e))
          (cons 0.12 (vowls-bench-key 'return)))
-   (vowls-bench-type "let total = 1 + 2 + 3 + 4 + 5 + 6 + 7;")
-   (list (cons 2.0 (vowls-bench-call #'vowls-bench-close-xref)))))
+   (vowls-bench-type "let total = 1 + 2 + 3 + 4 + 5 + 6 + 7;")))
 
 (defun vowls-bench-scene-type-during-format ()
   "Format a 3,000 line file and keep typing at its end without waiting."
@@ -86,6 +86,7 @@
    (list (cons 0.5 (vowls-bench-visit vowls-bench-composer))
          (cons 8.0 (vowls-bench-call #'ignore))
          (cons 0.0 (vowls-bench-key ?\M->))
+         (cons 0.0 (vowls-bench-expect-text "fn bench_typing() { let x = 1 + 2; }"))
          (cons 0.5 (vowls-bench-key 'f5))
          (cons 0.12 (vowls-bench-key 'return)))
    (vowls-bench-type "fn bench_typing() { let x = 1 + 2; }")))

@@ -3,7 +3,7 @@
 #
 #   vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
 #                           [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
-#                           [--session-timeout SECONDS] [--key-input unread|xdotool] [--first-round N]
+#                           [--session-timeout SECONDS] [--key-input unread|xdotool] [--first-round N] [--scenes NAME ...]
 #   vowls-bench report create --input-dir DIR
 #   vowls-bench help
 #
@@ -23,7 +23,7 @@ usage() {
 vowls-bench session run [--clients NAME ...] [--rounds N] [--corfu-profiles NAME ...]
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
-                        [--first-round N]
+                        [--first-round N] [--scenes NAME ...]
 vowls-bench report create --input-dir DIR
 vowls-bench help
 
@@ -38,7 +38,7 @@ event() { printf '%s\n' "$1"; }
 session_run() {
   local clients=(eglot eglot-booster-io lsp-mode lsp-mode-booster)
   local profiles=(default aggressive)
-  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread first_round=1
+  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=1200 key_input=unread first_round=1 scene_names=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --clients) shift; clients=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do clients+=("$1"); shift; done ;;
@@ -50,6 +50,7 @@ session_run() {
       --session-timeout) timeout="${2:?}"; shift 2 ;;
       --key-input) key_input="${2:?}"; shift 2 ;;
       --first-round) first_round="${2:?}"; shift 2 ;;
+      --scenes) shift; scene_names=""; while [ $# -gt 0 ] && [[ "$1" != --* ]]; do scene_names="${scene_names:+$scene_names,}$1"; shift; done ;;
       *) fail_usage "unknown parameter: $1" ;;
     esac
   done
@@ -110,7 +111,7 @@ EOF
         event "{\"Event\":\"SessionStarted\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"LoadAverage\":\"$load\"}"
         timeout "$timeout" nix develop "$target_dir" --command env \
           DISPLAY="$display" \
-          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" \
+          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" \
           VOWLS_BENCH_TARGET="$target_dir" VOWLS_BENCH_OUT="$(realpath "$records")" \
           VOWLS_BENCH_SCENES="$BENCH_DIR/scenes/rust-t3code-gpui.el" \
           "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1 || status=$?

@@ -104,6 +104,7 @@
 
 (defvar vowls-bench--pending nil "Queue of (SCHEDULED SEQ EVENT) for injected keys, oldest first.")
 (defvar vowls-bench--seq 0)
+(defvar vowls-bench--last-finish 0.0 "Time the last injected key finished.")
 (defvar vowls-bench--last-key-time nil)
 
 (defun vowls-bench--finish-key (command error)
@@ -111,6 +112,7 @@
 ERROR is non-nil when the command signaled."
   (when vowls-bench--pending
     (redisplay)
+    (setq vowls-bench--last-finish (float-time))
     (pcase-let ((`(,scheduled ,seq ,event) (pop vowls-bench--pending)))
       (vowls-bench-record
        'key :seq seq :key (format "%S" event) :command (format "%s" command)
@@ -124,6 +126,11 @@ ERROR is non-nil when the command signaled."
       (let ((orig command-error-function))
         (lambda (data context caller)
           (vowls-bench--finish-key this-command t)
+          (when (and vowls-bench--operation
+                     (memq this-command '(xref-find-references xref-find-definitions)))
+            (vowls-bench-record 'operation :name (plist-get vowls-bench--operation :name)
+                                :count :null :elapsed :null :error (error-message-string data))
+            (setq vowls-bench--operation nil))
           (funcall orig data context caller))))
 
 (defun vowls-bench--normalize (event)
@@ -266,7 +273,10 @@ a child that exits does not lower the total.  Ready means less than
   "Run STEPS ((SECONDS . FUNCTION) ...) at their scheduled times, then THEN.
 Each time is cumulative from the first step, so a late step does not
 shift the ones after it.  THEN runs 3 s after every injected key has
-finished."
+finished and the operation in flight has shown its results, or 120 s
+after the last step when the results never come.  Keys that stay
+pending for 15 s while no key finishes and none waits in
+`unread-command-events' are counted as lost."
   (let ((t0 (float-time)) (acc 0.0))
     (dolist (s steps)
       (setq acc (+ acc (car s)))
@@ -274,17 +284,45 @@ finished."
         (run-at-time (- at (float-time)) nil (lambda () (funcall f at)))))
     (run-at-time (+ acc 1.0) nil
                  (lambda ()
-                   (cl-labels ((check ()
-                                 (if (or vowls-bench--pending unread-command-events)
-                                     (run-at-time 0.5 nil #'check)
-                                   (run-at-time 3.0 nil then))))
-                     (check))))))
+                   (let ((deadline (+ t0 acc 120.0)))
+                     (cl-labels ((check ()
+                                   (if (and (or unread-command-events
+                                                vowls-bench--operation
+                                                (and vowls-bench--pending
+                                                     (< (- (float-time) vowls-bench--last-finish) 15)))
+                                            (< (float-time) deadline))
+                                       (run-at-time 0.5 nil #'check)
+                                     (run-at-time 3.0 nil then))))
+                       (check)))))))
+
+(defvar vowls-bench--expected-text nil
+  "(BUFFER . STRING) the scene expects to find typed into BUFFER.")
+
+(defun vowls-bench-expect-text (string)
+  "Return a step that expects STRING to be typed into the selected window's buffer."
+  (lambda (_scheduled)
+    (setq vowls-bench--expected-text (cons (window-buffer (selected-window)) string))))
 
 (defun vowls-bench--finish-scene ()
-  "Record the stalls and popups of the scene that just ended."
+  "Record the stalls, popups and lost keys of the scene that just ended."
+  (vowls-bench-close-xref)
   (let ((stalls vowls-bench--stalls))
     (vowls-bench-record
      'scene-end
+     :keys-lost (length vowls-bench--pending)
+     :buffer-tail
+     (if vowls-bench--expected-text
+         (with-current-buffer (car vowls-bench--expected-text)
+           (buffer-substring-no-properties (max (point-min) (- (point-max) 160)) (point-max)))
+       :null)
+     :typed-text-present
+     (if vowls-bench--expected-text
+         (if (with-current-buffer (car vowls-bench--expected-text)
+               (save-excursion
+                 (goto-char (point-min))
+                 (search-forward (cdr vowls-bench--expected-text) nil t)))
+             t :false)
+       :null)
      :stall-max (* 1000 (apply #'max 0 stalls))
      :stalls-over-50ms (cl-count-if (lambda (x) (> x 0.05)) stalls)
      :stalls-over-100ms (cl-count-if (lambda (x) (> x 0.1)) stalls)
@@ -307,6 +345,7 @@ finished."
         (kill-emacs 0))
     (let ((scene (car scenes)))
       (setq vowls-bench-scene (car scene)
+            vowls-bench--expected-text nil
             vowls-bench--stalls nil vowls-bench--popups nil
             vowls-bench--pending nil vowls-bench--last-key-time nil)
       (vowls-bench--run-steps
@@ -321,6 +360,11 @@ finished."
 (defvar vowls-bench-warm-up-function nil
   "Function called once the server is ready, before the scenes.")
 
+(defvar vowls-bench-scene-names
+  (and (getenv "VOWLS_BENCH_SCENE_NAMES")
+       (split-string (getenv "VOWLS_BENCH_SCENE_NAMES") "," t))
+  "Names of the scenes to replay; all scenes when nil.")
+
 (defun vowls-bench-main ()
   "Open the first file, wait for the server, and replay the scenes."
   (set-frame-parameter nil 'fullscreen 'maximized)
@@ -333,7 +377,10 @@ finished."
   (vowls-bench--wait-ready
    (lambda ()
      (when vowls-bench-warm-up-function (funcall vowls-bench-warm-up-function))
-     (vowls-bench--run-scenes vowls-bench-scenes))))
+     (vowls-bench--run-scenes
+      (if vowls-bench-scene-names
+          (seq-filter (lambda (s) (member (car s) vowls-bench-scene-names)) vowls-bench-scenes)
+        vowls-bench-scenes)))))
 
 (run-at-time 1 nil #'vowls-bench-main)
 
