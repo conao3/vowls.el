@@ -191,9 +191,15 @@ ERROR is non-nil when the command signaled."
 
 (defvar vowls-bench--popups nil)
 (advice-add 'corfu--setup :after
-            (lambda (&rest _)
+            (lambda (beg &rest _)
               (when vowls-bench--last-key-time
-                (push (- (float-time) vowls-bench--last-key-time) vowls-bench--popups))))
+                (push (- (float-time) vowls-bench--last-key-time) vowls-bench--popups)
+                ;; Where the popup opened: the last key and the input so far.
+                (vowls-bench-record
+                 'popup :seq vowls-bench--seq
+                 :ms (* 1000 (- (float-time) vowls-bench--last-key-time))
+                 :text (buffer-substring-no-properties (max (point-min) beg) (point))
+                 :line (buffer-substring-no-properties (line-beginning-position) (point))))))
 
 ;;; Operations: when results appear and how many
 

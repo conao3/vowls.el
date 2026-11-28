@@ -126,8 +126,8 @@ EOF
           VOWLS_BENCH_SCENES="$BENCH_DIR/scenes/rust-t3code-gpui.el" \
           "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1 || status=$?
         event "{\"Event\":\"SessionFinished\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"ExitStatus\":$status}"
-        printf '{"type":"session","client":"%s","corfu":"%s","round":%s,"exit":%s,"load":"%s","load_wait":%s}\n' \
-          "$c" "$p" "$r" "$status" "$load" "$waited" >> "$records"
+        printf '{"type":"session","client":"%s","corfu":"%s","round":%s,"exit":%s,"load":"%s","load_end":"%s","load_wait":%s}\n' \
+          "$c" "$p" "$r" "$status" "$load" "$(cut -d' ' -f1-3 /proc/loadavg)" "$waited" >> "$records"
         git -C "$target_dir" checkout --quiet -- .
       done
     done

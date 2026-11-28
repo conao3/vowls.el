@@ -43,7 +43,10 @@
 (global-set-key (kbd "<f5>") #'lsp-format-buffer)
 
 (setq vowls-bench-client-features
-      (list :version (lm-version (locate-library "lsp-mode.el"))
+      (list :version (let ((file (locate-library "lsp-mode.el")))
+                      (or (lm-version file)
+                          (and (string-match "lsp-mode-\\([0-9.]+\\)" file) (match-string 1 file))
+                          :null))
             :use-plists (if lsp-use-plists t :false)
             :semantic-tokens (if lsp-semantic-tokens-enable t :false)
             :inlay-hints (if lsp-inlay-hint-enable t :false)
