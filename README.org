@@ -6,31 +6,113 @@
 
 #+html: <p align="center"><a href="https://github.com/conao3/vowls.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/vowls.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/vowls.el"><img src="https://img.shields.io/static/v1?label=elispore&message=vowls.el&color=c96442" alt="Elispore"></a> <a href="https://github.com/conao3/vowls.el/releases"><img src="https://img.shields.io/github/v/tag/conao3/vowls.el" alt="Latest tag"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/vowls.el" alt="License: GPL-3.0"></a> <a href="vowls.el"><img src="https://img.shields.io/badge/Emacs-31.1%2B-7F5AB6" alt="Emacs 31.1+"></a> <a href="https://github.com/conao3/vowls.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/vowls.el?style=flat" alt="GitHub stars"></a></p>
 
-#+html: <p align="center"><a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#customize">Customize</a> | <a href="#contribution">Contribution</a> | <a href="#license">License</a></p>
+#+html: <p align="center"><a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#customize">Customize</a> | <a href="#benchmark">Benchmark</a> | <a href="#contribution">Contribution</a> | <a href="#license">License</a></p>
 
 #+html: <h1>vowls.el</h1>
 
 * Description
-Non-blocking LSP client for many servers per buffer.
+vowls is a Language Server Protocol client for Emacs that attaches
+several servers to one buffer and never waits for a server on the main
+thread.
+
+- *Nothing waits.* Every request returns a vow ([[https://github.com/conao3/vow.el][vow.el]]) and is
+  cancelled when typing or a newer request makes it useless.  Listing
+  the references of a symbol that the server needs 30 seconds for, or
+  formatting a long file, leaves typing as fast as without a server.
+- *Several servers per buffer.* Python can use ruff for lint and
+  formatting and ty for types and completion at the same time.  Each
+  server keeps its own diagnostics, and for each feature vowls asks
+  every server that supports it, or the one with the highest priority.
+- *Completion that keeps up.* The candidates a server already sent are
+  filtered locally while typing goes on, also when the server said
+  they are incomplete, and the popup is redrawn when new ones arrive.
+  It is tuned for [[https://github.com/minad/corfu][corfu]] and works with any UI that reads
+  =completion-at-point-functions=.
+- *Edits that arrive late still apply.* An answer computed for an older
+  version of the text (formatting, the imports of a completion) is
+  moved over the typing since then, unless the typing touched the text
+  it changes.
+
+vowls uses the =jsonrpc= library and the standard Emacs interfaces
+(capf, xref, Flymake, eldoc, imenu) and reads the server settings of
+Eglot (=eglot-server-programs=, =eglot-workspace-configuration=), so an
+Eglot configuration works as it is.
 
 * Install
+vowls needs Emacs 31.1 and vow.el.
+
 #+begin_src emacs-lisp
+  (leaf vow
+    :vc (:url "https://github.com/conao3/vow.el"))
+
   (leaf vowls
     :vc (:url "https://github.com/conao3/vowls.el"))
 #+end_src
 
 * Usage
+Attach the servers in the hooks of the major modes.
+
+#+begin_src emacs-lisp
+  (leaf vowls
+    :hook ((rust-mode-hook python-ts-mode-hook) . vowls-ensure)
+    :custom ((vowls-server-programs
+              . '((python-ts-mode . (("ruff" "server"
+                                      :vowls-features (:diagnostics :formatting :code-actions))
+                                     ("ty" "server")))))))
+#+end_src
+
+=vowls-ensure= returns at once; the servers start and initialize in the
+background.  In =rust-mode=, rust-analyzer comes from
+=eglot-server-programs=.
+
+| Key             | Command                    | What it does                                               |
+|-----------------+----------------------------+------------------------------------------------------------|
+| =M-.=           | =xref-find-definitions=    | Jump to the definition (waits at most =vowls-xref-wait=)     |
+| =M-?=           | =vowls-find-references=    | Open the list at once and fill it when the servers answer  |
+| =C-c C-l f=     | =vowls-format=             | Format the region or the buffer; the edits apply on arrival |
+| =C-c C-l r=     | =vowls-rename=             | Rename the symbol at point                                 |
+| =C-c C-l a=     | =vowls-code-actions=       | Offer the code actions of every server                     |
+| =C-c C-l s=     | =vowls-workspace-symbol=   | Search the symbols of the workspace                        |
+| =C-c C-l q=     | =vowls-shutdown=           | Shut the servers of the buffer down                        |
+
+Completion, diagnostics (Flymake), hover and signature help (eldoc),
+semantic tokens, inlay hints and imenu work without commands.  The mode
+line shows each server and its progress.
 
 * Customize
+- =vowls-server-programs=: servers for each major mode, in the format of
+  =eglot-server-programs=, where a mode can list several contacts.  A
+  contact can end with =:vowls-features= (the features to ask that
+  server for) and =:vowls-priority= (larger is asked first for features
+  one server answers, such as formatting and rename).
+- =vowls-workspace-configuration=: settings for the servers; when nil,
+  =eglot-workspace-configuration= is used.
+- =vowls-format-on-save=: format when saving.  Formatting computed while
+  idle is applied before saving; when the text changed since, the buffer
+  is saved, formatted, and saved again (=vowls-format-on-save-resave=).
+- =vowls-completion-refresh-function=: how the popup is redrawn when
+  candidates arrive (corfu by default).
+- =vowls-references-select=: select the references list (default nil,
+  so typing goes on in the source buffer).
+- =vowls-semantic-tokens=, =vowls-inlay-hints=, =vowls-on-type-formatting=:
+  turn these features off.
 
 * Contribution
 Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
 
 #+begin_src shell
   nix develop                       # Enter the development shell
-  make check                        # Run lint and test
+  make check                        # Run lint and the tests with fake servers
+  make integration                  # Run the tests with ruff and ty
   nix run                           # Start Emacs with vowls loaded
   nix fmt                           # Format the Nix files
+#+end_src
+
+Releases are made by the release workflow, which bumps the version,
+tags it and creates the GitHub Release:
+
+#+begin_src shell
+  gh workflow run release.yml --repo conao3/vowls.el --ref master -f version_bump=patch
 #+end_src
 
 * License
