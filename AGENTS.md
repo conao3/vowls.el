@@ -11,6 +11,23 @@
 - `flake.nix`: the development shell (Emacs, GNU Make, keg), `nix run` (Emacs with the package loaded), and `nix fmt`.
 - `.github/workflows/ci.yml`: runs `make check` on every Emacs version in the matrix.
 
+## Design
+
+The design is the spec `specs/ghq-github-com-conao3-vowls-el/001-nonblocking-multi-server-lsp-client.md` in conao3/agents-share. vowls is a client that competes with Eglot and lsp-mode: every request to a server is asynchronous and returns a vow (conao3/vow.el), so no command waits for a server on the main thread, and a buffer can use several servers at once.
+
+## Benchmark
+
+`bench/` replays editing sessions in a graphical Emacs and compares key latency and results with Eglot and lsp-mode. See `bench/README.md`.
+
+```sh
+nix run .#bench -- session run --clients eglot lsp-mode --rounds 5
+nix run .#bench -- report create --input-dir bench/results/<run>
+```
+
+- Without `DISPLAY` the runner starts Xvfb; never pass the display of a desktop someone is using.
+- A run of all clients takes several hours; split it with `--first-round` and `--rounds`.
+- Commit the results directory of a run that the README cites.
+
 ## Verification
 
 Run the checks inside the development shell:
