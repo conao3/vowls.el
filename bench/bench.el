@@ -95,6 +95,7 @@
 (defvar vowls-bench--tick-last nil)
 (defvar vowls-bench--stalls nil "Delays of the 10 ms timer in seconds.")
 (defvar vowls-bench--scene-start nil "Time the scene being replayed started.")
+(defvar vowls-bench--gc-start (cons 0 0.0) "(GCS-DONE . GC-ELAPSED) when the scene started.")
 (run-with-timer 0 0.01 (lambda ()
                          (let ((now (float-time)))
                            (when vowls-bench--tick-last
@@ -452,6 +453,8 @@ Return :null when EXPECTED is nil and :false when STRING is missing."
          (with-current-buffer (car vowls-bench--expected-format)
            (buffer-substring-no-properties (point-min) (min (point-max) (+ (point-min) 160))))
        :null)
+     :gc-count (- gcs-done (car vowls-bench--gc-start))
+     :gc-ms (* 1000 (- gc-elapsed (cdr vowls-bench--gc-start)))
      :stall-max (* 1000 (apply #'max 0 stalls))
      :stalls-over-50ms (cl-count-if (lambda (x) (> x 0.05)) stalls)
      :stalls-over-100ms (cl-count-if (lambda (x) (> x 0.1)) stalls)
@@ -482,6 +485,7 @@ Return :null when EXPECTED is nil and :false when STRING is missing."
          ;; scene (waiting, the warm-up) is not counted in it.
          (setq vowls-bench--tick-last nil)
          (setq vowls-bench-scene (car scene)
+               vowls-bench--gc-start (cons gcs-done gc-elapsed)
                vowls-bench--scene-start (float-time)
                vowls-bench--expected-text nil vowls-bench--expected-format nil
                vowls-bench--stalls nil vowls-bench--popups nil
