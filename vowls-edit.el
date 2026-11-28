@@ -93,20 +93,36 @@ With BEG and END, format that region."
                              :token token)
               (lambda (edits) (cons version edits)))))
 
+(defun vowls--retry-format (buffer retry)
+  "Call RETRY in BUFFER once typing stops for `vowls-format-idle-time'."
+  (with-current-buffer buffer
+    (when vowls--format-retry-timer (cancel-timer vowls--format-retry-timer))
+    (setq vowls--format-retry-timer
+          (run-with-idle-timer vowls-format-idle-time nil
+                               (lambda ()
+                                 (when (buffer-live-p buffer)
+                                   (with-current-buffer buffer
+                                     (setq vowls--format-retry-timer nil)
+                                     (funcall retry))))))))
+
 (defun vowls--apply-format (buffer server answer retry)
   "Apply ANSWER, (VERSION . EDITS) from SERVER, in BUFFER.
 When the edits conflict with typing, call RETRY once typing stops."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (unless (vowls-apply-text-edits (cdr answer) server (car answer))
-        (when vowls--format-retry-timer (cancel-timer vowls--format-retry-timer))
-        (setq vowls--format-retry-timer
-              (run-with-idle-timer vowls-format-idle-time nil
-                                   (lambda ()
-                                     (when (buffer-live-p buffer)
-                                       (with-current-buffer buffer
-                                         (setq vowls--format-retry-timer nil)
-                                         (funcall retry))))))))))
+        (vowls--retry-format buffer retry)))))
+
+(defun vowls--format-failed (buffer retry)
+  "Return a rejection handler of a formatting request in BUFFER.
+A request the server dropped because the document changed is sent
+again with RETRY once typing stops."
+  (lambda (reason)
+    (if (and (eq (car-safe reason) 'vowls-server-error)
+             (eql (nth 1 reason) vowls--content-modified)
+             (buffer-live-p buffer))
+        (vowls--retry-format buffer retry)
+      (vow-rejected reason))))
 
 (defun vowls-format-buffer ()
   "Format the buffer with its server, without waiting for the answer.
@@ -118,7 +134,8 @@ The edits are applied when they arrive; typing goes on meanwhile."
     (vowls-ignore-cancelled
      (vow-then (vowls--request-format server)
                (lambda (answer)
-                 (vowls--apply-format buffer server answer #'vowls-format-buffer))))))
+                 (vowls--apply-format buffer server answer #'vowls-format-buffer))
+               (vowls--format-failed buffer #'vowls-format-buffer)))))
 
 (defun vowls-format-region (beg end)
   "Format the region from BEG to END with its server, without waiting."
@@ -131,7 +148,8 @@ The edits are applied when they arrive; typing goes on meanwhile."
      (vow-then (vowls--request-format server beg end)
                (lambda (answer)
                  (vowls--apply-format buffer server answer
-                                      (lambda () (vowls-format-region b e))))))))
+                                      (lambda () (vowls-format-region b e))))
+               (vowls--format-failed buffer (lambda () (vowls-format-region b e)))))))
 
 (defun vowls-format ()
   "Format the active region, or the buffer when no region is active."

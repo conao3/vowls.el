@@ -265,8 +265,24 @@ character."
     (vowls-tests--wait-until (lambda () nil) 0.6)
     (buffer-string)))
 
+(defun vowls-tests--format-content-modified ()
+  "Format with a server that drops the first request; return the text."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact
+             :content_modified ["textDocument/formatting"]
+             :formatting (vector (vowls-tests--edit '(0 . 2) '(0 . 4) " "))))
+      "fn  x()\n"
+    (vowls-format-buffer)
+    (vowls-tests--wait-until (lambda () vowls--format-retry-timer) 3)
+    ;; Batch Emacs runs no idle timers; run the retry as idleness would.
+    (when vowls--format-retry-timer
+      (timer-event-handler vowls--format-retry-timer))
+    (vowls-tests--wait-until (lambda () (string-prefix-p "fn x" (buffer-string))) 3)
+    (buffer-string)))
+
 (cort-deftest vowls/format
   '((:equal (vowls-tests--format "typed\n") "fn x()\nlast\ntyped\n")
+    (:equal (vowls-tests--format-content-modified) "fn x()\n")
     (:equal (vowls-tests--format-conflict) "fn Z x()\n")))
 
 (defun vowls-tests--location (line)

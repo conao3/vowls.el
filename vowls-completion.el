@@ -47,11 +47,13 @@ no input arrives; automatic completion never waits."
   :group 'vowls)
 
 (defcustom vowls-completion-resolve-prefetch 10
-  "Number of the first candidates resolved in advance when an answer arrives."
+  "Number of the first candidates resolved in advance.
+They are resolved once typing pauses for `vowls-completion-requery-delay'
+seconds after an answer arrives."
   :type 'natnum
   :group 'vowls)
 
-(defcustom vowls-completion-requery-delay 0.1
+(defcustom vowls-completion-requery-delay 0.3
   "Seconds without typing before an incomplete answer is asked again.
 While typing goes on, the previous answer is filtered locally."
   :type 'number
@@ -84,7 +86,8 @@ It is called with no arguments and redraws the completion UI."
   (filtered nil :documentation "(GENERATION INPUT . CANDIDATES) of the last filtering.")
   (resolved (make-hash-table :test #'eq) :documentation "Map items to their resolved items.")
   (version 0 :documentation "Document version when the session started.")
-  (timer nil :documentation "Timer that asks again for incomplete answers."))
+  (timer nil :documentation "Timer that asks again for incomplete answers.")
+  (prefetch-timer nil :documentation "Timer that resolves the first candidates."))
 
 (cl-defstruct (vowls--answer (:constructor vowls--answer-create)
                              (:copier nil))
@@ -232,6 +235,9 @@ STRING and POINT give the input, used to highlight the candidates."
        (eq session (buffer-local-value 'vowls--completion-session
                                        (vowls--session-buffer session)))))
 
+(defconst vowls--completion-visible 10
+  "Number of the first candidates whose change makes the popup redraw.")
+
 (defun vowls--completion-request (session server input)
   "Ask SERVER for the candidates of SESSION for INPUT."
   (let ((token (vowls-token-create))
@@ -251,7 +257,10 @@ STRING and POINT give the input, used to highlight the candidates."
          (with-current-buffer buffer
            (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
            (let* ((items (if (plist-member result :items) (plist-get result :items) result))
-                  (incomplete (eq (plist-get result :isIncomplete) t)))
+                  (incomplete (eq (plist-get result :isIncomplete) t))
+                  (now (or (vowls--session-input session) ""))
+                  (before (seq-take (vowls--session-candidates session now)
+                                    vowls--completion-visible)))
              (setf (alist-get server (vowls--session-answers session))
                    (vowls--answer-create
                     :input input :incomplete incomplete :version version
@@ -259,8 +268,12 @@ STRING and POINT give the input, used to highlight the candidates."
                                         (append items nil))))
              (cl-incf (vowls--session-generation session))
              (vowls--completion-update session)
-             (vowls--completion-prefetch session server)
-             (funcall vowls-completion-refresh-function)))))
+             (vowls--completion-prefetch-later session server)
+             ;; Redraw only when the candidates the popup shows changed.
+             (unless (and before
+                          (equal before (seq-take (vowls--session-candidates session now)
+                                                  vowls--completion-visible)))
+               (funcall vowls-completion-refresh-function))))))
      (lambda (reason)
        (when (vowls--session-live-p session)
          (with-current-buffer buffer
@@ -302,6 +315,20 @@ seconds without typing, or at once when NOW is non-nil."
              (when (vowls--session-live-p session)
                (with-current-buffer buffer
                  (vowls--completion-update session t))))))))
+
+(defun vowls--completion-prefetch-later (session server)
+  "Resolve the first candidates of SESSION from SERVER once typing pauses."
+  (when-let* ((timer (vowls--session-prefetch-timer session)))
+    (cancel-timer timer))
+  (let ((buffer (current-buffer)))
+    (setf (vowls--session-prefetch-timer session)
+          (run-with-timer
+           vowls-completion-requery-delay nil
+           (lambda ()
+             (setf (vowls--session-prefetch-timer session) nil)
+             (when (and (vowls--session-live-p session) (buffer-live-p buffer))
+               (with-current-buffer buffer
+                 (vowls--completion-prefetch session server))))))))
 
 (defun vowls--completion-prefetch (session server)
   "Resolve the first candidates of SESSION from SERVER in advance."
@@ -351,6 +378,9 @@ seconds without typing, or at once when NOW is non-nil."
   (when-let* ((timer (vowls--session-timer session)))
     (cancel-timer timer)
     (setf (vowls--session-timer session) nil))
+  (when-let* ((timer (vowls--session-prefetch-timer session)))
+    (cancel-timer timer)
+    (setf (vowls--session-prefetch-timer session) nil))
   (dolist (entry (vowls--session-inflight session))
     (vowls-token-cancel (cdr entry)))
   (setf (vowls--session-inflight session) nil)

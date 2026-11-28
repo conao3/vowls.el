@@ -25,9 +25,17 @@
 
 (setq vowls-bench-client-connect #'ignore)
 
+(defun vowls-bench-none-operation ()
+  "Record that the operation in flight has no results, without a server."
+  (interactive)
+  (when vowls-bench--operation
+    (vowls-bench-record 'operation :name (plist-get vowls-bench--operation :name)
+                        :count :null :elapsed :null)
+    (setq vowls-bench--operation nil)))
+
 (global-set-key (kbd "<f5>") #'ignore)
-(global-set-key (kbd "M-?") #'ignore)
-(global-set-key (kbd "M-.") #'ignore)
+(global-set-key (kbd "M-?") #'vowls-bench-none-operation)
+(global-set-key (kbd "M-.") #'vowls-bench-none-operation)
 
 (setq vowls-bench-client-features (list :lsp :false))
 
