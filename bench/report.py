@@ -80,7 +80,7 @@ def write_report(directory, records):
     clients = [c for c in CLIENT_LABELS if any(g[1] == c for g in sessions)]
     out = ["# Benchmark report", ""]
     out.append(f"Emacs {env['Emacs']}, {env['Cpu']} ({env['Cores']} threads), target {env['Target']} at `{env['TargetRev'][:7]}`, "
-               f"{len({r['round'] for r in records if r['type'] == 'session'})} rounds, display: {env['Display']}, key input: {env.get('KeyInput', 'unread')}, date {env['Date']}.")
+               f"{len({r['round'] for r in records if r['type'] == 'session'})} rounds, display: {env['Display']}, key input: {env.get('KeyInput', 'unread')}, date {env['Date']}, vowls.el at `{env.get('VowlsRev', 'unknown')}`.")
     out.append("")
     failed = [(g, s) for g, ss in sessions.items() for s in ss if s["exit"] != 0]
     if failed:

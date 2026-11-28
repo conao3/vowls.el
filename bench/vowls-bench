@@ -99,7 +99,9 @@ session_run() {
   "Target": "$TARGET_URL",
   "TargetRev": "$TARGET_REV",
   "Display": "$( [ -n "$XVFB_PID" ] && echo Xvfb || echo external )",
-  "KeyInput": "$key_input"
+  "KeyInput": "$key_input",
+  "VowlsRev": "${VOWLS_BENCH_REV:-unknown}",
+  "MaxLoad": $max_load
 }
 EOF
 

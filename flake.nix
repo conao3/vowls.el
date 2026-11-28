@@ -13,7 +13,7 @@
   };
 
   outputs =
-    inputs@{ flake-parts, ... }:
+    inputs@{ self, flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
@@ -80,6 +80,7 @@
             ];
             text = ''
               export VOWLS_BENCH_EMACS=${benchEmacs}/bin/emacs
+              export VOWLS_BENCH_REV="''${VOWLS_BENCH_REV:-${self.shortRev or self.dirtyShortRev or "unknown"}}"
               export VOWLS_BENCH_DIR="''${VOWLS_BENCH_DIR:-${./bench}}"
               exec bash ${./bench/vowls-bench} "$@"
             '';
