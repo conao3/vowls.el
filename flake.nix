@@ -80,6 +80,7 @@
             ];
             text = ''
               export VOWLS_BENCH_EMACS=${benchEmacs}/bin/emacs
+              export VOWLS_BENCH_NIXPKGS_REV=${inputs.nixpkgs.rev}
               export VOWLS_BENCH_REV="''${VOWLS_BENCH_REV:-${self.shortRev or self.dirtyShortRev or "unknown"}}"
               export VOWLS_BENCH_DIR="''${VOWLS_BENCH_DIR:-${./bench}}"
               exec bash ${./bench/vowls-bench} "$@"

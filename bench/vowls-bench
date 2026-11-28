@@ -4,7 +4,7 @@
 #   vowls-bench session run [--clients NAME ...] [--rounds N] [--time-budget SECONDS]
 #                           [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
 #                           [--session-timeout SECONDS] [--key-input unread|xdotool] [--first-round N] [--scenes NAME ...]
-#   vowls-bench report create --input-dir DIR
+#   vowls-bench report create --input-dir DIR [--baseline-dir DIR]
 #   vowls-bench help
 #
 # Environment: VOWLS_BENCH_EMACS (the Emacs to run), VOWLS_BENCH_DIR (the bench directory).
@@ -23,19 +23,29 @@ usage() {
 vowls-bench session run [--clients NAME ...] [--rounds N] [--time-budget SECONDS]
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
-                        [--first-round N] [--scenes NAME ...]vowls-bench report create --input-dir DIR
+                        [--first-round N] [--scenes NAME ...]vowls-bench report create --input-dir DIR [--baseline-dir DIR]
 vowls-bench help
 
 Clients:        none eglot eglot-booster-io control-async lsp-mode lsp-mode-booster vowls
 EOF
 }
 
+# The hash of each client file, as "name=hash name=hash ...".  A client
+# file that loads another one is hashed together with every other file.
+client_hashes() {
+  local f all=""
+  for f in "$BENCH_DIR"/clients/*.el; do
+    all="$all $(basename "$f" .el)=$(cat "$f" $(sed -n 's/.*(load (expand-file-name "\([a-z-]*\)".*/\1/p' "$f" | sed "s|.*|$BENCH_DIR/clients/&.el|") | sha256sum | cut -c1-16)"
+  done
+  printf '%s' "${all# }"
+}
+
 fail_usage() { echo "{\"Error\":\"$1\"}" >&2; exit 252; }
 event() { printf '%s\n' "$1"; }
 
 session_run() {
-  local clients=(none eglot lsp-mode vowls)
-  local rounds=2 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=600 time_budget=1800 key_input=unread first_round=1 scene_names="" 
+  local clients=(vowls)
+  local rounds=5 output_dir="" target_dir="" display="${DISPLAY:-}" timeout=600 time_budget=1800 key_input=unread first_round=1 scene_names="" 
   while [ $# -gt 0 ]; do
     case "$1" in
       --clients) shift; clients=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do clients+=("$1"); shift; done ;;
@@ -91,7 +101,10 @@ session_run() {
   "Display": "$( [ -n "$XVFB_PID" ] && echo Xvfb || echo external )",
   "KeyInput": "$key_input",
   "VowlsRev": "${VOWLS_BENCH_REV:-unknown}",
-  "TimeBudgetSeconds": $time_budget
+  "TimeBudgetSeconds": $time_budget,
+  "NixpkgsRev": "${VOWLS_BENCH_NIXPKGS_REV:-unknown}",
+  "HarnessHash": "$(cat "$BENCH_DIR/bench.el" "$BENCH_DIR/scenes/rust-t3code-gpui.el" | sha256sum | cut -c1-16)",
+  "ClientHashes": "$(client_hashes)"
 }
 EOF
 
@@ -136,15 +149,16 @@ EOF
 }
 
 report_create() {
-  local input_dir=""
+  local input_dir="" baseline_dir=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --input-dir) input_dir="${2:?}"; shift 2 ;;
+      --baseline-dir) baseline_dir="${2:?}"; shift 2 ;;
       *) fail_usage "unknown parameter: $1" ;;
     esac
   done
   [ -n "$input_dir" ] || fail_usage "--input-dir is required"
-  python3 -I "$BENCH_DIR/report.py" "$input_dir"
+  python3 -I "$BENCH_DIR/report.py" "$input_dir" ${baseline_dir:+"$baseline_dir"}
 }
 
 case "${1:-help} ${2:-}" in

@@ -1,6 +1,6 @@
 """Summarize bench records (records.jsonl) into report.md and SVG charts.
 
-Usage: python3 report.py DIR
+Usage: python3 report.py DIR [BASELINE_DIR]
 """
 
 import collections
@@ -81,6 +81,33 @@ def complete_rounds(records):
     return [r for r in records if r.get("round") not in bad], sorted(bad)
 
 
+BASELINE_KEYS = ["Cpu", "Cores", "Emacs", "TargetRev", "NixpkgsRev", "HarnessHash", "KeyInput", "Display"]
+
+
+def client_hashes(env):
+    return dict(x.split("=") for x in env.get("ClientHashes", "").split())
+
+
+def with_baseline(directory, records, baseline):
+    """Add the records of the clients that only BASELINE measured.
+
+    The conditions of the two runs must be the same; otherwise exit.  A run
+    is valid to compare only with the clients whose files did not change.
+    """
+    run, base = (json.loads((d / "environment.json").read_text()) for d in (directory, baseline))
+    differ = [f"{k}: {base.get(k)} (baseline) and {run.get(k)}" for k in BASELINE_KEYS if base.get(k) != run.get(k) or k not in run]
+    if differ:
+        sys.exit("The baseline was measured under other conditions: " + "; ".join(differ))
+    measured = {r["client"] for r in records}
+    base_records, _ = complete_rounds(load(baseline))
+    clients = {r["client"] for r in base_records} - measured
+    stale = [c for c in sorted(clients) if client_hashes(base).get(c) != client_hashes(run).get(c)]
+    if stale:
+        sys.exit("These baseline clients changed, measure them again: " + ", ".join(stale))
+    added = [r for r in base_records if r["client"] in clients]
+    return records + added, {"Baseline": baseline.name, "Clients": sorted(clients), "Date": base["Date"], "VowlsRev": base.get("VowlsRev")}
+
+
 def summarize(records):
     keys = collections.defaultdict(list)
     mismatches = collections.Counter()
@@ -116,7 +143,7 @@ def summarize(records):
     return keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features
 
 
-def write_report(directory, records):
+def write_report(directory, records, used=None):
     keys, mismatches, errors, scene_ends, operations, sessions, stalls, popup_records, features = summarize(records)
     env = json.loads((directory / "environment.json").read_text())
     profiles = sorted({g[0] for g in keys})
@@ -125,6 +152,10 @@ def write_report(directory, records):
     out.append(f"Emacs {env['Emacs']}, {env['Cpu']} ({env['Cores']} threads), target {env['Target']} at `{env['TargetRev'][:7]}`, "
                f"{len({r['round'] for r in records if r['type'] == 'session'})} rounds, display: {env['Display']}, key input: {env.get('KeyInput', 'unread')}, date {env['Date']}, vowls.el at `{env.get('VowlsRev', 'unknown')}`.")
     out.append("")
+    if used:
+        out.append(f"From the baseline `{used['Baseline']}` ({used['Date']}): {', '.join(CLIENT_LABELS[c] for c in used['Clients'])}. "
+                   "The other clients were measured in this run.")
+        out.append("")
     out.append("Load average (1 minute) at the start and the end of the sessions: "
                + ", ".join(f"{s['load'].split()[0]} to {s.get('load_end', '-').split()[0]} ({c}, round {s['round']})"
                            for c, ss in sessions.items() for s in ss) + ".")
@@ -186,7 +217,6 @@ def write_report(directory, records):
                 out.append(f"| {scene} | {CLIENT_LABELS[client]} | {len(long)} | {fmt(max(x['ms'] for x in long))} "
                            f"| {', '.join(f'`{c}` ×{n}' for c, n in common)} |")
         out.append("")
-        rounds = max(1, len({r["round"] for r in records if r["type"] == "session"}))
         places = {c: popup_records.get((profile, c), []) for c in clients}
         if any(places.values()):
             out.append("Completion popups in the typing scene, per round: how many opened, at how many places "
@@ -198,6 +228,7 @@ def write_report(directory, records):
                 ps = [x for x in places[c] if x.get("scene") == "typing"]
                 if not ps:
                     continue
+                rounds = max(1, len({r["round"] for r in sessions[c]}))
                 out.append(f"| {CLIENT_LABELS[c]} | {len(ps) / rounds:.1f} | "
                            f"{len({(x['round'], x['line'].strip()) for x in ps}) / rounds:.1f} | "
                            f"{fmt(statistics.median(x['ms'] for x in ps))} |")
@@ -327,8 +358,12 @@ def write_summary(directory, records):
 
 if __name__ == "__main__":
     directory = pathlib.Path(sys.argv[1])
+    baseline = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
     records, dropped = complete_rounds(load(directory))
-    write_report(directory, records)
+    used = None
+    if baseline:
+        records, used = with_baseline(directory, records, baseline)
+    write_report(directory, records, used)
     write_summary(directory, records)
     if dropped:
         print(json.dumps({"IncompleteRoundsLeftOut": dropped}))

@@ -7,12 +7,18 @@ returning the same results as Eglot and lsp-mode.
 
 ```sh
 nix run .#bench -- session run
-nix run .#bench -- report create --input-dir bench/results/<run>
+nix run .#bench -- report create --input-dir bench/results/<run> --baseline-dir bench/results/<baseline>
 ```
 
-A run takes at most 30 minutes (`--time-budget 1800`): by default two
-rounds of `none`, `eglot`, `lsp-mode` and `vowls`.  Choose other clients
-with `--clients`.  When the budget ends inside a round, `report create`
+A run takes at most 30 minutes (`--time-budget 1800`): by default five
+rounds of `vowls`.  The other clients do not change with vowls, so they
+are measured once and kept as a baseline.  Run them with `--clients none
+eglot lsp-mode` (with `--rounds` and `--first-round` to split them into
+runs of 30 minutes in the same output directory) when the harness, the
+target, nixpkgs or the machine changes.  `report create --baseline-dir`
+adds the clients of the baseline to the report; it refuses a baseline
+measured under other conditions (CPU, Emacs, nixpkgs, target, harness
+files) or with other client files.  When the budget ends inside a round, `report create`
 leaves that round out.  Building the Emacs of the flake and the proc
 macros of the target the first time is not counted.
 
