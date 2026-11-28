@@ -119,7 +119,7 @@ EOF
         event "{\"Event\":\"SessionStarted\",\"Client\":\"$c\",\"CorfuProfile\":\"$p\",\"Round\":$r,\"LoadAverage\":\"$load\"}"
         timeout "$timeout" nix develop "$target_dir" --command env \
           DISPLAY="$display" \
-          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" VOWLS_BENCH_PROFILE="${VOWLS_BENCH_PROFILE:-}" VOWLS_BENCH_PROFILE_MODE="${VOWLS_BENCH_PROFILE_MODE:-cpu}" \
+          VOWLS_BENCH_CLIENT="$c" VOWLS_BENCH_CORFU="$p" VOWLS_BENCH_ROUND="$r" VOWLS_BENCH_INPUT="$key_input" VOWLS_BENCH_SCENE_NAMES="$scene_names" VOWLS_BENCH_PROFILE="${VOWLS_BENCH_PROFILE:-}" VOWLS_BENCH_PROFILE_MODE="${VOWLS_BENCH_PROFILE_MODE:-cpu}" VOWLS_BENCH_TRACE_WAITS="${VOWLS_BENCH_TRACE_WAITS:-}" \
           VOWLS_BENCH_TARGET="$target_dir" VOWLS_BENCH_OUT="$(realpath "$records")" \
           VOWLS_BENCH_SCENES="$BENCH_DIR/scenes/rust-t3code-gpui.el" \
           "$EMACS" -Q -l "$BENCH_DIR/bench.el" </dev/null >/dev/null 2>&1 || status=$?

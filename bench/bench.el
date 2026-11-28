@@ -287,6 +287,41 @@ ERROR is non-nil when the command signaled."
           (insert "\n* Call tree\n")
           (vowls-bench--profile-tree (profiler-calltree-build log) 40))))))
 
+;;; Waits
+
+(defun vowls-bench--caller ()
+  "Return the names of the functions that called the advised one."
+  (let ((names nil) (seen nil))
+    (mapbacktrace
+     (lambda (_evald fun _args _flags)
+       (cond ((memq fun '(process-send-string accept-process-output sit-for sleep-for))
+              (setq seen t))
+             ((and seen (symbolp fun) (< (length names) 6)
+                   (not (memq fun '(apply funcall prog1 let let* progn if when))))
+              (push (symbol-name fun) names)))))
+    (string-join (nreverse names) " < ")))
+
+(when (equal (getenv "VOWLS_BENCH_TRACE_WAITS") "1")
+  (dolist (fn '(process-send-string accept-process-output sit-for sleep-for))
+    (advice-add fn :around
+                (let ((name fn))
+                  (lambda (orig &rest args)
+                    (let ((start (float-time)))
+                      (prog1 (apply orig args)
+                        (let ((ms (* 1000 (- (float-time) start))))
+                          (when (and vowls-bench-scene (> ms 10))
+                            (let ((data (and (eq name 'process-send-string) (stringp (cadr args))
+                                             (cadr args))))
+                              (vowls-bench-record
+                               'wait :fn (symbol-name name) :ms ms
+                               :caller (vowls-bench--caller)
+                               :bytes (if data (string-bytes data) :null)
+                               :method (or (and data (string-match "\"method\":\"\\([^\"]+\\)\"" data)
+                                                (match-string 1 data))
+                                           :null)
+                               :command (format "%s" this-command)
+                               :at (* 1000 (- start vowls-bench--scene-start)))))))))))))
+
 ;;; Readiness
 
 (defun vowls-bench--descendants ()

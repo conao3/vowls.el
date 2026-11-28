@@ -112,7 +112,7 @@ A change before MARKER makes the cache invalid.")
          (mark (and cache (marker-position (car cache))))
          (line (cond ((and mark (<= mark pos) (< (- pos mark) 20000))
                       (+ (cdr cache) (vowls--count-newlines mark pos)))
-                     ((and mark (< (- mark pos) 20000))
+                     ((and mark (> mark pos) (< (- mark pos) 20000))
                       (- (cdr cache) (vowls--count-newlines pos mark)))
                      (t (1- (line-number-at-pos pos t))))))
     (if cache
@@ -281,14 +281,20 @@ END leaves the region before it."
     (run-hooks 'vowls-document-send-functions)))
 
 (defun vowls--before-change (beg end)
-  "Remember the LSP positions of BEG and END before they change."
+  "Remember the LSP positions of BEG and END before they change.
+An error here would make Emacs drop the hook, so an error only makes
+the next change send the whole document."
   (when vowls--servers
-    (save-restriction
-      (widen)
-      ;; END first, so the line cache is left at BEG, before the change.
-      (let* ((e (vowls--line-prefix end))
-             (s (vowls--line-prefix beg)))
-        (setq vowls--before-change (list beg end (car s) (cdr s) (car e) (cdr e)))))))
+    (condition-case err
+        (save-restriction
+          (widen)
+          ;; END first, so the line cache is left at BEG, before the change.
+          (let* ((e (vowls--line-prefix end))
+                 (s (vowls--line-prefix beg)))
+            (setq vowls--before-change (list beg end (car s) (cdr s) (car e) (cdr e)))))
+      (error
+       (setq vowls--before-change nil vowls--line-cache nil)
+       (message "[vowls] %s" (error-message-string err))))))
 
 (defun vowls--after-change (beg end old-len)
   "Record the change of OLD-LEN characters at BEG to END."

@@ -105,6 +105,22 @@ Point is at the start of the buffer.  The servers are shut down after."
       (insert "end")
       (equal (vowls-tests--server-text server) (buffer-string)))))
 
+(defun vowls-tests--sync-far ()
+  "Edit the start and then far after it; return the pending changes as sent."
+  (vowls-tests--with-buffer (list (vowls-tests--contact))
+      (concat "head\n" (make-string 30000 ?x) "\ntail\n")
+    (let ((server (car vowls--servers)))
+      (goto-char (point-min))
+      (insert "A")
+      (goto-char (point-max))
+      (insert "Z")
+      (list (cl-notany (lambda (c) (eq (cadr c) 'full)) vowls--pending-changes)
+            (memq #'vowls--before-change before-change-functions)
+            (equal (vowls-tests--server-text server) (buffer-string))))))
+
+(cort-deftest vowls/sync-far
+  '((:equal (mapcar (lambda (x) (and x t)) (vowls-tests--sync-far)) '(t t t))))
+
 (cort-deftest vowls/sync
   '((:eq (vowls-tests--sync "utf-16") t)
     (:eq (vowls-tests--sync "utf-8") t)
