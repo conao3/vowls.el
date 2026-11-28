@@ -95,6 +95,12 @@ the default delay and prefix) and `aggressive` (`corfu-auto-delay` 0,
 - The references window is displayed without being selected, so the keys
   typed while waiting go to the source buffer for every client.
 
+A session counts when the 1-minute load average was at most 6 when it
+started and at most 12 when it ended.  `report create` leaves out every
+round that has a session that does not count, for all clients, and
+prints the rounds it left out.  Pass a long `--load-wait` so the runner
+waits for a calm machine.
+
 ## Display and key input
 
 Without `DISPLAY`, the runner starts Xvfb and openbox. Pass `--display`

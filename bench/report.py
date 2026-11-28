@@ -62,6 +62,31 @@ def kept_text(record):
     return kept
 
 
+MAX_LOAD_START, MAX_LOAD_END = 6.0, 12.0
+
+
+def noisy_rounds(records):
+    """Return the rounds with a session that ran while the machine was busy.
+
+    A session counts when the 1-minute load average was at most MAX_LOAD_START
+    when it started and MAX_LOAD_END when it ended.  A round is dropped for
+    every client when one of its sessions does not count.
+    """
+    bad = set()
+    for r in records:
+        if r["type"] != "session" or "load_end" not in r:
+            continue
+        start, end = float(r["load"].split()[0]), float(r["load_end"].split()[0])
+        if start > MAX_LOAD_START or end > MAX_LOAD_END:
+            bad.add(r["round"])
+    return bad
+
+
+def drop_noisy(records):
+    bad = noisy_rounds(records)
+    return [r for r in records if r.get("round") not in bad], sorted(bad)
+
+
 def summarize(records):
     keys = collections.defaultdict(list)
     mismatches = collections.Counter()
@@ -304,6 +329,9 @@ def write_summary(directory, records):
 
 if __name__ == "__main__":
     directory = pathlib.Path(sys.argv[1])
-    write_report(directory, load(directory))
-    write_summary(directory, load(directory))
+    records, dropped = drop_noisy(load(directory))
+    write_report(directory, records)
+    write_summary(directory, records)
+    if dropped:
+        print(json.dumps({"RoundsDroppedForLoad": dropped}))
     print(json.dumps({"Report": str(directory / "report.md")}))
