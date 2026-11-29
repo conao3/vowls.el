@@ -228,6 +228,23 @@ character."
             vowls--change-log (reverse (mapcar (lambda (c) (cons (cl-incf v) c)) changes)))
       (vowls-map-region beg end 0))))
 
+(defun vowls-tests--propertize ()
+  "Return whether the syntax properties reach the end of a long buffer later.
+An edit at its start makes them stale."
+  (with-temp-buffer
+    (insert (make-string 100000 ?x))
+    (let ((parse-sexp-lookup-properties t)
+          (syntax-propertize-function (lambda (_beg _end))))
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (insert "y")
+      (vowls--propertize-ahead (point-min) (point-max))
+      (vowls-tests--wait-until (lambda () (>= syntax-propertize--done (point-max))) 5)
+      (>= syntax-propertize--done (point-max)))))
+
+(cort-deftest vowls/propertize
+  '((:eq (vowls-tests--propertize) t)))
+
 (cort-deftest vowls/map-region
   '((:equal (vowls-tests--map 10 20 '((30 0 5))) '(10 . 20))
     (:equal (vowls-tests--map 10 20 '((1 0 5))) '(15 . 25))

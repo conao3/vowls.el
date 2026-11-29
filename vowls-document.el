@@ -407,6 +407,44 @@ Regions with the same start are applied in their order, as LSP says."
                 (delete-region beg end)
                 (insert text)))))))))
 
+(defvar-local vowls--propertize-timer nil
+  "Timer that renews the syntax properties after edits.")
+
+(defconst vowls--propertize-step 30000
+  "Number of characters whose syntax properties are renewed at a time.")
+
+(defun vowls--propertize-ahead (from to)
+  "Renew the syntax properties from FROM to TO, a step at a time.
+An edit makes Emacs compute them again up to the text that is shown,
+which the next key would wait for in a long file.  Stop while input
+waits, and go on when it was handled."
+  (when vowls--propertize-timer (cancel-timer vowls--propertize-timer))
+  (let ((buffer (current-buffer)))
+    (setq vowls--propertize-timer
+          (run-with-timer
+           0.005 nil
+           (lambda ()
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (setq vowls--propertize-timer nil)
+                 (if (input-pending-p)
+                     (vowls--propertize-ahead from to)
+                   (let ((next (min to (+ from vowls--propertize-step) (point-max))))
+                     (save-restriction
+                       (widen)
+                       (syntax-propertize next)
+                       (syntax-ppss next))
+                     (when (< next (min to (point-max)))
+                       (vowls--propertize-ahead next to)))))))))))
+
+(defun vowls--propertize-after-edits (beg)
+  "Renew the syntax properties from BEG to what is shown of the buffer."
+  (when-let* ((window (get-buffer-window)))
+    (let ((end (window-end window)))
+      (when (and parse-sexp-lookup-properties
+                 (> (- end beg) vowls--propertize-step))
+        (vowls--propertize-ahead beg end)))))
+
 (defun vowls-apply-text-edits (edits server &optional version)
   "Apply the LSP text EDITS from SERVER to the current buffer.
 VERSION is the document version the edits were computed for; when it
@@ -417,6 +455,7 @@ overlaps such a change, and t otherwise."
       t
     (when-let* ((regions (vowls-edit-regions-at-version edits server (or version vowls--version))))
       (vowls-apply-regions regions)
+      (vowls--propertize-after-edits (apply #'min (mapcar #'car regions)))
       t)))
 
 (defvar-local vowls--snapshots nil
