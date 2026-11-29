@@ -112,37 +112,37 @@ rust-analyzer) with Emacs 31.1 on a quiet 4 core Xeon cloud machine
 (load average about 1).  Every client has the real rust-mode and corfu
 and its own defaults.  vowls ran 5 rounds and the other clients 3.
 
-[[file:bench/results/2026-11-29-cloud/vowls/summary-default.svg]]
+[[file:bench/results/2026-11-29-cloud/vowls-6900513/summary-default.svg]]
 
-[[file:bench/results/2026-11-29-cloud/vowls/summary-aggressive.svg]]
+[[file:bench/results/2026-11-29-cloud/vowls-6900513/summary-aggressive.svg]]
 
 Key latency p99 in ms, lower is better, from the scheduled time of a key
 until the frame is redisplayed (=corfu-auto-delay= default / =corfu-auto-delay= 0):
 
 | What happens                                             |  no LSP | eglot           | lsp-mode               | vowls   |
 |----------------------------------------------------------+---------+-----------------+------------------------+---------|
-| Type with completion                                     | 25 / 27 | 229 / 278       | 52 / 52                | 45 / 49 |
-| Type while the references of =HashMap::get= are searched   | 31 / 24 | 38,488 / 34,167 | lost 78 / 39 keys      | 35 / 39 |
-| Type while a 3,093 line file is formatted                | 20 / 9  | 1,143 / 987     | 904 / 764              | 35 / 26 |
-| Scroll a 3,093 line file                                 | 33 / 521 | 51 / 63        | 53 / 63                | 47 / 48 |
+| Type with completion                                     | 25 / 27 | 229 / 278       | 52 / 52                | 43 / 44 |
+| Type while the references of =HashMap::get= are searched   | 31 / 24 | 38,488 / 34,167 | lost 78 / 39 keys      | 35 / 38 |
+| Type while a 3,093 line file is formatted                | 20 / 9  | 1,143 / 987     | 904 / 764              | 33 / 41 |
+| Scroll a 3,093 line file                                 | 33 / 521 | 51 / 63        | 53 / 63                | 54 / 40 |
 
 - vowls and eglot list the same 280 references.  eglot stops until the
   list is complete; lsp-mode gives up after 10 s and loses the keys typed
-  while it waited.  With vowls the list takes longer (37 s and 41 s
+  while it waited.  With vowls the list takes longer (39 s and 40 s
   against 34 s and 32 s), because rust-analyzer drops the search at every
   edit and vowls starts it again, while typing goes on.
 - All clients formatted the file.  The table counts the keys from the
-  formatting command; the jump to the end of the file before it takes up
-  to 81 ms with vowls and about 50 ms without a server.
-- The longest main-thread stall of vowls was 71 ms (191 ms in lsp-mode,
+  formatting command.  Each corfu setting has 76 to 114 such keys, so
+  its p99 is one of the slowest keys.
+- The longest main-thread stall of vowls was 61 ms (191 ms in lsp-mode,
   354 ms in eglot).
-- With automatic completion, vowls opened the popup 14.2 / 32.8 times per
+- With automatic completion, vowls opened the popup 14.2 / 33.8 times per
   typing round (eglot 4.0 / 5.3, lsp-mode 4.0 / 5.7), a median of
-  87 / 76 ms after the key.
+  81 / 78 ms after the key.
 - The one 521 ms scroll without a server is a single outlier.
 
-The raw records and the full report are in
-[[file:bench/results/2026-11-29-cloud/vowls/report.md][bench/results/2026-11-29-cloud]], and [[file:bench/README.md][bench/README.md]] explains the
+vowls was measured at commit 6900513.  The raw records and the full report are in
+[[file:bench/results/2026-11-29-cloud/vowls-6900513/report.md][bench/results/2026-11-29-cloud]], and [[file:bench/README.md][bench/README.md]] explains the
 measurement.  To repeat it:
 
 #+begin_src shell

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="554" viewBox="0 0 720 554" font-family="sans-serif" font-size="13">
+<rect width="720" height="554" fill="#fcfcfb"/>
+<text x="10" y="24" font-size="15" font-weight="600" fill="#0b0b0b">Keys per second at the p99 latency, corfu default (higher is better)</text>
+<text x="10" y="58" font-size="13" font-weight="600" fill="#0b0b0b">Typing with completion</text>
+<text x="142" y="81" text-anchor="end" fill="#52514e">no LSP (floor)</text>
+<rect x="150" y="68" width="352.9" height="18" rx="4" fill="#8a8984"/>
+<text x="508.9" y="81" fill="#0b0b0b">40.2</text>
+<text x="142" y="105" text-anchor="end" fill="#52514e">eglot</text>
+<rect x="150" y="92" width="38.2" height="18" rx="4" fill="#eb6834"/>
+<text x="194.2" y="105" fill="#0b0b0b">4.4</text>
+<text x="142" y="129" text-anchor="end" fill="#52514e">lsp-mode (plists)</text>
+<rect x="150" y="116" width="167.6" height="18" rx="4" fill="#1baf7a"/>
+<text x="323.6" y="129" fill="#0b0b0b">19.1</text>
+<text x="142" y="153" text-anchor="end" fill="#52514e">vowls</text>
+<rect x="150" y="140" width="209.9" height="18" rx="4" fill="#2a78d6"/>
+<text x="365.9" y="153" fill="#0b0b0b">23.9</text>
+<text x="10" y="184" font-size="13" font-weight="600" fill="#0b0b0b">Typing while std references are searched</text>
+<text x="142" y="207" text-anchor="end" fill="#52514e">no LSP (floor)</text>
+<rect x="150" y="194" width="287.0" height="18" rx="4" fill="#8a8984"/>
+<text x="443.0" y="207" fill="#0b0b0b">32.7</text>
+<text x="142" y="231" text-anchor="end" fill="#52514e">eglot</text>
+<rect x="150" y="218" width="2.0" height="18" rx="4" fill="#eb6834"/>
+<text x="158.0" y="231" fill="#0b0b0b">0.0</text>
+<text x="142" y="255" text-anchor="end" fill="#52514e">lsp-mode (plists)</text>
+<text x="156.0" y="255" fill="#0b0b0b">no result: keys lost</text>
+<text x="142" y="279" text-anchor="end" fill="#52514e">vowls</text>
+<rect x="150" y="266" width="278.1" height="18" rx="4" fill="#2a78d6"/>
+<text x="434.1" y="279" fill="#0b0b0b">31.7</text>
+<text x="10" y="310" font-size="13" font-weight="600" fill="#0b0b0b">Typing while a 3,093 line file is formatted</text>
+<text x="142" y="333" text-anchor="end" fill="#52514e">no LSP (floor)</text>
+<rect x="150" y="320" width="430.0" height="18" rx="4" fill="#8a8984"/>
+<text x="586.0" y="333" fill="#0b0b0b">49.0</text>
+<text x="142" y="357" text-anchor="end" fill="#52514e">eglot</text>
+<rect x="150" y="344" width="7.7" height="18" rx="4" fill="#eb6834"/>
+<text x="163.7" y="357" fill="#0b0b0b">0.9</text>
+<text x="142" y="381" text-anchor="end" fill="#52514e">lsp-mode (plists)</text>
+<rect x="150" y="368" width="9.7" height="18" rx="4" fill="#1baf7a"/>
+<text x="165.7" y="381" fill="#0b0b0b">1.1</text>
+<text x="142" y="405" text-anchor="end" fill="#52514e">vowls</text>
+<rect x="150" y="392" width="233.2" height="18" rx="4" fill="#2a78d6"/>
+<text x="389.2" y="405" fill="#0b0b0b">26.6</text>
+<text x="10" y="436" font-size="13" font-weight="600" fill="#0b0b0b">Scrolling</text>
+<text x="142" y="459" text-anchor="end" fill="#52514e">no LSP (floor)</text>
+<rect x="150" y="446" width="262.8" height="18" rx="4" fill="#8a8984"/>
+<text x="418.8" y="459" fill="#0b0b0b">30.0</text>
+<text x="142" y="483" text-anchor="end" fill="#52514e">eglot</text>
+<rect x="150" y="470" width="173.0" height="18" rx="4" fill="#eb6834"/>
+<text x="329.0" y="483" fill="#0b0b0b">19.7</text>
+<text x="142" y="507" text-anchor="end" fill="#52514e">lsp-mode (plists)</text>
+<rect x="150" y="494" width="166.7" height="18" rx="4" fill="#1baf7a"/>
+<text x="322.7" y="507" fill="#0b0b0b">19.0</text>
+<text x="142" y="531" text-anchor="end" fill="#52514e">vowls</text>
+<rect x="150" y="518" width="189.8" height="18" rx="4" fill="#2a78d6"/>
+<text x="345.8" y="531" fill="#0b0b0b">21.6</text>
+</svg>
