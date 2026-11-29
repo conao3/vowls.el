@@ -430,10 +430,12 @@ waits, and go on when it was handled."
                  (if (input-pending-p)
                      (vowls--propertize-ahead from to)
                    (let ((next (min to (+ from vowls--propertize-step) (point-max))))
-                     (save-restriction
-                       (widen)
-                       (syntax-propertize next)
-                       (syntax-ppss next))
+                     ;; `syntax-ppss' moves point.
+                     (save-excursion
+                       (save-restriction
+                         (widen)
+                         (syntax-propertize next)
+                         (syntax-ppss next)))
                      (when (< next (min to (point-max)))
                        (vowls--propertize-ahead next to)))))))))))
 

@@ -230,7 +230,7 @@ character."
 
 (defun vowls-tests--propertize ()
   "Return whether the syntax properties reach the end of a long buffer later.
-An edit at its start makes them stale."
+An edit at its start makes them stale.  Point must not move meanwhile."
   (with-temp-buffer
     (insert (make-string 100000 ?x))
     (let ((parse-sexp-lookup-properties t)
@@ -238,9 +238,11 @@ An edit at its start makes them stale."
       (syntax-propertize (point-max))
       (goto-char (point-min))
       (insert "y")
+      (goto-char 50)
       (vowls--propertize-ahead (point-min) (point-max))
-      (vowls-tests--wait-until (lambda () (>= syntax-propertize--done (point-max))) 5)
-      (>= syntax-propertize--done (point-max)))))
+      (vowls-tests--wait-until
+       (lambda () (and (>= syntax-propertize--done (point-max)) (null vowls--propertize-timer))) 5)
+      (and (>= syntax-propertize--done (point-max)) (= (point) 50)))))
 
 (cort-deftest vowls/propertize
   '((:eq (vowls-tests--propertize) t)))
