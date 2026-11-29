@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="870" height="650" viewBox="0 0 870 650" font-family="sans-serif" font-size="13">
+<rect width="870" height="650" fill="#fcfcfb"/>
+<text x="10" y="22" font-size="15" fill="#0b0b0b">Keys per second at the p99 latency (1000 / p99 ms, higher is better), corfu profile default</text>
+<text x="412" y="55" text-anchor="end" fill="#0b0b0b">typing / no LSP (floor)</text>
+<rect x="420" y="40" width="274.6" height="22" rx="4" fill="#2a78d6"/>
+<text x="700.6" y="55" fill="#52514e">40.2</text>
+<text x="412" y="85" text-anchor="end" fill="#0b0b0b">typing / eglot</text>
+<rect x="420" y="70" width="29.7" height="22" rx="4" fill="#2a78d6"/>
+<text x="455.7" y="85" fill="#52514e">4.4</text>
+<text x="412" y="115" text-anchor="end" fill="#0b0b0b">typing / lsp-mode (plists)</text>
+<rect x="420" y="100" width="130.5" height="22" rx="4" fill="#2a78d6"/>
+<text x="556.5" y="115" fill="#52514e">19.1</text>
+<text x="412" y="145" text-anchor="end" fill="#0b0b0b">typing / vowls</text>
+<rect x="420" y="130" width="152.2" height="22" rx="4" fill="#2a78d6"/>
+<text x="578.2" y="145" fill="#52514e">22.3</text>
+<text x="412" y="175" text-anchor="end" fill="#0b0b0b">navigation / no LSP (floor)</text>
+<rect x="420" y="160" width="265.3" height="22" rx="4" fill="#2a78d6"/>
+<text x="691.3" y="175" fill="#52514e">38.9</text>
+<text x="412" y="205" text-anchor="end" fill="#0b0b0b">navigation / eglot</text>
+<rect x="420" y="190" width="154.7" height="22" rx="4" fill="#2a78d6"/>
+<text x="580.7" y="205" fill="#52514e">22.7</text>
+<text x="412" y="235" text-anchor="end" fill="#0b0b0b">navigation / lsp-mode (plists)</text>
+<rect x="420" y="220" width="360.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="786.0" y="235" fill="#52514e">52.7</text>
+<text x="412" y="265" text-anchor="end" fill="#0b0b0b">navigation / vowls</text>
+<rect x="420" y="250" width="105.1" height="22" rx="4" fill="#2a78d6"/>
+<text x="531.1" y="265" fill="#52514e">15.4</text>
+<text x="412" y="295" text-anchor="end" fill="#0b0b0b">type-during-format / no LSP (floor)</text>
+<rect x="420" y="280" width="334.7" height="22" rx="4" fill="#2a78d6"/>
+<text x="760.7" y="295" fill="#52514e">49.0</text>
+<text x="412" y="325" text-anchor="end" fill="#0b0b0b">type-during-format / eglot</text>
+<rect x="420" y="310" width="6.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="432.0" y="325" fill="#52514e">0.9</text>
+<text x="412" y="355" text-anchor="end" fill="#0b0b0b">type-during-format / lsp-mode (plists)</text>
+<rect x="420" y="340" width="7.6" height="22" rx="4" fill="#2a78d6"/>
+<text x="433.6" y="355" fill="#52514e">1.1</text>
+<text x="412" y="385" text-anchor="end" fill="#0b0b0b">type-during-format / vowls</text>
+<rect x="420" y="370" width="196.6" height="22" rx="4" fill="#2a78d6"/>
+<text x="622.6" y="385" fill="#52514e">28.8</text>
+<text x="412" y="415" text-anchor="end" fill="#0b0b0b">scroll / no LSP (floor)</text>
+<rect x="420" y="400" width="204.5" height="22" rx="4" fill="#2a78d6"/>
+<text x="630.5" y="415" fill="#52514e">30.0</text>
+<text x="412" y="445" text-anchor="end" fill="#0b0b0b">scroll / eglot</text>
+<rect x="420" y="430" width="134.6" height="22" rx="4" fill="#2a78d6"/>
+<text x="560.6" y="445" fill="#52514e">19.7</text>
+<text x="412" y="475" text-anchor="end" fill="#0b0b0b">scroll / lsp-mode (plists)</text>
+<rect x="420" y="460" width="129.7" height="22" rx="4" fill="#2a78d6"/>
+<text x="555.7" y="475" fill="#52514e">19.0</text>
+<text x="412" y="505" text-anchor="end" fill="#0b0b0b">scroll / vowls</text>
+<rect x="420" y="490" width="145.6" height="22" rx="4" fill="#2a78d6"/>
+<text x="571.6" y="505" fill="#52514e">21.3</text>
+<text x="412" y="535" text-anchor="end" fill="#0b0b0b">type-during-references / no LSP (floor)</text>
+<rect x="420" y="520" width="223.3" height="22" rx="4" fill="#2a78d6"/>
+<text x="649.3" y="535" fill="#52514e">32.7</text>
+<text x="412" y="565" text-anchor="end" fill="#0b0b0b">type-during-references / eglot</text>
+<rect x="420" y="550" width="2.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="428.0" y="565" fill="#52514e">0.0</text>
+<text x="412" y="595" text-anchor="end" fill="#0b0b0b">type-during-references / lsp-mode (plists)</text>
+<rect x="420" y="580" width="2.0" height="22" rx="4" fill="#2a78d6"/>
+<text x="428.0" y="595" fill="#52514e">0.1</text>
+<text x="412" y="625" text-anchor="end" fill="#0b0b0b">type-during-references / vowls</text>
+<rect x="420" y="610" width="193.7" height="22" rx="4" fill="#2a78d6"/>
+<text x="619.7" y="625" fill="#52514e">28.4</text>
+</svg>

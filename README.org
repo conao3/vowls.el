@@ -97,6 +97,52 @@ line shows each server and its progress.
 - =vowls-semantic-tokens=, =vowls-inlay-hints=, =vowls-on-type-formatting=:
   turn these features off.
 
+* Benchmark
+Replayed editing sessions on [[https://github.com/conao3/rust-t3code-gpui][conao3/rust-t3code-gpui]] (60,000 lines of Rust,
+rust-analyzer) with Emacs 31.1 on a quiet 4 core Xeon cloud machine
+(load average about 1).  Every client has the real rust-mode and corfu
+and its own defaults.  vowls ran 5 rounds and the other clients 3.
+
+[[file:bench/results/2026-11-29-cloud/vowls/summary-default.svg]]
+
+[[file:bench/results/2026-11-29-cloud/vowls/summary-aggressive.svg]]
+
+Key latency p99 in ms, lower is better, from the scheduled time of a key
+until the frame is redisplayed (=corfu-auto-delay= default / =corfu-auto-delay= 0):
+
+| What happens                                             |  no LSP | eglot           | lsp-mode               | vowls   |
+|----------------------------------------------------------+---------+-----------------+------------------------+---------|
+| Type with completion                                     | 25 / 27 | 229 / 278       | 52 / 52                | 45 / 49 |
+| Type while the references of =HashMap::get= are searched   | 31 / 24 | 38,488 / 34,167 | lost 78 / 39 keys      | 35 / 39 |
+| Type while a 3,093 line file is formatted                | 20 / 9  | 1,143 / 987     | 904 / 764              | 35 / 26 |
+| Scroll a 3,093 line file                                 | 33 / 521 | 51 / 63        | 53 / 63                | 47 / 48 |
+
+- vowls and eglot list the same 280 references.  eglot stops until the
+  list is complete; lsp-mode gives up after 10 s and loses the keys typed
+  while it waited.  With vowls the list takes longer (37 s and 41 s
+  against 34 s and 32 s), because rust-analyzer drops the search at every
+  edit and vowls starts it again, while typing goes on.
+- All clients formatted the file.  The table counts the keys from the
+  formatting command; the jump to the end of the file before it takes up
+  to 81 ms with vowls and about 50 ms without a server.
+- The longest main-thread stall of vowls was 71 ms (191 ms in lsp-mode,
+  354 ms in eglot).
+- With automatic completion, vowls opened the popup 14.2 / 32.8 times per
+  typing round (eglot 4.0 / 5.3, lsp-mode 4.0 / 5.7), a median of
+  87 / 76 ms after the key.
+- The one 521 ms scroll without a server is a single outlier.
+
+The raw records and the full report are in
+[[file:bench/results/2026-11-29-cloud/vowls/report.md][bench/results/2026-11-29-cloud]], and [[file:bench/README.md][bench/README.md]] explains the
+measurement.  To repeat it:
+
+#+begin_src shell
+  nix run .#bench -- target prepare
+  nix run .#bench -- session run --clients none eglot lsp-mode --rounds 3 --output-dir /tmp/baseline
+  nix run .#bench -- session run --output-dir /tmp/vowls
+  nix run .#bench -- report create --input-dir /tmp/vowls --baseline-dir /tmp/baseline
+#+end_src
+
 * Contribution
 Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
 

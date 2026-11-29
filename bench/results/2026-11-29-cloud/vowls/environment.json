@@ -1,0 +1,15 @@
+{
+  "Date": "2026-11-29T03:35:10Z",
+  "Cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "Cores": 4,
+  "Emacs": "31.1",
+  "Target": "https://github.com/conao3/rust-t3code-gpui",
+  "TargetRev": "d5cfde166d3b47a036a587e88ef74b29ee783747",
+  "Display": "Xvfb",
+  "KeyInput": "unread",
+  "VowlsRev": "74208a2",
+  "TimeBudgetSeconds": 1800,
+  "NixpkgsRev": "619c39f6eac5d1ed6b8f073a9414baf7034b2356",
+  "HarnessHash": "d17ddbb023ee970a",
+  "ClientHashes": "control-async=6c6103e193006992 eglot-booster-io=ef2270722fe13611 eglot=36675bf55da9d713 lsp-mode-booster=d3615610a2d5a1ad lsp-mode=f5680754d98a2acb none=523abadde80e72cc vowls=b15bec1d0f5c5113"
+}

@@ -108,6 +108,10 @@ def with_baseline(directory, records, baseline):
     return records + added, {"Baseline": baseline.name, "Clients": sorted(clients), "Date": base["Date"], "VowlsRev": base.get("VowlsRev")}
 
 
+# The key that starts the slow request of a scene: f5, and M-? as Emacs prints it.
+START_KEYS = {"type-during-format": "f5", "type-during-references": "134217791"}
+
+
 def summarize(records):
     keys = collections.defaultdict(list)
     mismatches = collections.Counter()
@@ -118,10 +122,19 @@ def summarize(records):
     stalls = collections.defaultdict(list)
     popup_records = collections.defaultdict(list)
     features = {}
+    started = set()
     for r in records:
         t = r["type"]
         group = (r.get("corfu"), r.get("client"))
         if t == "key":
+            # In the scenes that type during a slow request, count the keys from
+            # the command that starts it, not the moves before it.
+            run = group + (r["round"], r["scene"])
+            if r["scene"] in START_KEYS:
+                if r["key"] == START_KEYS[r["scene"]]:
+                    started.add(run)
+                if run not in started:
+                    continue
             keys[group + (r["scene"],)].append(r["latency"])
             if not r["match"]:
                 mismatches[group + (r["scene"],)] += 1

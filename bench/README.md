@@ -41,6 +41,8 @@ and run through the real command loop.
 - **Key latency**: from the scheduled time of a key until its command has
   finished and the frame is redisplayed. When Emacs is busy, the timer
   that injects the key fires late, and that delay counts too.
+  In the scenes that type during a slow request, the report counts the
+  keys from the command that starts the request, not the moves before it.
 - **Main-thread stall**: the delay of a 10 ms repeating timer.  Each
   stall over 50 ms is recorded with its time in the scene and the
   command that ran last.
