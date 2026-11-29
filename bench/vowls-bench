@@ -23,7 +23,8 @@ usage() {
 vowls-bench session run [--clients NAME ...] [--rounds N] [--time-budget SECONDS]
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
-                        [--first-round N] [--scenes NAME ...]vowls-bench report create --input-dir DIR [--baseline-dir DIR]
+                        [--first-round N] [--scenes NAME ...]vowls-bench target prepare
+vowls-bench report create --input-dir DIR [--baseline-dir DIR]
 vowls-bench help
 
 Clients:        none eglot eglot-booster-io control-async lsp-mode lsp-mode-booster vowls
@@ -42,6 +43,54 @@ client_hashes() {
 
 fail_usage() { echo "{\"Error\":\"$1\"}" >&2; exit 252; }
 event() { printf '%s\n' "$1"; }
+
+DEV_ENV=""
+
+target_checkout() {
+  local target_dir="$1"
+  if [ ! -d "$target_dir/.git" ]; then
+    mkdir -p "$(dirname "$target_dir")"
+    git clone --quiet "$TARGET_URL" "$target_dir"
+  fi
+  git -C "$target_dir" fetch --quiet origin "$TARGET_REV" 2>/dev/null || true
+  git -C "$target_dir" checkout --quiet --detach "$TARGET_REV"
+  git -C "$target_dir" reset --quiet --hard "$TARGET_REV"
+}
+
+# Write the environment sessions run in: the development shell of the target,
+# with one cargo and one rustc.  rust-analyzer prefers the cargo in CARGO_HOME/bin
+# (a rustup proxy) for build scripts, and another cargo for `cargo check` makes
+# the two rebuild each other's output every time, so CARGO_HOME has no bin.
+write_dev_env() {
+  local target_dir="$1"
+  DEV_ENV="$(mktemp)"
+  nix print-dev-env "$target_dir" > "$DEV_ENV" 2>/dev/null
+  cat >> "$DEV_ENV" <<'ENVEOF'
+PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/\.cargo/bin$' | paste -sd: -)"
+export PATH
+export CARGO_HOME="${XDG_CACHE_HOME:-$HOME/.cache}/vowls-bench/cargo-home"
+mkdir -p "$CARGO_HOME"
+CARGO="$(command -v cargo)"; RUSTC="$(command -v rustc)"
+export CARGO RUSTC CARGO_NET_GIT_FETCH_WITH_CLI=true
+unset RUSTUP_TOOLCHAIN RUSTUP_HOME
+ENVEOF
+}
+
+# Build once what rust-analyzer builds when it starts, so that sessions are ready soon.
+target_prepare() {
+  local target_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vowls-bench/rust-t3code-gpui"
+  target_checkout "$target_dir"
+  write_dev_env "$target_dir"
+  local begin=$SECONDS
+  (
+    set +eu
+    # shellcheck disable=SC1090
+    source "$DEV_ENV" >/dev/null 2>&1
+    cargo check --workspace --keep-going --all-targets --manifest-path "$target_dir/Cargo.toml" >&2
+  ) || true
+  rm -f "$DEV_ENV"
+  event "{\"Event\":\"TargetPrepared\",\"Seconds\":$((SECONDS - begin))}"
+}
 
 session_run() {
   local clients=(vowls)
@@ -68,13 +117,7 @@ session_run() {
   done
   case "$key_input" in unread|xdotool) ;; *) fail_usage "unknown key input: $key_input" ;; esac
 
-  if [ ! -d "$target_dir/.git" ]; then
-    mkdir -p "$(dirname "$target_dir")"
-    git clone --quiet "$TARGET_URL" "$target_dir"
-  fi
-  git -C "$target_dir" fetch --quiet origin "$TARGET_REV" 2>/dev/null || true
-  git -C "$target_dir" checkout --quiet --detach "$TARGET_REV"
-  git -C "$target_dir" reset --quiet --hard "$TARGET_REV"
+  target_checkout "$target_dir"
 
   if [ -z "$display" ]; then
     local n=99
@@ -109,9 +152,8 @@ session_run() {
 EOF
 
   # The development shell of the target is evaluated once, not per session.
-  local dev_env
-  dev_env="$(mktemp)"
-  nix print-dev-env "$target_dir" > "$dev_env" 2>/dev/null
+  write_dev_env "$target_dir"
+  local dev_env="$DEV_ENV"
 
   local r i c started=$SECONDS
   for r in $(seq "$first_round" $((first_round + rounds - 1))); do
@@ -162,6 +204,7 @@ report_create() {
 }
 
 case "${1:-help} ${2:-}" in
+  "target prepare") shift 2; target_prepare ;;
   "session run") shift 2; session_run "$@" ;;
   "report create") shift 2; report_create "$@" ;;
   "help "*|"session help"|"report help") usage ;;

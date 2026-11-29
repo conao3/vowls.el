@@ -6,6 +6,7 @@ It is the yardstick for vowls.el: vowls aims to keep every key fast while
 returning the same results as Eglot and lsp-mode.
 
 ```sh
+nix run .#bench -- target prepare  # once per machine
 nix run .#bench -- session run
 nix run .#bench -- report create --input-dir bench/results/<run> --baseline-dir bench/results/<baseline>
 ```
@@ -97,6 +98,9 @@ last, because a server may go on searching after its client gave up.
 - All clients run in the same Emacs, with the real `rust-mode`, on the same
   checkout of the target, with the same rust-analyzer.
 - The client order rotates every round.
+- rust-analyzer uses one cargo, the one of the development shell.  A
+  session whose server is not ready after 240 s ends with a failure, and
+  its round is left out.
 - The server is considered ready when the processes under Emacs stay
   idle (less than 0.05 s of CPU in each of five consecutive 1 s windows,
   after at least 15 s), and one completion is run before measuring.

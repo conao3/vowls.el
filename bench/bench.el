@@ -411,7 +411,11 @@ windows, after at least 15 s, or at once without a server."
    1 5 0.05 (if (equal vowls-bench-client "none") 0 15) 240
    (lambda (elapsed)
      (vowls-bench-record 'ready :elapsed (* 1000 elapsed))
-     (funcall then))))
+     ;; A server that is still busy would be measured while it indexes.
+     (if (< elapsed 240)
+         (funcall then)
+       (vowls-bench-record 'not-ready :elapsed (* 1000 elapsed))
+       (kill-emacs 3)))))
 
 ;;; Scenes
 
