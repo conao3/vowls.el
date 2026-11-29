@@ -216,7 +216,9 @@ character."
   '((:eq (> (vowls--fuzzy-score "fo" "foo") (vowls--fuzzy-score "fo" "afoo")) t)
     (:eq (> (vowls--fuzzy-score "fb" "foo_bar") (vowls--fuzzy-score "fb" "fxxxxb")) t)
     (:eq (vowls--fuzzy-score "zz" "foo") nil)
-    (:eq (> (vowls--fuzzy-score "Ar" "Arc") (vowls--fuzzy-score "Ar" "ArcSwap")) t)))
+    (:eq (= (vowls--fuzzy-score "Ar" "Arc") (vowls--fuzzy-score "Ar" "ArcSwap")) t)
+    (:eq (> (vowls--fuzzy-score "Arc" "Arc") (vowls--fuzzy-score "Arc" "ArcSwap")) t)
+    (:eq (and (vowls-cancelled-p '(vowls-server-error -32802 "x")) t) t)))
 
 (defun vowls-tests--map (beg end changes)
   "Map BEG and END over CHANGES, a list of (BEG OLD NEW) from version 0."
@@ -455,5 +457,27 @@ Return the error message and how many results were shown later."
     (:equal (vowls-tests--slow-definition) '(t 1))
     (:equal (vowls-tests--file-watch) '(t t))
     (:eq (and (string-match-p (vowls--glob-regexp "**/*.{rs,toml}") "/a/b/Cargo.toml") t) t)))
+
+(defun vowls-tests--dropped-hints ()
+  "Ask for hints with a server that drops the first request.
+Return the number of hints painted after the request is sent again."
+  (let ((again nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :content_modified ["textDocument/inlayHint"])) "ab\n"
+      (setq-local vowls-inlay-hints t)
+      (switch-to-buffer (current-buffer))
+      ;; Forget the request scheduled when the document opened.
+      (when vowls--display-timer (cancel-timer vowls--display-timer))
+      (setq vowls--display-timer nil)
+      (vowls--inlay-request)
+      ;; Batch Emacs runs no idle timers; run the new request as idleness would.
+      (setq again (vowls-tests--wait-until (lambda () vowls--display-timer) 3))
+      (when again (timer-event-handler vowls--display-timer))
+      (vowls-tests--wait-until
+       (lambda () (seq-find (lambda (o) (overlay-get o 'vowls-inlay-hint)) (overlays-in 1 (point-max)))) 3)
+      (length (seq-filter (lambda (o) (overlay-get o 'vowls-inlay-hint)) (overlays-in 1 (point-max)))))))
+
+(cort-deftest vowls/hints
+  '((:eql (vowls-tests--dropped-hints) 1)))
 
 ;;; vowls-tests.el ends here

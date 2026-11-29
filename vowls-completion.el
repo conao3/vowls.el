@@ -113,8 +113,10 @@ The characters of INPUT must appear in STRING in order, ignoring case."
   (let ((ilen (length input)) (slen (length string)))
     (cond
      ((= ilen 0) 0)
-     ((string-prefix-p input string) (- 1000 slen))
-     ((string-prefix-p input string t) (- 900 slen))
+     ;; Equal scores leave the order to the `sortText' of the server.
+     ((string= input string) 1100)
+     ((string-prefix-p input string) 1000)
+     ((string-prefix-p input string t) 900)
      (t
       (let ((i 0) (j 0) (score 0) (prev -2))
         (while (and (< i ilen) (< j slen))
@@ -129,7 +131,7 @@ The characters of INPUT must appear in STRING in order, ignoring case."
                                    (t (- (min 5 (- j prev 1)))))))
               (setq prev j i (1+ i))))
           (setq j (1+ j)))
-        (when (= i ilen) (- (+ 500 score) slen)))))))
+        (when (= i ilen) (+ 500 (min 300 score))))))))
 
 (defun vowls--session-candidates (session input)
   "Return the candidates of SESSION filtered and sorted for INPUT."

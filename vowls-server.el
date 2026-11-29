@@ -68,6 +68,7 @@ takes the server and returns one.  When nil, the value of
 
 (defconst vowls--content-modified -32801 "LSP error code of ContentModified.")
 (defconst vowls--request-cancelled -32800 "LSP error code of RequestCancelled.")
+(defconst vowls--server-cancelled -32802 "LSP error code of ServerCancelled.")
 
 
 ;;; Tokens
@@ -103,10 +104,11 @@ Do nothing when TOKEN is nil or already cancelled."
 (defun vowls-cancelled-p (reason)
   "Return non-nil if REASON, a rejection reason, means a cancelled request.
 A request is cancelled by its token, or by the server with
-RequestCancelled or ContentModified."
+RequestCancelled, ServerCancelled or ContentModified."
   (or (eq (car-safe reason) 'vowls-cancelled)
       (and (eq (car-safe reason) 'vowls-server-error)
-           (memq (nth 1 reason) (list vowls--content-modified vowls--request-cancelled)))))
+           (memq (nth 1 reason) (list vowls--content-modified vowls--request-cancelled
+                                  vowls--server-cancelled)))))
 
 
 ;;; Servers

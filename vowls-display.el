@@ -327,9 +327,20 @@ Painting starts at the first token of the line of BEG."
                                               (plist-get old :faces))
                                          (make-hash-table :test #'equal))
                               :result-id (plist-get answer :resultId)))
-                  (font-lock-flush)))))))
+                  (font-lock-flush))))))
+        (vowls--display-dropped buffer))
        #'ignore))))
 
+
+(defun vowls--display-dropped (buffer)
+  "Return a handler of the rejection of a token or hint request in BUFFER.
+A request the server dropped, because the document or the index
+changed, is sent again once Emacs is idle."
+  (lambda (reason)
+    (if (and (eq (car-safe reason) 'vowls-server-error) (vowls-cancelled-p reason))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (vowls--schedule-display)))
+      (vow-rejected reason))))
 
 ;;; Inlay hints
 
@@ -385,11 +396,12 @@ Painting starts at the first token of the line of BEG."
                        (when (buffer-live-p buffer)
                          (with-current-buffer buffer
                            (when (= version vowls--version)
-                             (vowls--inlay-paint hints server beg end))))))
+                             (vowls--inlay-paint hints server beg end)))))
+                     (vowls--display-dropped buffer))
            #'ignore))))))
 
-(defun vowls--window-scroll (window _start)
-  "Ask for the inlay hints of WINDOW after it scrolled."
+(defun vowls--window-scroll (window &optional _start)
+  "Ask for the inlay hints of WINDOW after its visible part changed."
   (when (buffer-local-value 'vowls--servers (window-buffer window))
     (with-current-buffer (window-buffer window)
       (vowls--schedule-display window))))
@@ -414,8 +426,12 @@ showing the buffer."
                  (let ((w (if (window-live-p window) window (get-buffer-window buffer))))
                    (when w (vowls--inlay-request w))))))))))
 
-(defun vowls--display-notification (server method _params)
-  "Handle the refresh requests of SERVER for METHOD."
+(defun vowls--display-notification (server method params)
+  "Ask again for tokens and hints when SERVER says they changed.
+METHOD is a refresh request, or a server status in PARAMS that says the
+server finished indexing."
+  (when (and (eq method 'experimental/serverStatus) (eq (plist-get params :quiescent) t))
+    (setq method 'workspace/inlayHint/refresh))
   (pcase method
     ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh)
      (dolist (buffer (vowls-server-buffers server))
@@ -586,6 +602,8 @@ Directories are added a few at a time from timers."
   (font-lock-add-keywords nil '((vowls--semantic-font-lock)) 'append)
   (add-hook 'vowls-document-send-functions #'vowls--schedule-display nil t)
   (add-hook 'window-scroll-functions #'vowls--window-scroll nil t)
+  (add-hook 'window-size-change-functions #'vowls--window-scroll nil t)
+  (add-hook 'window-buffer-change-functions #'vowls--window-scroll nil t)
   (setq-local imenu-create-index-function #'vowls-imenu-create-index)
   (vowls--schedule-display))
 
@@ -597,6 +615,8 @@ Directories are added a few at a time from timers."
   (font-lock-remove-keywords nil '((vowls--semantic-font-lock)))
   (remove-hook 'vowls-document-send-functions #'vowls--schedule-display t)
   (remove-hook 'window-scroll-functions #'vowls--window-scroll t)
+  (remove-hook 'window-size-change-functions #'vowls--window-scroll t)
+  (remove-hook 'window-buffer-change-functions #'vowls--window-scroll t)
   (kill-local-variable 'imenu-create-index-function)
   (vowls--eldoc-cancel)
   (vowls-token-cancel (plist-get vowls--semantic :token))

@@ -103,6 +103,7 @@ def capabilities():
         "codeActionProvider": True,
         "executeCommandProvider": {"commands": ["fake.apply"]},
         "workspaceSymbolProvider": True,
+        "inlayHintProvider": True,
         "documentSymbolProvider": True,
     }
 
@@ -162,6 +163,8 @@ def answer(message):
         send({"jsonrpc": "2.0", "id": "applyEdit-1", "method": "workspace/applyEdit",
               "params": {"edit": {"changes": {uri: [whole_first_word(uri, "applied")]}}}})
         return None
+    if method == "textDocument/inlayHint":
+        return [{"position": {"line": 0, "character": 1}, "label": ": hint", "kind": 1}]
     if method == "workspace/symbol":
         uri = first_uri()
         return [{"name": "fred", "kind": 12,

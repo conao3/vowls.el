@@ -132,7 +132,20 @@ its log messages, and printing a closure would print SERVER."
                        (unless (equal (plist-get report :kind) "unchanged")
                          (setf (alist-get server vowls--diagnostics)
                                (append (plist-get report :items) nil)))
-                       (vowls--report-diagnostics server)))))))))
+                       (vowls--report-diagnostics server)))))
+               (lambda (reason)
+                 ;; A server that dropped the request while it indexed is asked again.
+                 (if (and (eq (car-safe reason) 'vowls-server-error)
+                          (vowls-cancelled-p reason))
+                     (run-at-time
+                      1 nil
+                      (lambda ()
+                        (when (and (buffer-live-p buffer) (vowls-server-ready-p server))
+                          (with-current-buffer buffer
+                            (when (and (= version vowls--version)
+                                       (eq token (alist-get server vowls--pull-tokens)))
+                              (vowls--pull-diagnostics server))))))
+                   (vow-rejected reason)))))))
 
 (defun vowls--process-pending-diagnostics ()
   "Process the latest queued diagnostics of each document."

@@ -61,6 +61,15 @@ Attach the servers in the hooks of the major modes.
                                      ("ty" "server")))))))
 #+end_src
 
+[[file:images/completion.png]]
+
+[[file:images/references.png]]
+
+The first picture shows completion with semantic tokens and inlay hints
+from rust-analyzer.  In the second, the references of =HashMap= are being
+searched while the line above the cursor was typed.  Both show a small
+demo project with =modus-operandi=.
+
 =vowls-ensure= returns at once; the servers start and initialize in the
 background.  In =rust-mode=, rust-analyzer comes from
 =eglot-server-programs=.
