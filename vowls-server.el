@@ -36,6 +36,7 @@
 (require 'project)
 (require 'url-util)
 (require 'vow)
+(require 'vowls-remote)
 
 (defgroup vowls nil
   "Non-blocking LSP client for many servers per buffer."
@@ -188,14 +189,18 @@ A capability of `:json-false' is nil."
   (expand-file-name (project-root project)))
 
 (defun vowls-path-to-uri (path)
-  "Return the file URI of PATH."
+  "Return the file URI of PATH, as the host PATH is on names it."
   (concat "file://"
-          (url-hexify-string (expand-file-name path) url-path-allowed-chars)))
+          (url-hexify-string (file-local-name (expand-file-name path)) url-path-allowed-chars)))
 
-(defun vowls-uri-to-path (uri)
-  "Return the file name of the file URI."
+(defun vowls-server-remote (server)
+  "Return the remote prefix of the files of SERVER, or nil when they are local."
+  (file-remote-p (project-root (vowls-server-project server))))
+
+(defun vowls-uri-to-path (uri server)
+  "Return the file name of the file URI sent by SERVER."
   (let ((path (url-unhex-string (string-remove-prefix "file://" uri))))
-    (decode-coding-string path 'utf-8)))
+    (concat (vowls-server-remote server) (decode-coding-string path 'utf-8))))
 
 (defun vowls--command (contact)
   "Return the command list of CONTACT, a list of strings and a plist."
@@ -306,7 +311,7 @@ A capability of `:json-false' is nil."
      nil)
     ('workspace/workspaceFolders
      (vector (list :uri (vowls-path-to-uri (vowls--project-root (vowls-server-project server)))
-                   :name (vowls--project-root (vowls-server-project server)))))
+                   :name (file-local-name (vowls--project-root (vowls-server-project server))))))
     ('window/showMessageRequest
      (message "[%s] %s" (vowls-server-name server) (plist-get params :message))
      nil)
@@ -367,28 +372,28 @@ Call `vowls-forget-partial-result-token' when the request is done."
 
 (defun vowls--start-process (name command)
   "Start the server process NAME running COMMAND."
-  (make-process
+  (vowls--make-process
    :name name
    :command command
    :connection-type 'pipe
    :coding 'utf-8-emacs-unix
    :noquery t
-   :stderr (get-buffer-create (format "*%s stderr*" name))
-   :file-handler t))
+   :stderr (get-buffer-create (format "*%s stderr*" name))))
 
 (defun vowls--initialize (server)
   "Send initialize to SERVER and make it ready when it answers."
   (let ((root (vowls--project-root (vowls-server-project server))))
     (jsonrpc-async-request
      server :initialize
-     (list :processId (emacs-pid)
+     (list :processId (unless (vowls-server-remote server) (emacs-pid))
            :clientInfo '(:name "vowls")
-           :rootPath root
+           :rootPath (file-local-name root)
            :rootUri (vowls-path-to-uri root)
            :initializationOptions (or (vowls-server-initialization-options server)
                                       (make-hash-table))
            :capabilities (vowls--client-capabilities)
-           :workspaceFolders (vector (list :uri (vowls-path-to-uri root) :name root)))
+           :workspaceFolders (vector (list :uri (vowls-path-to-uri root)
+                                           :name (file-local-name root))))
      :success-fn
      (lambda (result)
        (setf (vowls-server-capabilities server) (plist-get result :capabilities)
@@ -435,7 +440,7 @@ optional plist with `:initializationOptions', `:vowls-features' and
                            (file-name-nondirectory
                             (directory-file-name (vowls--project-root project)))))
              (default-directory (vowls--project-root project)))
-        (unless (executable-find (car command))
+        (unless (executable-find (car command) t)
           (user-error "[vowls] Program not found: %s" (car command)))
         (setq server
               (vowls-server

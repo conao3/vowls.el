@@ -173,10 +173,16 @@ A change before MARKER makes the cache invalid.")
   "Return the LSP range of BEG and END for SERVER."
   (list :start (vowls-pos-to-lsp beg server) :end (vowls-pos-to-lsp end server)))
 
+(defvar-local vowls--uri-cache nil
+  "(FILE . URI) of the current buffer.")
+
 (defun vowls-text-document (&optional buffer)
   "Return the TextDocumentIdentifier of BUFFER."
   (with-current-buffer (or buffer (current-buffer))
-    (list :uri (vowls-path-to-uri (or buffer-file-name default-directory)))))
+    (let ((file (or buffer-file-name default-directory)))
+      (unless (eq file (car vowls--uri-cache))
+        (setq vowls--uri-cache (cons file (vowls-path-to-uri file))))
+      (list :uri (cdr vowls--uri-cache)))))
 
 (defun vowls-position-params (&optional server pos)
   "Return TextDocumentPositionParams at POS for SERVER."

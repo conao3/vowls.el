@@ -193,7 +193,7 @@ Return t when KEY matches without giving a language id, nil otherwise."
 Servers are started and initialized in the background, so this
 returns at once."
   (interactive)
-  (when (and buffer-file-name (not (file-remote-p buffer-file-name)))
+  (when buffer-file-name
     (let* ((project (or (project-current) (cons 'transient default-directory)))
            (found (vowls--lookup major-mode project)))
       (if (null (cdr found))

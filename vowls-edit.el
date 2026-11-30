@@ -265,22 +265,25 @@ The edits are applied when they arrive; typing goes on meanwhile."
 
 ;;; Workspace edits
 
-(defun vowls--with-file-buffer (uri function)
-  "Call FUNCTION in the buffer of the file of URI, visiting it if needed."
-  (with-current-buffer (find-file-noselect (vowls-uri-to-path uri))
+(defun vowls--with-file-buffer (file function)
+  "Call FUNCTION in the buffer of FILE, visiting it if needed."
+  (with-current-buffer (or (vowls--file-buffer file) (find-file-noselect file))
     (funcall function)))
 
 (defun vowls-apply-workspace-edit (edit server versions)
   "Apply the LSP WorkspaceEdit EDIT from SERVER.
-VERSIONS is an alist of (URI . VERSION) of the documents when the
+VERSIONS is an alist of (FILE . VERSION) of the documents when the
 request was sent; a document changed since then is not edited.
 Return non-nil when every edit was applied."
   (let ((changes nil) (ok t))
     (dolist (change (append (plist-get edit :documentChanges) nil))
       (when-let* ((doc (plist-get change :textDocument)))
-        (push (cons (plist-get doc :uri) (plist-get change :edits)) changes)))
+        (push (cons (vowls-uri-to-path (plist-get doc :uri) server)
+                    (plist-get change :edits))
+              changes)))
     (cl-loop for (key value) on (plist-get edit :changes) by #'cddr
-             do (push (cons (substring (symbol-name key) 1) value) changes))
+             do (push (cons (vowls-uri-to-path (substring (symbol-name key) 1) server) value)
+                      changes))
     (dolist (change (nreverse changes))
       (vowls--with-file-buffer
        (car change)
@@ -295,12 +298,12 @@ Return non-nil when every edit was applied."
     ok))
 
 (defun vowls--workspace-versions ()
-  "Return an alist of (URI . VERSION) of every buffer with servers."
+  "Return an alist of (FILE . VERSION) of every buffer with servers."
   (cl-loop for buffer in (buffer-list)
            when (buffer-local-value 'vowls--servers buffer)
            collect (with-current-buffer buffer
                      (vowls-snapshot)
-                     (cons (plist-get (vowls-text-document) :uri) vowls--version))))
+                     (cons buffer-file-name vowls--version))))
 
 (defun vowls--handle-apply-edit (server params)
   "Apply the workspace edit SERVER asked for in PARAMS."

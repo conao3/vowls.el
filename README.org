@@ -33,6 +33,10 @@ thread.
   moved over the typing since then, unless the typing touched the text
   it changes.
 
+- *Remote files.* Everything works in TRAMP buffers too.  The servers
+  run on the remote host, and typing, diagnostics and listing
+  references send no TRAMP command that Emacs would wait for.
+
 vowls uses the =jsonrpc= library and the standard Emacs interfaces
 (capf, xref, Flymake, eldoc, imenu) and reads the server settings of
 Eglot (=eglot-server-programs=, =eglot-workspace-configuration=), so an

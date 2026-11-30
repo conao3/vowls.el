@@ -530,15 +530,30 @@ Directories are added a few at a time from timers."
     (puthash key nil vowls--file-watches)
     (vowls-ignore-cancelled
      (vow-then
-      (vow-process "git" "-C" root "ls-files" "--cached" "--others" "--exclude-standard")
+      (if (vowls-server-remote server)
+          (vowls--remote-run root "git ls-files --cached --others --exclude-standard" "")
+        (vow-process "git" "-C" root "ls-files" "--cached" "--others" "--exclude-standard"))
       (lambda (output)
         (let ((dirs (delete-dups
                      (cons root
                            (mapcar (lambda (f) (file-name-directory (expand-file-name f root)))
                                    (split-string output "\n" t))))))
-          (vowls--add-watches server key dirs regexps)))
+          (vowls--watch-directories server key dirs regexps)))
       (lambda (_)
-        (vowls--add-watches server key (list root) regexps))))))
+        (vowls--watch-directories server key (list root) regexps))))))
+
+(defun vowls--watch-directories (server key dirs regexps)
+  "Watch DIRS for SERVER under KEY, notifying changes matching REGEXPS."
+  (cond
+   ((not (vowls-server-remote server))
+    (vowls--add-watches server key dirs regexps))
+   ((and (vowls-server-live-p server)
+         (not (eq (gethash key vowls--file-watches 'gone) 'gone)))
+    (push (vowls--remote-watch
+           (seq-take dirs vowls-max-file-watches)
+           (lambda (action file)
+             (vowls--file-changed server (list nil action file) regexps)))
+          (gethash key vowls--file-watches)))))
 
 (defun vowls--add-watches (server key dirs regexps)
   "Watch DIRS for SERVER under KEY in chunks, notifying changes matching REGEXPS."
@@ -574,7 +589,8 @@ Directories are added a few at a time from timers."
 (defun vowls--unregister-watches (key)
   "Remove the watches of KEY."
   (dolist (d (gethash key vowls--file-watches))
-    (ignore-errors (file-notify-rm-watch d)))
+    (ignore-errors
+      (if (processp d) (delete-process d) (file-notify-rm-watch d))))
   (remhash key vowls--file-watches))
 
 (defun vowls--watch-notification (server method params)

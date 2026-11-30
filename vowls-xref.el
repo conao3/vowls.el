@@ -66,9 +66,17 @@ DONE is non-nil when every server has answered.")
     (forward-line line)
     (buffer-substring-no-properties (line-beginning-position) (line-end-position))))
 
-(defun vowls--xrefs-in-file (file entries)
-  "Return the xrefs of ENTRIES, a list of (LOCATION . SERVER) all in FILE."
-  (let ((buffer (find-buffer-visiting file)))
+(defun vowls--insert-lines (lines)
+  "Insert LINES, a list of (LINE . TEXT) in order, at their places."
+  (let ((current 0))
+    (pcase-dolist (`(,line . ,text) lines)
+      (insert (make-string (- line current) ?\n) text)
+      (setq current line))))
+
+(defun vowls--xrefs-in-file (file entries &optional lines)
+  "Return the xrefs of ENTRIES, a list of (LOCATION . SERVER) all in FILE.
+LINES is the list of (LINE . TEXT) read from a remote FILE."
+  (let ((buffer (vowls--file-buffer file)))
     (cl-flet ((make ()
                 (mapcar
                  (pcase-lambda (`(,location . ,server))
@@ -87,8 +95,8 @@ DONE is non-nil when every server has answered.")
       (if buffer
           (with-current-buffer buffer (save-restriction (widen) (make)))
         (with-temp-buffer
-          (when (file-readable-p file)
-            (insert-file-contents file))
+          (cond ((file-remote-p file) (vowls--insert-lines lines))
+                ((file-readable-p file) (insert-file-contents file)))
           (make))))))
 
 (defun vowls--group-locations (results)
@@ -105,24 +113,53 @@ RESULTS is a list of (SERVER . LOCATIONS).  Duplicates are removed."
                             (plist-get (plist-get (cdr parts) :start) :character))))
             (unless (gethash key seen)
               (puthash key t seen)
-              (let* ((file (vowls-uri-to-path (car parts)))
+              (let* ((file (vowls-uri-to-path (car parts) server))
                      (cell (assoc file files)))
                 (if cell
                     (push (cons location server) (cdr cell))
                   (push (list file (cons location server)) files))))))))
     (mapcar (lambda (f) (cons (car f) (nreverse (cdr f)))) (nreverse files))))
 
-(defun vowls--xrefs-sync (results _name)
-  "Return the xrefs of RESULTS, reading the files at once."
-  (cl-loop for (file . entries) in (vowls--group-locations results)
-           nconc (vowls--xrefs-in-file file entries)))
+(defun vowls--unvisited-remote-groups (groups)
+  "Return the GROUPS whose file is remote and not visited."
+  (cl-remove-if-not (lambda (group)
+                      (and (file-remote-p (car group)) (not (vowls--file-buffer (car group)))))
+                    groups))
+
+(defun vowls--read-remote-groups (groups)
+  "Return a vow for an alist of (FILE . LINES) of the remote files in GROUPS."
+  (vow-then
+   (vow-all
+    (mapcar (lambda (host)
+              (vowls--remote-lines
+               (mapcar (pcase-lambda (`(,file . ,entries))
+                         (cons file
+                               (cl-loop for (location . _) in entries
+                                        for range = (cdr (vowls--location-parts location))
+                                        collect (plist-get (plist-get range :start) :line)
+                                        collect (plist-get (plist-get range :end) :line))))
+                       (cdr host))))
+            (seq-group-by (lambda (group) (file-remote-p (car group))) groups)))
+   (lambda (answers) (apply #'append (append answers nil)))))
+
+(defun vowls--xrefs-soon (results name)
+  "Return a vow for the xrefs of RESULTS of NAME, fulfilled at once if local."
+  (let ((groups (vowls--group-locations results)))
+    (if (vowls--unvisited-remote-groups groups)
+        (vowls--xrefs-async results name)
+      (vow-resolved (cl-loop for (file . entries) in groups
+                             nconc (vowls--xrefs-in-file file entries))))))
 
 (vow-defun vowls--xrefs-async (results _name)
   "Return a vow for the xrefs of RESULTS.
 The files are read one at a time, letting other work run in between."
-  (let ((xrefs nil))
-    (dolist (group (vowls--group-locations results))
-      (setq xrefs (nconc xrefs (vowls--xrefs-in-file (car group) (cdr group))))
+  (let* ((groups (vowls--group-locations results))
+         (remote (vowls--unvisited-remote-groups groups))
+         (lines (and remote (vow-await (vowls--read-remote-groups remote))))
+         (xrefs nil))
+    (dolist (group groups)
+      (setq xrefs (nconc xrefs (vowls--xrefs-in-file (car group) (cdr group)
+                                                     (cdr (assoc (car group) lines)))))
       (vow-await (vow-delay 0)))
     xrefs))
 
@@ -199,18 +236,19 @@ Return `input' when input arrived first."
                        (append (vowls-position-params server) '(:context (:includeDeclaration t)))
                      (vowls-position-params server)))
                  token)))
-         (results (vowls--wait vow vowls-xref-wait)))
-    (pcase results
+         (shown (vow-then vow (lambda (r) (vowls--xrefs-soon r identifier))))
+         (xrefs (vowls--wait shown vowls-xref-wait)))
+    (pcase xrefs
       ('input (vowls-token-cancel token) nil)
       ('timeout
        (vowls-ignore-cancelled
-        (vow-then (vow-then vow (lambda (r) (vowls--xrefs-async r identifier)))
+        (vow-then shown
                   (lambda (xrefs)
                     (if xrefs
                         (save-selected-window (xref-show-xrefs (lambda () xrefs) nil))
                       (message "[vowls] No results for %s" identifier)))))
        (user-error "[vowls] Still searching for %s; the results will be shown" identifier))
-      (_ (vowls--xrefs-sync results identifier)))))
+      (_ xrefs))))
 
 (cl-defmethod xref-backend-definitions ((_backend (eql vowls)) identifier)
   "Return the definitions of IDENTIFIER."
@@ -226,16 +264,19 @@ Return `input' when input arrived first."
 
 (cl-defmethod xref-backend-apropos ((_backend (eql vowls)) pattern)
   "Return the workspace symbols matching PATTERN."
-  (let ((results (vowls--wait (vowls--request-all :workspace-symbol :workspace/symbol
-                                                  (lambda (_) (list :query pattern)))
-                              vowls-xref-wait)))
-    (when (consp results)
-      (vowls--xrefs-sync
-       (mapcar (lambda (r)
-                 (cons (car r) (mapcar (lambda (sym) (plist-get sym :location))
-                                       (append (cdr r) nil))))
-               results)
-       pattern))))
+  (let ((xrefs
+         (vowls--wait
+          (vow-then (vowls--request-all :workspace-symbol :workspace/symbol
+                                        (lambda (_) (list :query pattern)))
+                    (lambda (results)
+                      (vowls--xrefs-soon
+                       (mapcar (lambda (r)
+                                 (cons (car r) (mapcar (lambda (sym) (plist-get sym :location))
+                                                       (append (cdr r) nil))))
+                               results)
+                       pattern)))
+          vowls-xref-wait)))
+    (and (consp xrefs) xrefs)))
 
 (defun vowls--define-location-command (name feature method doc)
   "Define the command NAME that jumps with FEATURE and METHOD, described by DOC."
@@ -402,8 +443,9 @@ results add them to the list as they come."
                                     (or (car (member choice (cddr vowls--workspace-symbol-state)))
                                         choice))))
     (unless sym (user-error "[vowls] No such symbol: %s" choice))
-    (let ((xrefs (vowls--xrefs-sync (list (cons server (list (plist-get sym :location)))) choice)))
-      (xref-show-xrefs (lambda () xrefs) nil))))
+    (vowls-ignore-cancelled
+     (vow-then (vowls--xrefs-soon (list (cons server (list (plist-get sym :location)))) choice)
+               (lambda (xrefs) (xref-show-xrefs (lambda () xrefs) nil))))))
 
 (defun vowls--xref-setup ()
   "Use the vowls xref backend in the current buffer."

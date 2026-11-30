@@ -155,7 +155,7 @@ its log messages, and printing a closure would print SERVER."
     (maphash
      (lambda (key params)
        (let* ((server (car key))
-              (buffer (find-buffer-visiting (vowls-uri-to-path (cdr key)))))
+              (buffer (vowls--file-buffer (vowls-uri-to-path (cdr key) server))))
          (when (and buffer (buffer-local-value 'vowls--servers buffer))
            (with-current-buffer buffer
              (when (memq server vowls--servers)

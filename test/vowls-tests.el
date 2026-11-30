@@ -34,6 +34,9 @@
 
 (defvar vowls-tests--python (or (executable-find "python3") "python3"))
 
+(defvar vowls-tests--remote nil
+  "Remote prefix of the files of the tests, or nil for local files.")
+
 (defun vowls-tests--contact (&rest config)
   "Return the contact of a fake server with CONFIG, a plist of its settings."
   (list vowls-tests--python (expand-file-name "fake-server.py" vowls-tests--dir)
@@ -54,7 +57,7 @@
   "Visit a file with TEXT that the servers of CONTACTS manage, and run BODY.
 Point is at the start of the buffer.  The servers are shut down after."
   (declare (indent 2))
-  `(let* ((dir (make-temp-file "vowls-test" t))
+  `(let* ((dir (concat vowls-tests--remote (make-temp-file "vowls-test" t)))
           (file (expand-file-name "test.txt" dir))
           (vowls-server-programs (list (cons 'text-mode ,contacts)))
           (vowls-semantic-tokens nil)
@@ -498,5 +501,138 @@ Return the number of hints painted after the request is sent again."
 
 (cort-deftest vowls/hints
   '((:eql (vowls-tests--dropped-hints) 1)))
+
+;;; Remote files
+
+(require 'tramp)
+
+(dolist (method '(("vowlsdirect" (tramp-direct-async ("-c"))) ("vowlstty")))
+  (add-to-list 'tramp-methods
+               `(,(car method)
+                 (tramp-login-program "/bin/sh")
+                 (tramp-login-args (("-i")))
+                 ,@(cdr method)
+                 (tramp-remote-shell "/bin/sh")
+                 (tramp-remote-shell-args ("-c"))
+                 (tramp-connection-timeout 10)))
+  (add-to-list 'tramp-default-host-alist
+               (list (format "\\`%s\\'" (car method)) nil (system-name))))
+
+(defmacro vowls-tests--remotely (form)
+  "Return the values of FORM with remote files, with and without a tty."
+  `(let ((tramp-verbose 1) (enable-remote-dir-locals nil) (project-find-functions nil))
+     (mapcar (lambda (vowls-tests--remote) ,form)
+             '("/vowlsdirect::" "/vowlstty::"))))
+
+(defun vowls-tests--both (value)
+  "Return the list of VALUE twice."
+  (list value value))
+
+(cort-deftest vowls/remote
+  '((:equal (vowls-tests--remotely (vowls-tests--sync "utf-16")) (vowls-tests--both t))
+    (:equal (vowls-tests--remotely (vowls-tests--references)) (vowls-tests--both '(3 t)))
+    (:equal (vowls-tests--remotely (vowls-tests--partial-references)) (vowls-tests--both 2))
+    (:equal (vowls-tests--remotely (vowls-tests--diagnostics)) (vowls-tests--both '(1 2)))
+    (:equal (vowls-tests--remotely (vowls-tests--rename)) (vowls-tests--both "barney x\n"))
+    (:equal (vowls-tests--remotely (vowls-tests--code-action "Shout")) (vowls-tests--both "SHOUT x\n"))
+    (:equal (vowls-tests--remotely (vowls-tests--code-action "Apply")) (vowls-tests--both "applied x\n"))
+    (:equal (vowls-tests--remotely (vowls-tests--symbols)) (vowls-tests--both (vowls-tests--symbols)))
+    (:equal (vowls-tests--remotely (vowls-tests--eldoc)) (vowls-tests--both (vowls-tests--eldoc)))
+    (:equal (vowls-tests--remotely (vowls-tests--slow-definition)) (vowls-tests--both '(t 1)))
+    (:equal (vowls-tests--remotely (vowls-tests--format-on-save nil))
+            (vowls-tests--both (vowls-tests--format-on-save nil)))
+    (:equal (vowls-tests--remotely (vowls-tests--complete-fast))
+            (vowls-tests--both (vowls-tests--complete-fast)))))
+
+(defun vowls-tests--remote-long ()
+  "Return whether a long text with wide characters reaches the server unchanged."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\n"
+    (insert (mapconcat (lambda (n) (format "%d あ😀\r\t\x04 ~.\n" n)) (number-sequence 1 3000) ""))
+    (equal (vowls-tests--server-text (car vowls--servers)) (buffer-string))))
+
+(defun vowls-tests--remote-unvisited ()
+  "Return the lines of references in remote files no buffer visits."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\n"
+    (let ((other (expand-file-name "o'th er あ.txt" default-directory))
+          (server (car vowls--servers)))
+      (with-temp-file other (insert "1\nあ fred\n\n7\nlast あ"))
+      (mapcar (lambda (xref) (list (substring-no-properties (xref-item-summary xref))
+                                   (xref-location-line (xref-item-location xref))
+                                   (equal (xref-location-group (xref-item-location xref)) other)))
+              (vowls-tests--wait
+               (vowls--xrefs-async
+                (list (cons server
+                            (mapcar (lambda (line)
+                                      (list :uri (vowls-path-to-uri other)
+                                            :range (list :start (list :line line :character 0)
+                                                         :end (list :line line :character 1))))
+                                    '(4 1 3))))
+                "x"))))))
+
+(defun vowls-tests--remote-watch ()
+  "Return the changes of the files of a remote directory the server is told."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :watch t)) "x\n"
+    (let* ((server (car vowls--servers))
+           (key (cons server "watch"))
+           (file (expand-file-name "new.txt" dir))
+           (seen nil))
+      (vowls-tests--wait-until (lambda () (gethash key vowls--file-watches)) 5)
+      (cl-letf* ((notify (symbol-function 'vowls--file-changed))
+                 ((symbol-function 'vowls--file-changed)
+                  (lambda (server event regexps)
+                    (when (equal (nth 2 event) file) (cl-pushnew (nth 1 event) seen))
+                    (funcall notify server event regexps))))
+        (accept-process-output nil 1.5)
+        (write-region "a" nil file nil 'silent)
+        (vowls-tests--wait-until (lambda () (memq 'created seen)) 10)
+        (write-region "abc" nil file nil 'silent)
+        (vowls-tests--wait-until (lambda () (memq 'changed seen)) 10)
+        (delete-file file)
+        (vowls-tests--wait-until (lambda () (memq 'deleted seen)) 10)
+        (list (length seen)
+              (and (seq-contains-p (plist-get (vowls-tests--log server) :methods)
+                                   "workspace/didChangeWatchedFiles")
+                   t))))))
+
+(defun vowls-tests--remote-commands ()
+  "Return the number of TRAMP commands sent while editing a remote file."
+  (let ((count 0) (commands nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :references (vector (vowls-tests--location 0) (vowls-tests--location 1))
+               :diagnostics (vector (list :range (vowls-tests--range 0) :message "a" :severity 1))))
+        "fred\nb\n"
+      (let ((counter (lambda (_vec command &rest _) (cl-incf count) (push command commands)))
+            (other (concat vowls-tests--remote (file-local-name dir) "/other.txt"))
+            (server (car vowls--servers))
+            (done nil))
+        (with-temp-file other (insert "a\nb\n"))
+        (insert " ")
+        (advice-add 'tramp-send-command :before counter)
+        (unwind-protect
+            (progn
+              (goto-char (point-max))
+              (insert "more")
+              (vowls-tests--server-text server)
+              (vowls-tests--wait-until (lambda () vowls--diagnostics))
+              (vowls-eldoc-hover (lambda (&rest _) (setq done t)))
+              (vowls-tests--wait-until (lambda () done))
+              (vowls-rename "barney")
+              (vowls-tests--wait-until (lambda () (save-excursion (goto-char (point-min))
+                                                                  (looking-at-p "barney"))))
+              (vowls-tests--wait
+               (vowls--xrefs-async
+                (list (cons server (list (list :uri (vowls-path-to-uri other)
+                                               :range (vowls-tests--range 1)))))
+                "x")))
+          (advice-remove 'tramp-send-command counter))))
+    (or commands count)))
+
+(cort-deftest vowls/remote-io
+  '((:equal (vowls-tests--remotely (vowls-tests--remote-long)) (vowls-tests--both t))
+    (:equal (vowls-tests--remotely (vowls-tests--remote-unvisited))
+            (vowls-tests--both '(("last あ" 5 t) ("あ fred" 2 t) ("7" 4 t))))
+    (:equal (vowls-tests--remotely (vowls-tests--remote-watch)) (vowls-tests--both '(3 t)))
+    (:equal (car (vowls-tests--remotely (vowls-tests--remote-commands))) 0)))
 
 ;;; vowls-tests.el ends here
