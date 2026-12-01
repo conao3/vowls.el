@@ -105,6 +105,17 @@ files too."
         (function-put name 'flymake-always-safe t)
         (puthash server name vowls--flymake-backend-names))))
 
+(defun vowls--flymake-run-backend (orig backend &rest args)
+  "Call ORIG, `flymake--run-backend', with BACKEND and ARGS.
+Flymake looks at the file to learn whether it is trusted before it
+runs any backend, which would wait for a remote host each time."
+  (if (and buffer-file-name (file-remote-p buffer-file-name)
+           (rassq backend vowls--flymake-backends))
+      (let ((untrusted-content t)) (apply orig backend args))
+    (apply orig backend args)))
+
+(advice-add 'flymake--run-backend :around #'vowls--flymake-run-backend)
+
 (defun vowls--flymake-backend-function (server)
   "Return the function of the Flymake backend of SERVER."
   (lambda (report-fn &rest _)
