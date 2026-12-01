@@ -59,8 +59,6 @@ y=add
   (or vowls-integration--result
       (let* ((dir (make-temp-file "vowls-integration" t))
              (file (expand-file-name "main.py" dir))
-             ;; Flymake runs no backend on untrusted files.
-             (trusted-content (list (file-name-as-directory dir)))
              (vowls-server-programs
               '((python-mode . (("ruff" "server" :vowls-features (:diagnostics :formatting))
                                 ("ty" "server")))))

@@ -92,7 +92,9 @@
 (defun vowls--make-flymake-backend (server)
   "Return a Flymake backend reporting the diagnostics of SERVER.
 The backend is a symbol, because Flymake writes its backends into
-its log messages, and printing a closure would print SERVER."
+its log messages, and printing a closure would print SERVER.
+It runs no code of the buffer, so Flymake may run it in untrusted
+files too."
   (or (gethash server vowls--flymake-backend-names)
       (let ((name (intern (format "vowls-flymake-backend-%d"
                                   (hash-table-count vowls--flymake-backend-names)))))
@@ -100,6 +102,7 @@ its log messages, and printing a closure would print SERVER."
           (setq name (intern (format "%s+" name))))
         (defalias name (vowls--flymake-backend-function server)
           (format "Report the diagnostics of %s to Flymake." (vowls-server-name server)))
+        (function-put name 'flymake-always-safe t)
         (puthash server name vowls--flymake-backend-names))))
 
 (defun vowls--flymake-backend-function (server)

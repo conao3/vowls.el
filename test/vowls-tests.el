@@ -365,12 +365,26 @@ Return the number of references and whether the source window stayed selected."
     (vowls-tests--wait-until (lambda () (= (length vowls--diagnostics) 2)))
     (mapcar (lambda (s) (length (alist-get s vowls--diagnostics))) vowls--servers)))
 
+(defun vowls-tests--untrusted-diagnostics ()
+  "Return the number of diagnostics Flymake shows in an untrusted file."
+  (let ((trusted-content nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :diagnostics
+                                    (vector (list :range (vowls-tests--range 0)
+                                                  :message "a" :severity 1))))
+        "x\ny\n"
+      (vowls-tests--wait-until (lambda () vowls--diagnostics))
+      (flymake-start)
+      (vowls-tests--wait-until #'flymake-diagnostics)
+      (length (flymake-diagnostics)))))
+
 (defun vowls-tests--range (line)
   "Return the range of the first character of LINE."
   (list :start (list :line line :character 0) :end (list :line line :character 1)))
 
 (cort-deftest vowls/diagnostics
-  '((:equal (vowls-tests--diagnostics) '(1 2))))
+  '((:equal (vowls-tests--diagnostics) '(1 2))
+    (:eql (vowls-tests--untrusted-diagnostics) 1)))
 
 (cort-deftest vowls/lookup
   '((:equal (let ((vowls-server-programs '(((foo-mode bar-mode) . ("x" "y")))))
