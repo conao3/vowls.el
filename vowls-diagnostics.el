@@ -84,10 +84,19 @@
       (widen)
       (funcall report
                (mapcar (lambda (d) (vowls--diagnostic-to-flymake d server))
-                       (alist-get server vowls--diagnostics))))))
+                       (alist-get server vowls--diagnostics))
+               :region (cons (point-min) (point-max))))))
+
+(defun vowls--diagnostics-enabled-p (server)
+  "Return non-nil if SERVER is allowed to provide diagnostics."
+  (let ((features (vowls-server-features server)))
+    (or (null features) (memq :diagnostics features))))
 
 (defvar vowls--flymake-backend-names (make-hash-table :test #'eq :weakness 'key)
   "Map servers to the symbols naming their Flymake backends.")
+
+(defvar vowls--flymake-backend-counter 0
+  "Counter for naming Flymake backends.")
 
 (defun vowls--make-flymake-backend (server)
   "Return a Flymake backend reporting the diagnostics of SERVER.
@@ -96,10 +105,8 @@ its log messages, and printing a closure would print SERVER.
 It runs no code of the buffer, so Flymake may run it in untrusted
 files too."
   (or (gethash server vowls--flymake-backend-names)
-      (let ((name (intern (format "vowls-flymake-backend-%d"
-                                  (hash-table-count vowls--flymake-backend-names)))))
-        (while (fboundp name)
-          (setq name (intern (format "%s+" name))))
+      (let ((name (make-symbol (format "vowls-flymake-backend-%d"
+                                       (cl-incf vowls--flymake-backend-counter)))))
         (defalias name (vowls--flymake-backend-function server)
           (format "Report the diagnostics of %s to Flymake." (vowls-server-name server)))
         (function-put name 'flymake-always-safe t)
@@ -124,8 +131,9 @@ runs any backend, which would wait for a remote host each time."
              (vowls-server-capable-p server :diagnosticProvider)
              (not (gethash server vowls--pushing-servers)))
         (vowls--pull-diagnostics server)
-      (when (assq server vowls--diagnostics)
-        (vowls--report-diagnostics server)))))
+      (if (assq server vowls--diagnostics)
+          (vowls--report-diagnostics server)
+        (funcall report-fn nil)))))
 
 (defun vowls--pull-diagnostics (server)
   "Ask SERVER for the diagnostics of the current buffer and report them."
@@ -141,7 +149,8 @@ runs any backend, which would wait for a remote host each time."
                (lambda (report)
                  (when (buffer-live-p buffer)
                    (with-current-buffer buffer
-                     (when (= version vowls--version)
+                     (when (and (= version vowls--version)
+                                (eq token (alist-get server vowls--pull-tokens)))
                        (setf (alist-get server vowls--pull-tokens nil 'remove) nil)
                        (unless (equal (plist-get report :kind) "unchanged")
                          (setf (alist-get server vowls--diagnostics)
@@ -172,21 +181,42 @@ runs any backend, which would wait for a remote host each time."
               (buffer (vowls--file-buffer (vowls-uri-to-path (cdr key) server))))
          (when (and buffer (buffer-local-value 'vowls--servers buffer))
            (with-current-buffer buffer
-             (when (memq server vowls--servers)
-               (setf (alist-get server vowls--diagnostics)
-                     (append (plist-get params :diagnostics) nil))
-               (vowls--report-diagnostics server))))))
+             (let ((version (plist-get params :version)))
+               (when (and (memq server vowls--servers)
+                          (or (not (integerp version)) (>= version vowls--version)))
+                 (puthash server t vowls--pushing-servers)
+                 (vowls-token-cancel (alist-get server vowls--pull-tokens))
+                 (setq vowls--pull-tokens (assq-delete-all server vowls--pull-tokens))
+                 (setf (alist-get server vowls--diagnostics)
+                       (append (plist-get params :diagnostics) nil))
+                 (vowls--report-diagnostics server)))))))
      pending)))
 
 (defun vowls--diagnostics-notification (server method params)
   "Queue the diagnostics in PARAMS of METHOD from SERVER."
   (pcase method
     ('textDocument/publishDiagnostics
-     (puthash server t vowls--pushing-servers)
-     (puthash (cons server (plist-get params :uri)) params vowls--pending-diagnostics)
-     (unless vowls--diagnostics-timer
-       (setq vowls--diagnostics-timer
-             (run-at-time 0 nil #'vowls--process-pending-diagnostics))))
+     (when (vowls--diagnostics-enabled-p server)
+       (let* ((key (cons server (plist-get params :uri)))
+              (version (plist-get params :version))
+              (queued (plist-get (gethash key vowls--pending-diagnostics) :version)))
+         (unless (and (integerp queued) (integerp version) (< version queued))
+           (puthash key params vowls--pending-diagnostics)
+           (unless vowls--diagnostics-timer
+             (setq vowls--diagnostics-timer
+                   (run-at-time 0 nil #'vowls--process-pending-diagnostics)))))))
+    ('vowls/exited
+     (remhash server vowls--pushing-servers)
+     (maphash (lambda (key _) (when (eq (car key) server)
+                               (remhash key vowls--pending-diagnostics)))
+              vowls--pending-diagnostics)
+     (when-let* ((backend (gethash server vowls--flymake-backend-names)))
+       (dolist (buffer (buffer-list))
+         (with-current-buffer buffer
+           (when (assq server vowls--flymake-backends)
+             (vowls--remove-flymake-backend server backend))))
+       (fmakunbound backend)
+       (remhash server vowls--flymake-backend-names)))
     ('workspace/diagnostic/refresh
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)
@@ -197,20 +227,47 @@ runs any backend, which would wait for a remote host each time."
 (add-hook 'vowls-server-notification-functions #'vowls--diagnostics-notification)
 
 (defun vowls--diagnostics-setup ()
-  "Add a Flymake backend for each server of the current buffer."
+  "Add a Flymake backend for each diagnostics server of the current buffer."
   (dolist (server vowls--servers)
-    (unless (assq server vowls--flymake-backends)
+    (when (and (vowls--diagnostics-enabled-p server)
+               (not (assq server vowls--flymake-backends)))
       (let ((backend (vowls--make-flymake-backend server)))
         (push (cons server backend) vowls--flymake-backends)
         (add-hook 'flymake-diagnostic-functions backend nil t)))))
 
+(defun vowls--diagnostics-start (server)
+  "Start SERVER's Flymake backend after the current document opens."
+  (let ((buffer (current-buffer)))
+    (vowls-server-when-ready
+     server
+     (lambda ()
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (when-let* ((backend (and flymake-mode (memq server vowls--opened)
+                                     (alist-get server vowls--flymake-backends))))
+             (flymake--run-backend backend))))))))
+
+(defun vowls--remove-flymake-backend (server backend)
+  "Remove BACKEND and diagnostics for SERVER from the current buffer."
+  (remove-hook 'flymake-diagnostic-functions backend t)
+  (vowls-token-cancel (alist-get server vowls--pull-tokens))
+  (setq vowls--flymake-backends (assq-delete-all server vowls--flymake-backends)
+        vowls--flymake-reporters (assq-delete-all server vowls--flymake-reporters)
+        vowls--diagnostics (assq-delete-all server vowls--diagnostics)
+        vowls--pull-tokens (assq-delete-all server vowls--pull-tokens))
+  (when-let* ((state-table flymake--state)
+              (state (gethash backend state-table)))
+    (flymake--clear-state state)
+    (remhash backend flymake--state)
+    (setq flymake--mode-line-counter-cache nil)
+    (when flymake-show-diagnostics-at-end-of-line
+      (flymake--update-eol-overlays))
+    (flymake--update-diagnostics-listings (current-buffer))))
+
 (defun vowls--diagnostics-teardown ()
   "Remove the Flymake backends of the current buffer."
-  (dolist (entry vowls--flymake-backends)
-    (remove-hook 'flymake-diagnostic-functions (cdr entry) t))
-  (mapc (lambda (e) (vowls-token-cancel (cdr e))) vowls--pull-tokens)
-  (setq vowls--flymake-backends nil vowls--flymake-reporters nil
-        vowls--diagnostics nil vowls--pull-tokens nil))
+  (dolist (entry (copy-sequence vowls--flymake-backends))
+    (vowls--remove-flymake-backend (car entry) (cdr entry))))
 
 (provide 'vowls-diagnostics)
 

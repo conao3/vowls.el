@@ -50,8 +50,7 @@
     (:semantic-tokens . :semanticTokensProvider)
     (:inlay-hints . :inlayHintProvider)
     (:document-symbol . :documentSymbolProvider)
-    (:workspace-symbol . :workspaceSymbolProvider)
-    (:document-highlight . :documentHighlightProvider))
+    (:workspace-symbol . :workspaceSymbolProvider))
   "Alist of (FEATURE . CAPABILITY): the server capability each feature needs.
 A capability of t means every server may provide the feature.")
 
@@ -62,7 +61,7 @@ A capability of t means every server may provide the feature.")
     (and (vowls-server-live-p server)
          (or (null allowed) (memq feature allowed))
          (or (eq capability t)
-             (vowls-server-capable-p server capability)))))
+             (and capability (vowls-server-capable-p server capability))))))
 
 (defun vowls-servers-for (feature)
   "Return the servers of the current buffer that are asked for FEATURE.
@@ -73,7 +72,8 @@ it, so requests wait for them."
      (if (vowls-server-ready-p server)
          (vowls-server-supports server feature)
        (let ((allowed (vowls-server-features server)))
-         (and (vowls-server-live-p server) (or (null allowed) (memq feature allowed))))))
+         (and (assq feature vowls-feature-capabilities)
+              (vowls-server-live-p server) (or (null allowed) (memq feature allowed))))))
    vowls--servers))
 
 (defun vowls-server-for (feature)

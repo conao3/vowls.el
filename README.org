@@ -12,13 +12,14 @@
 
 * Description
 vowls is a Language Server Protocol client for Emacs that attaches
-several servers to one buffer and never waits for a server on the main
-thread.
+several servers to one buffer.
 
-- *Nothing waits.* Every request returns a vow ([[https://github.com/conao3/vow.el][vow.el]]) and is
-  cancelled when typing or a newer request makes it useless.  Listing
-  the references of a symbol that the server needs 30 seconds for, or
-  formatting a long file, leaves typing as fast as without a server.
+- *Asynchronous requests.* Every request returns a vow ([[https://github.com/conao3/vow.el][vow.el]]).
+  Typing can continue while the servers find references or format a file.
+  Explicit completion can wait up to =vowls-completion-wait=, and =M-.=
+  and rename preparation can wait up to =vowls-xref-wait=.  The first
+  imenu request can wait up to one second.  These waits use
+  =while-no-input= and stop on input.
 - *Several servers per buffer.* Python can use ruff for lint and
   formatting and ty for types and completion at the same time.  Each
   server keeps its own diagnostics, and for each feature vowls asks
@@ -26,8 +27,8 @@ thread.
 - *Completion that keeps up.* The candidates a server already sent are
   filtered locally while typing goes on, also when the server said
   they are incomplete, and the popup is redrawn when new ones arrive.
-  It is tuned for [[https://github.com/minad/corfu][corfu]] and works with any UI that reads
-  =completion-at-point-functions=.
+  It works with UIs that read =completion-at-point-functions=.
+  Automatic popup refresh uses [[https://github.com/minad/corfu][corfu]] 2.8 or later by default.
 - *Edits that arrive late still apply.* An answer computed for an older
   version of the text (formatting, the imports of a completion) is
   moved over the typing since then, unless the typing touched the text
@@ -43,7 +44,7 @@ Eglot (=eglot-server-programs=, =eglot-workspace-configuration=), so an
 Eglot configuration works as it is.
 
 * Install
-vowls needs Emacs 31.1 and vow.el.
+vowls needs Emacs 31.1 and vow.el 0.2.0 or later.
 
 #+begin_src emacs-lisp
   (leaf vow
@@ -85,8 +86,12 @@ background.  In =rust-mode=, rust-analyzer comes from
 | =C-c C-l f=     | =vowls-format=             | Format the region or the buffer; the edits apply on arrival |
 | =C-c C-l r=     | =vowls-rename=             | Rename the symbol at point                                 |
 | =C-c C-l a=     | =vowls-code-actions=       | Offer the code actions of every server                     |
+| =C-c C-l .=     | =vowls-code-action-quickfix= | Apply the sole or sole preferred quick fix, or offer a choice |
 | =C-c C-l s=     | =vowls-workspace-symbol=   | Search the symbols of the workspace                        |
 | =C-c C-l q=     | =vowls-shutdown=           | Shut the servers of the buffer down                        |
+
+Rename uses =textDocument/prepareRename= when the server supports it.
+The server can refuse the rename or supply the initial name in the prompt.
 
 Completion, diagnostics (Flymake), hover and signature help (eldoc),
 semantic tokens, inlay hints and imenu work without commands.  The mode
@@ -98,6 +103,9 @@ line shows each server and its progress.
   contact can end with =:vowls-features= (the features to ask that
   server for) and =:vowls-priority= (larger is asked first for features
   one server answers, such as formatting and rename).
+- =vowls-autoreconnect=: maximum automatic reconnect attempts per server
+  within 60 seconds (default 3).  Set it to nil to disable automatic
+  reconnection.  =M-x vowls-reconnect= restarts the buffer's servers.
 - =vowls-workspace-configuration=: settings for the servers; when nil,
   =eglot-workspace-configuration= is used.
 - =vowls-format-on-save=: format when saving.  Formatting computed while

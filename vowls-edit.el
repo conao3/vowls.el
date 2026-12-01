@@ -31,6 +31,7 @@
 
 (require 'cl-lib)
 (require 'vowls-route)
+(require 'vowls-xref)
 
 (defcustom vowls-format-on-save nil
   "Non-nil means format the buffer when it is saved."
@@ -356,11 +357,41 @@ request was sent.  Return non-nil if all edits were applied."
 
 ;;; Rename
 
+(defun vowls--rename-initial (server)
+  "Return the initial rename text at point, asking SERVER if supported."
+  (if (not (vowls-server-capable server :renameProvider :prepareProvider))
+      (thing-at-point 'symbol t)
+    (let* ((token (vowls-token-create))
+           (prepared
+            (unwind-protect
+                (condition-case nil
+                    (vow-wait-while-no-input
+                     (vowls-request server :textDocument/prepareRename
+                                    (vowls-position-params server) :token token)
+                     vowls-xref-wait)
+                  (vowls-server-error nil)
+                  (vow-timeout (user-error "[vowls] Rename preparation timed out"))
+                  (vow-interrupted (user-error "[vowls] Rename preparation interrupted")))
+              (vowls-token-cancel token))))
+      (unless prepared (user-error "[vowls] Cannot rename the symbol at point"))
+      (or (plist-get prepared :placeholder)
+          (when-let* ((range (or (plist-get prepared :range)
+                                 (and (plist-get prepared :start) prepared)))
+                      (region (vowls-lsp-range-to-region range server)))
+            (buffer-substring-no-properties (car region) (cdr region)))
+          (thing-at-point 'symbol t)))))
+
+(defun vowls--rename-read ()
+  "Prompt for the new name of the symbol at point."
+  (let* ((server (or (vowls-server-for :rename)
+                     (user-error "[vowls] No server renames here")))
+         (initial (vowls--rename-initial server)))
+    (read-from-minibuffer (format "Rename `%s' to: " (or initial "")) initial)))
+
 (defun vowls-rename (new-name)
-  "Rename the symbol at point to NEW-NAME without waiting for the server."
-  (interactive
-   (list (read-from-minibuffer (format "Rename `%s' to: " (or (thing-at-point 'symbol t) ""))
-                               (thing-at-point 'symbol t))))
+  "Rename the symbol at point to NEW-NAME.
+Interactively, ask for a placeholder when the server supports it."
+  (interactive (list (vowls--rename-read)))
   (let ((server (or (vowls-server-for :rename)
                     (user-error "[vowls] No server renames here")))
         (versions (vowls--workspace-versions)))
@@ -375,16 +406,18 @@ request was sent.  Return non-nil if all edits were applied."
 
 ;;; Code actions
 
-(defun vowls--code-action-params (server beg end)
-  "Return the params of a code action request to SERVER for BEG to END."
+(defun vowls--code-action-params (server beg end &optional quickfix)
+  "Return code action params for SERVER, BEG to END, and optionally QUICKFIX."
   (list :textDocument (vowls-text-document)
         :range (vowls-region-to-lsp-range beg end server)
-        :context (list :diagnostics
-                       (vconcat
-                        (cl-loop for d in (alist-get server (bound-and-true-p vowls--diagnostics))
-                                 for r = (vowls-lsp-range-to-region (plist-get d :range) server)
-                                 when (and (<= (car r) end) (>= (cdr r) beg))
-                                 collect d)))))
+        :context (append
+                  (list :diagnostics
+                        (vconcat
+                         (cl-loop for d in (alist-get server (bound-and-true-p vowls--diagnostics))
+                                  for r = (vowls-lsp-range-to-region (plist-get d :range) server)
+                                  when (and (<= (car r) end) (>= (cdr r) beg))
+                                  collect d)))
+                  (when quickfix '(:only ["quickfix"])))))
 
 (defun vowls--run-code-action (server action versions)
   "Run the code ACTION from SERVER, resolving it first if needed."
@@ -406,10 +439,20 @@ request was sent.  Return non-nil if all edits were applied."
                                     (list :command (plist-get command :command)
                                           :arguments (plist-get command :arguments))))))))))
 
-(defun vowls-code-actions (beg end)
-  "Ask the servers for code actions from BEG to END and offer them later.
-The question is asked only if point has not moved meanwhile."
-  (interactive (if (use-region-p) (list (region-beginning) (region-end)) (list (point) (point))))
+(defun vowls--choose-code-action (choices quickfix)
+  "Choose a code action from CHOICES, applying a unique QUICKFIX automatically."
+  (let ((preferred (and quickfix
+                        (cl-remove-if-not (lambda (choice)
+                                            (eq (plist-get (cddr choice) :isPreferred) t))
+                                          choices))))
+    (cond
+     ((null choices) (message "[vowls] %s" (if quickfix "No quick fixes here" "No code actions here")) nil)
+     ((and quickfix (null (cdr choices))) (cdar choices))
+     ((and preferred (null (cdr preferred))) (cdar preferred))
+     (t (cdr (assoc (completing-read "Code action: " choices nil t) choices))))))
+
+(defun vowls--code-actions (beg end quickfix)
+  "Ask for code actions from BEG to END and offer only fixes when QUICKFIX is set."
   (let* ((buffer (current-buffer))
          (point (point))
          (servers (or (vowls-servers-for :code-actions)
@@ -417,25 +460,40 @@ The question is asked only if point has not moved meanwhile."
          (versions (vowls--workspace-versions)))
     (vowls-ignore-cancelled
      (vow-then
-      (vow-all-settled
-       (mapcar (lambda (s) (vowls-request s :textDocument/codeAction
-                                          (vowls--code-action-params s beg end)))
+      (vow-all-settled-keyed
+       (mapcar (lambda (server)
+                 (cons server (vowls-request server :textDocument/codeAction
+                                             (vowls--code-action-params server beg end quickfix))))
                servers))
       (lambda (settled)
         (when (and (buffer-live-p buffer) (eq (current-buffer) buffer) (= (point) point))
-          (let ((choices
-                 (cl-loop for s in settled for server in servers
-                          when (eq (plist-get s :status) 'fulfilled)
-                          nconc (cl-loop for a across (or (plist-get s :value) [])
-                                         collect (cons (format "%s (%s)" (plist-get a :title)
-                                                               (vowls-server-name server))
-                                                       (cons server a))))))
-            (if (null choices)
-                (message "[vowls] No code actions here")
-              (let* ((choice (completing-read "Code action: " choices nil t))
-                     (entry (cdr (assoc choice choices))))
-                (vowls--run-code-action (car entry) (cdr entry) versions))))))))))
+          (let* ((choices
+                  (cl-loop for (server . result) in settled
+                           when (eq (plist-get result :status) 'fulfilled)
+                           nconc (cl-loop for action across (or (plist-get result :value) [])
+                                          for kind = (plist-get action :kind)
+                                          when (or (not quickfix)
+                                                   (and (stringp kind)
+                                                        (or (equal kind "quickfix")
+                                                            (string-prefix-p "quickfix." kind))))
+                                          collect (cons (format "%s (%s)" (plist-get action :title)
+                                                                (vowls-server-name server))
+                                                        (cons server action)))))
+                 (entry (vowls--choose-code-action choices quickfix)))
+            (when entry
+              (vowls--run-code-action (car entry) (cdr entry) versions)))))))))
 
+(defun vowls-code-actions (beg end)
+  "Ask the servers for code actions from BEG to END and offer them later.
+The question is asked only if point has not moved meanwhile."
+  (interactive (if (use-region-p) (list (region-beginning) (region-end)) (list (point) (point))))
+  (vowls--code-actions beg end nil))
+
+(defun vowls-code-action-quickfix (beg end)
+  "Ask for quick fixes from BEG to END.
+Apply the sole fix or sole preferred fix immediately when it arrives."
+  (interactive (if (use-region-p) (list (region-beginning) (region-end)) (list (point) (point))))
+  (vowls--code-actions beg end t))
 
 (defun vowls--edit-setup ()
   "Set up formatting on save and on-type formatting in the current buffer."
@@ -450,6 +508,9 @@ The question is asked only if point has not moved meanwhile."
   (remove-hook 'after-save-hook #'vowls--format-after-save t)
   (remove-hook 'vowls-document-change-functions #'vowls--schedule-save-format t)
   (remove-hook 'post-self-insert-hook #'vowls--on-type-format t)
+  (when vowls--format-retry-timer (cancel-timer vowls--format-retry-timer))
+  (when vowls--save-format-timer (cancel-timer vowls--save-format-timer))
+  (setq vowls--format-retry-timer nil vowls--save-format-timer nil)
   (vowls-token-cancel vowls--format-token)
   (vowls-token-cancel vowls--save-format-token))
 

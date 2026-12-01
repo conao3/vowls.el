@@ -28,7 +28,7 @@
           emacs = pkgs.emacs31;
           vow = emacs.pkgs.trivialBuild {
             pname = "vow";
-            version = "0.1.1";
+            version = "0.2.0";
             src = inputs.vow;
           };
           pkg = emacs.pkgs.trivialBuild {

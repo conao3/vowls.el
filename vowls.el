@@ -5,7 +5,7 @@
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; Version: 0.1.2
 ;; Keywords: tools languages
-;; Package-Requires: ((emacs "31.1") (vow "0.1.1"))
+;; Package-Requires: ((emacs "31.1") (vow "0.2.0"))
 ;; URL: https://github.com/conao3/vowls.el
 
 ;; This program is free software: you can redistribute it and/or modify
@@ -24,11 +24,10 @@
 ;;; Commentary:
 
 ;; vowls is a Language Server Protocol client that attaches several
-;; servers to one buffer and never waits for a server on the main
-;; thread.  Every request returns a vow (see the vow package) and is
-;; cancelled when typing or a newer request makes it useless, so
-;; completion, references, formatting and the rest keep Emacs
-;; responsive however slow the server is.
+;; servers to one buffer.  Every request returns a vow (see the vow
+;; package), so Emacs stays responsive while the servers answer.
+;; Commands that need an immediate answer can wait briefly and stop
+;; waiting when input arrives.
 ;;
 ;; Start it with `vowls-ensure' in the hooks of the major modes:
 ;;
@@ -74,11 +73,21 @@ one server answers).  Major modes missing here use
   :type 'boolean
   :group 'vowls)
 
+(defcustom vowls-autoreconnect 3
+  "Maximum automatic reconnect attempts per server in 60 seconds.
+Nil disables automatic reconnection after an unexpected exit."
+  :type '(choice (const :tag "Disabled" nil) natnum)
+  :group 'vowls)
+
+(defvar vowls--reconnect-attempts (make-hash-table :test #'equal)
+  "Map (PROJECT-ROOT . CONTACT) to recent automatic reconnect times.")
+
 (defvar-keymap vowls-mode-map
   :doc "Keymap of `vowls-mode'."
   "<remap> <xref-find-references>" #'vowls-find-references
   "C-c C-l r" #'vowls-rename
   "C-c C-l a" #'vowls-code-actions
+  "C-c C-l ." #'vowls-code-action-quickfix
   "C-c C-l f" #'vowls-format
   "C-c C-l s" #'vowls-workspace-symbol
   "C-c C-l q" #'vowls-shutdown)
@@ -177,7 +186,8 @@ Return t when KEY matches without giving a language id, nil otherwise."
     (vowls--edit-teardown)
     (vowls--display-teardown)
     (vowls--did-close)
-    (setq vowls--servers nil vowls--pending-changes nil)))
+    (vowls--document-teardown)
+    (setq vowls--servers nil)))
 
 (defun vowls--buffer-killed ()
   "Close the document of the current buffer and shut idle servers down."
@@ -188,9 +198,7 @@ Return t when KEY matches without giving a language id, nil otherwise."
         (run-at-time
          0 nil
          (lambda ()
-           (unless (cl-some (lambda (buffer)
-                              (memq server (buffer-local-value 'vowls--servers buffer)))
-                            (buffer-list))
+           (unless (vowls--server-buffers server)
              (vowls-server-shutdown server))))))))
 
 ;;;###autoload
@@ -219,11 +227,63 @@ returns at once."
                        (dolist (s servers) (vowls--did-open s)))
               (vowls-mode 1))))))))
 
+(defun vowls--server-buffers (server)
+  "Return the live buffers attached to SERVER, including unopened documents."
+  (cl-remove-if-not (lambda (buffer)
+                      (memq server (buffer-local-value 'vowls--servers buffer)))
+                    (buffer-list)))
+
+(defun vowls--restart-server (server)
+  "Start a replacement for SERVER if buffers still reference it."
+  (when-let* ((buffers (and vowls-autoreconnect (> vowls-autoreconnect 0)
+                            (vowls--server-buffers server))))
+    (condition-case err
+        (let ((replacement (vowls-server-start (vowls-server-project server)
+                                               (vowls-server-contact server)
+                                               (vowls-server-language-id server))))
+          (message "[vowls] Reconnecting %s" (vowls-server-name server))
+          (dolist (buffer buffers)
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (when (memq server vowls--servers)
+                  (setq vowls--servers
+                        (delete-dups (mapcar (lambda (s) (if (eq s server) replacement s))
+                                             vowls--servers)))
+                  (vowls--diagnostics-setup)
+                  (vowls--did-open replacement)
+                  (vowls--diagnostics-start replacement))))))
+      (error
+       (message "[vowls] Reconnecting %s failed (%s). Use M-x vowls-reconnect"
+                (vowls-server-name server) (error-message-string err))))))
+
+(defun vowls--server-exit-notification (server method status)
+  "Forget SERVER in open documents after METHOD and reconnect if STATUS was ready."
+  (when (eq method 'vowls/exited)
+    (when-let* ((buffers (vowls--server-buffers server)))
+      (dolist (buffer buffers)
+        (with-current-buffer buffer
+          (setq vowls--opened (delq server vowls--opened)
+                vowls--server-versions (assq-delete-all server vowls--server-versions))))
+      (when (eq status 'ready)
+        (let* ((key (vowls--server-key (vowls-server-project server)
+                                      (vowls-server-contact server)))
+               (now (float-time))
+               (recent (seq-take-while (lambda (time) (< (- now time) 60))
+                                       (gethash key vowls--reconnect-attempts))))
+          (if (and vowls-autoreconnect (< (length recent) vowls-autoreconnect))
+              (progn
+                (puthash key (cons now recent) vowls--reconnect-attempts)
+                (run-at-time 0.5 nil #'vowls--restart-server server))
+            (message "[vowls] %s exited. Use M-x vowls-reconnect"
+                     (vowls-server-name server))))))))
+
+(add-hook 'vowls-server-notification-functions #'vowls--server-exit-notification)
+
 (defun vowls-shutdown (&optional server)
   "Shut SERVER down, or the servers of the current buffer."
   (interactive)
   (dolist (s (if server (list server) vowls--servers))
-    (dolist (buffer (vowls-server-buffers s))
+    (dolist (buffer (vowls--server-buffers s))
       (when (buffer-live-p buffer)
         (with-current-buffer buffer (when vowls-mode (vowls-mode -1)))))
     (vowls-server-shutdown s)))
@@ -231,7 +291,7 @@ returns at once."
 (defun vowls-reconnect ()
   "Restart the servers of the current buffer."
   (interactive)
-  (let ((buffers (cl-loop for s in vowls--servers append (vowls-server-buffers s))))
+  (let ((buffers (cl-loop for s in vowls--servers append (vowls--server-buffers s))))
     (vowls-shutdown)
     (run-at-time 0.5 nil
                  (lambda ()

@@ -13,7 +13,13 @@ CONFIG is a JSON object:
   completion_shape  "array" for CompletionItem[], "null" for no result
   completion_provider  capability override, e.g. {} or false
   resolve_edits     additional text edits returned by completionItem/resolve
-  hover             text of the hover response, including an empty string
+  hover             text of the plaintext hover response
+  hover_contents    override contents with Markdown or MarkedString data
+  sync              override textDocumentSync
+  prepare_rename    result of prepareRename, including null
+  prepare_rename_error  true to reject prepareRename
+  quickfixes        quick fix objects, with edits taken from their titles
+  inlay_label       label of the inlay hint
   incomplete        true to mark completion answers incomplete
   references        list of locations
   formatting        list of text edits
@@ -25,7 +31,9 @@ CONFIG is a JSON object:
 Besides LSP, it answers these requests:
 
   fake/text       the text of a document as the server sees it ({"uri": ...})
-  fake/log        the methods, opened documents, and ids of cancelled requests
+  fake/log        received methods, request params of interest, and cancelled ids
+  fake/publish    send one publishDiagnostics notification using the given params
+  fake/request    send a request to the client with the given id, method and params
   fake/release    release pending and future requests for {"method": ...}
 """
 
@@ -38,6 +46,9 @@ LOCK = threading.Lock()
 DOCS = {}
 LOG = []
 OPENED = []
+SAVES = []
+WATCH_CHANGES = []
+ACTION_CONTEXTS = []
 HELD = {method: [] for method in CONFIG.get("hold", [])}
 CANCELLED = set()
 FAILED_ONCE = set()
@@ -101,7 +112,7 @@ def apply_change(text, change):
 def capabilities():
     return {
         "positionEncoding": ENCODING,
-        "textDocumentSync": {"openClose": True, "change": 2, "save": {"includeText": False}},
+        "textDocumentSync": CONFIG.get("sync", {"openClose": True, "change": 2, "save": {"includeText": False}}),
         "completionProvider": CONFIG.get("completion_provider",
                                          {"triggerCharacters": ["."], "resolveProvider": True}),
         "referencesProvider": True,
@@ -109,7 +120,7 @@ def capabilities():
         "hoverProvider": True,
         "signatureHelpProvider": {"triggerCharacters": ["("]},
         "documentFormattingProvider": True,
-        "renameProvider": True,
+        "renameProvider": {"prepareProvider": True} if "prepare_rename" in CONFIG else True,
         "codeActionProvider": True,
         "executeCommandProvider": {"commands": ["fake.apply"]},
         "workspaceSymbolProvider": True,
@@ -161,17 +172,28 @@ def answer(message):
     if method == "textDocument/definition":
         return CONFIG.get("references", [])[:1]
     if method == "textDocument/hover":
-        return {"contents": {"kind": "plaintext", "value": CONFIG.get("hover", CONFIG.get("name", "fake") + " hover")}}
+        return {"contents": CONFIG.get("hover_contents", {
+            "kind": "plaintext", "value": CONFIG.get("hover", CONFIG.get("name", "fake") + " hover"),
+        })}
     if method == "textDocument/formatting":
         return CONFIG.get("formatting", [])
     if method == "textDocument/signatureHelp":
         return {"signatures": [{"label": "f(a, b)", "parameters": [{"label": "a"}, {"label": "b"}]}],
                 "activeSignature": 0, "activeParameter": 1}
+    if method == "textDocument/prepareRename":
+        return CONFIG["prepare_rename"]
     if method == "textDocument/rename":
         uri = params["textDocument"]["uri"]
         return {"changes": {uri: [whole_first_word(uri, params["newName"])]}}
     if method == "textDocument/codeAction":
         uri = params["textDocument"]["uri"]
+        ACTION_CONTEXTS.append(params["context"])
+        if "quickfixes" in CONFIG:
+            return [{"title": "Refactor", "kind": "refactor", "isPreferred": True}] + [
+                {"kind": "quickfix", **fix,
+                 "edit": {"changes": {uri: [whole_first_word(uri, fix["title"])]}}}
+                for fix in CONFIG["quickfixes"]
+            ]
         return [{"title": "Shout", "kind": "quickfix",
                  "edit": {"changes": {uri: [whole_first_word(uri, "SHOUT")]}}},
                 {"title": "Apply by command", "command": {"title": "apply", "command": "fake.apply"}}]
@@ -181,7 +203,7 @@ def answer(message):
               "params": {"edit": {"changes": {uri: [whole_first_word(uri, "applied")]}}}})
         return None
     if method == "textDocument/inlayHint":
-        return [{"position": {"line": 0, "character": 1}, "label": ": hint", "kind": 1}]
+        return [{"position": {"line": 0, "character": 1}, "label": CONFIG.get("inlay_label", ": hint"), "kind": 1}]
     if method == "workspace/symbol":
         uri = first_uri()
         return [{"name": "fred", "kind": 12,
@@ -193,7 +215,14 @@ def answer(message):
     if method == "fake/text":
         return DOCS.get(params["uri"])
     if method == "fake/log":
-        return {"methods": list(LOG), "opened": list(OPENED), "cancelled": sorted(CANCELLED)}
+        return {"methods": list(LOG), "opened": list(OPENED), "cancelled": sorted(CANCELLED),
+                "saves": list(SAVES), "watched": list(WATCH_CHANGES), "actions": list(ACTION_CONTEXTS)}
+    if method == "fake/publish":
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
+        return None
+    if method == "fake/request":
+        send({"jsonrpc": "2.0", **params})
+        return None
     raise KeyError(method)
 
 
@@ -206,6 +235,10 @@ def respond(message, delay):
         if message["method"] == "initialize" and CONFIG.get("initialize_error"):
             send({"jsonrpc": "2.0", "id": message["id"],
                   "error": {"code": -32603, "message": "initialization failed"}})
+            return
+        if message["method"] == "textDocument/prepareRename" and CONFIG.get("prepare_rename_error"):
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32602, "message": "cannot rename"}})
             return
         if message["method"] in CONFIG.get("content_modified", []) and message["method"] not in FAILED_ONCE:
             FAILED_ONCE.add(message["method"])
@@ -265,6 +298,10 @@ def main():
             DOCS[doc["uri"]] = doc["text"]
             OPENED.append(doc)
             publish(doc["uri"])
+        elif method == "workspace/didChangeWatchedFiles":
+            WATCH_CHANGES.extend(params["changes"])
+        elif method == "textDocument/didSave":
+            SAVES.append(params)
         elif method == "textDocument/didChange":
             uri = params["textDocument"]["uri"]
             for change in params["contentChanges"]:

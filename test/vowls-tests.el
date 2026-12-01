@@ -43,7 +43,7 @@
 (defun vowls-tests--contact (&rest config)
   "Return the contact of a fake server with CONFIG, a plist of its settings."
   (list vowls-tests--python (expand-file-name "fake-server.py" vowls-tests--dir)
-        (json-serialize (or config '(:name "fake")))))
+        (json-serialize (or config '(:name "fake")) :false-object :json-false)))
 
 (defun vowls-tests--wait (vow &optional seconds)
   "Return the value of VOW within SECONDS."
@@ -388,9 +388,10 @@ Return the number of references and whether the source window stayed selected."
       (vowls-tests--wait-until #'flymake-diagnostics)
       (length (flymake-diagnostics)))))
 
-(defun vowls-tests--range (line)
-  "Return the range of the first character of LINE."
-  (list :start (list :line line :character 0) :end (list :line line :character 1)))
+(defun vowls-tests--range (line &optional start end)
+  "Return the range in LINE between START and END, defaulting to 0 and 1."
+  (list :start (list :line line :character (or start 0))
+        :end (list :line line :character (or end 1))))
 
 (cort-deftest vowls/diagnostics
   '((:equal (vowls-tests--diagnostics) '(1 2))
@@ -486,7 +487,7 @@ Return the error message and how many results were shown later."
       (list (and (gethash (cons server "watch") vowls--file-watches) t)
             (progn
               (vowls--file-changed server (list nil 'created (expand-file-name "new.txt" default-directory))
-                                   (list (vowls--glob-regexp "**/*.txt")))
+                                   (list (list default-directory (vowls--glob-regexp "**/*.txt") 7)))
               (and (seq-contains-p (plist-get (vowls-tests--log server) :methods)
                                    "workspace/didChangeWatchedFiles")
                    t))))))
@@ -871,7 +872,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 (cort-deftest vowls/completion-exit
   '((:equal (vowls-tests--completion-shape "array" (make-hash-table)) '(("fred") 1))
-    (:equal (vowls-tests--completion-shape "array" :false) '(nil 0))
+    (:equal (vowls-tests--completion-shape "array" :json-false) '(nil 0))
     (:equal (vowls-tests--completion-shape "null" (make-hash-table)) '(nil 1))
     (:equal (vowls-tests--resolve-on-exit nil) '("import foobar\nfoobar" 1))
     (:equal (vowls-tests--resolve-on-exit 'pending) '("import foobar\nfoobar" 1))
@@ -1162,5 +1163,378 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
             (vowls-tests--both '(("last あ" 5 t) ("あ fred" 2 t) ("7" 4 t))))
     (:equal (vowls-tests--remotely (vowls-tests--remote-watch)) (vowls-tests--both '(3 t)))
     (:equal (car (vowls-tests--remotely (vowls-tests--remote-commands))) 0)))
+
+(defun vowls-tests--vow-token ()
+  "Return whether a vow token cancels a vowls request and vice versa."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["textDocument/hover"])) "x"
+    (let* ((server (car vowls--servers))
+           (token (vow-token-create))
+           (request (vowls-request server :textDocument/hover (vowls-position-params server)
+                                   :token token))
+           (other (vowls-token-create))
+           (delay (vow-delay 60 nil other)))
+      (vow-token-cancel token)
+      (vowls-token-cancel other)
+      (list (vowls-token-cancelled token)
+            (condition-case err (vowls-tests--wait request) (vowls-cancelled (car err)))
+            (condition-case err (vowls-tests--wait delay) (vow-cancelled (vowls-cancelled-p err)))))))
+
+(defun vowls-tests--remote-run ()
+  "Return Unicode output and the rejection reason from the shell runner."
+  (list (vowls-tests--wait
+         (vowls--remote-run temporary-file-directory "IFS= read -r s; printf '%s' \"$s\"" "あ"))
+        (vowls-tests--wait
+         (vow-catch (vowls--remote-run temporary-file-directory "printf 'bad' >&2; exit 2" "")
+                    #'identity))))
+
+(cort-deftest vowls/vow-interop
+  '((:equal (vowls-tests--vow-token) '(t vowls-cancelled t))
+    (:equal (vowls-tests--remote-run) '("あ" (vowls-remote-failed "bad")))))
+
+(defun vowls-tests--hover-markdown ()
+  "Return the hover text, summary and styling for a Markdown response."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact
+             :hover_contents
+             (list :kind "markdown"
+                   :value (concat "\n```rust\nfn f() -> u32\n```\n\n"
+                                  "# Usage\nCall `f()` for **a value**. [Docs](https://example.org)"))))
+      "fn f() {}\n"
+    (let ((eldoc-echo-area-use-multiline-p nil) body summary)
+      (vowls-eldoc-hover
+       (lambda (text &rest options)
+         (setq body text summary (plist-get options :echo))))
+      (cl-assert (vowls-tests--wait-until (lambda () body) 2))
+      (list (substring-no-properties body)
+            (substring-no-properties summary)
+            (get-text-property 0 'face summary)
+            (mapcar (lambda (text) (get-text-property (string-search text body) 'face body))
+                    '("Usage" "f() for" "a value" "Docs"))
+            (get-text-property (string-search "Docs" body) 'help-echo body)))))
+
+(cort-deftest vowls/hover-markdown
+  '((:equal (vowls-tests--hover-markdown)
+            '("fn f() -> u32\n\nUsage\nCall f() for a value. Docs" "fn f() -> u32"
+              fixed-pitch (bold fixed-pitch bold link) "https://example.org"))
+    (:equal (vowls--markup-string [(:language "elisp" :value "(+ 1 2)") "**Sum**"
+                                   (:kind "plaintext" :value "`raw`")])
+            "(+ 1 2)\nSum\n`raw`")
+    (:eq (get-text-property 0 'face (vowls--markup-string '(:language "elisp" :value "`code`")))
+         'fixed-pitch)))
+
+(defun vowls-tests--diagnostic-params (message &rest version)
+  "Return a diagnostics notification with MESSAGE and optional VERSION plist."
+  (append (vowls-text-document)
+          (list :diagnostics (vector (list :range (vowls-tests--range 0)
+                                           :severity 1 :message message)))
+          version))
+
+(defun vowls-tests--diagnostics-versions ()
+  "Return backend, reporting and version handling results for push diagnostics."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :name "allowed")
+            (append (vowls-tests--contact :name "excluded") '(:vowls-features (:hover))))
+      "abc\n"
+    (pcase-let* ((`(,server ,excluded) vowls--servers)
+                 (backend (alist-get server vowls--flymake-backends))
+                 (flymake-diagnostic-functions (list backend)))
+      (flymake-start)
+      (let ((reported (memq backend (flymake-reporting-backends))))
+        (insert "x")
+        (vowls-tests--wait (vowls-request excluded 'fake/publish
+                                         (vowls-tests--diagnostic-params "excluded")))
+        (vowls--diagnostics-notification
+         server 'textDocument/publishDiagnostics (vowls-tests--diagnostic-params "new" :version 2))
+        (vowls--diagnostics-notification
+         server 'textDocument/publishDiagnostics (vowls-tests--diagnostic-params "older" :version 1))
+        (cl-assert (vowls-tests--wait-until (lambda () (assq server vowls--diagnostics)) 2))
+        (let ((latest (mapcar #'flymake-diagnostic-text (flymake-diagnostics))))
+          (vowls-tests--wait (vowls-request server 'fake/publish
+                                           (vowls-tests--diagnostic-params "stale" :version 0)))
+          (cl-assert (vowls-tests--wait-until (lambda () (null vowls--diagnostics-timer)) 2))
+          (let ((after-stale (mapcar #'flymake-diagnostic-text (flymake-diagnostics))))
+            (vowls-tests--wait (vowls-request server 'fake/publish
+                                             (vowls-tests--diagnostic-params "unversioned" :version nil)))
+            (cl-assert (vowls-tests--wait-until (lambda () (null vowls--diagnostics-timer)) 2))
+            (list (and reported t)
+                  (alist-get excluded vowls--flymake-backends)
+                  (assq excluded vowls--diagnostics)
+                  latest after-stale
+                  (mapcar #'flymake-diagnostic-text (flymake-diagnostics)))))))))
+
+(cort-deftest vowls/diagnostics-versions
+  '((:equal (vowls-tests--diagnostics-versions)
+            '(t nil nil ("new") ("new") ("unversioned")))))
+
+(defun vowls-tests--reconnect ()
+  "Crash a shared server twice, testing automatic and manual reconnection."
+  (let ((vowls-autoreconnect 1)
+        (vowls--reconnect-attempts (make-hash-table :test #'equal)))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :diagnostics
+                                   (vector (list :range (vowls-tests--range 0) :message "check"))))
+        "abc\n"
+      (let* ((source (current-buffer))
+             (server (car vowls--servers))
+             (key (vowls--server-key (vowls-server-project server) (vowls-server-contact server)))
+             (backend (alist-get server vowls--flymake-backends))
+             (other-file (expand-file-name "other.txt" dir))
+             (other nil))
+        (with-temp-file other-file (insert "other\n"))
+        (unwind-protect
+            (progn
+              (setq other (find-file-noselect other-file))
+              (with-current-buffer other
+                (text-mode)
+                (vowls-ensure)
+                (cl-assert (equal vowls--opened (list server))))
+              (puthash key (list (- (float-time) 61)) vowls--reconnect-attempts)
+              (delete-process (jsonrpc--process server))
+              (insert "x")
+              (cl-assert (vowls-tests--wait-until
+                          (lambda () (and vowls--opened (not (memq server vowls--opened)))) 3))
+              (let* ((replacement (car vowls--opened))
+                     (cleanup (and (not (fboundp backend))
+                                   (not (gethash server vowls--flymake-backend-names))
+                                   (not (assq server vowls--flymake-backends))
+                                   (not (assq server vowls--flymake-reporters))
+                                   (with-current-buffer other
+                                     (and (not (assq server vowls--flymake-backends))
+                                          (not (memq backend flymake-diagnostic-functions))))))
+                     (both-open (with-current-buffer other
+                                  (eq replacement (car vowls--opened))))
+                     (synced (equal (vowls-tests--server-text replacement) "xabc\n"))
+                     (reported (and (vowls-tests--wait-until #'flymake-diagnostics 2) t)))
+                (delete-process (jsonrpc--process replacement))
+                (cl-assert (vowls-tests--wait-until
+                            (lambda () (eq (vowls-server-status replacement) 'exited)) 2))
+                (let ((limited (and (= (length (gethash key vowls--reconnect-attempts)) 1)
+                                    (eq replacement (car vowls--servers)))))
+                  (vowls-reconnect)
+                  (cl-assert (vowls-tests--wait-until
+                              (lambda () (with-current-buffer source vowls--opened)) 3))
+                  (list cleanup both-open synced reported limited
+                        (with-current-buffer other
+                          (and vowls--opened (not (memq replacement vowls--opened))))))))
+          (when (buffer-live-p other) (kill-buffer other)))))))
+
+(defun vowls-tests--no-reconnect (intentional)
+  "Return the reconnect count after an INTENTIONAL exit or a disabled crash."
+  (let ((vowls-autoreconnect (and intentional 3))
+        (vowls--reconnect-attempts (make-hash-table :test #'equal)))
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "abc\n"
+      (let ((server (car vowls--servers)))
+        (if intentional (vowls-server-shutdown server) (delete-process (jsonrpc--process server)))
+        (cl-assert (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2))
+        (hash-table-count vowls--reconnect-attempts)))))
+
+(cort-deftest vowls/reconnect
+  '((:equal (vowls-tests--reconnect) '(t t t t t t))
+    (:eql (vowls-tests--no-reconnect t) 0)
+    (:eql (vowls-tests--no-reconnect nil) 0)))
+
+(defun vowls-tests--inlay-labels ()
+  "Return the labels of the inlay hints in the current buffer."
+  (sort (cl-loop for o in (overlays-in (point-min) (point-max))
+                 when (overlay-get o 'vowls-inlay-server)
+                 collect (substring-no-properties (overlay-get o 'after-string)))
+        #'string<))
+
+(defun vowls-tests--multi-inlay ()
+  "Return the two servers' hints, then remove the first server's hints."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :inlay_label "A" :hold ["textDocument/inlayHint"])
+            (vowls-tests--contact :inlay_label "B" :hold ["textDocument/inlayHint"]))
+      "abc\n"
+    (setq-local vowls-inlay-hints t)
+    (save-window-excursion
+      (let ((window (selected-window)) (source (current-buffer)))
+        (set-window-buffer window source)
+        (with-temp-buffer (vowls--inlay-request window))
+        (let ((requested (length vowls--inlay-tokens)))
+          (dolist (server vowls--servers) (vowls-tests--release server "textDocument/inlayHint"))
+          (cl-assert (vowls-tests--wait-until (lambda () (= (length (vowls-tests--inlay-labels)) 2)) 2))
+          (let ((before (vowls-tests--inlay-labels)))
+            (vowls--inlay-paint [] (car vowls--servers) (point-min) (point-max))
+            (list requested before (vowls-tests--inlay-labels))))))))
+
+(cort-deftest vowls/multi-inlay
+  '((:equal (vowls-tests--multi-inlay) '(2 ("A" "B") ("B")))))
+
+(defun vowls-tests--watch-request (server id method params)
+  "Send a watch request from SERVER with ID, METHOD and PARAMS."
+  (vowls-tests--wait
+   (vowls-request server 'fake/request (list :id id :method method :params params)))
+  (cl-assert (vowls-tests--wait-until
+              (lambda ()
+                (seq-contains-p (plist-get (vowls-tests--log server) :methods)
+                                (concat "response:" id))) 2)))
+
+(defun vowls-tests--relative-watch ()
+  "Return the watched directory, matching events and descriptor cleanup."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x"
+    (let* ((server (car vowls--servers))
+           (base (file-name-as-directory (expand-file-name "scope" dir)))
+           (watcher (list :globPattern (list :baseUri (list :uri (vowls-path-to-uri base) :name "scope")
+                                             :pattern "**/{x*,y?}.txt")
+                          :kind 5))
+           (method "workspace/didChangeWatchedFiles")
+           (registration (list :registrations (vector (list :id "rel" :method method
+                                                             :registerOptions (list :watchers (vector watcher))))))
+           (unregistration (vector (list :id "rel" :method method)))
+           (key (cons server "rel"))
+           callbacks removed directories)
+      (make-directory base)
+      (cl-letf (((symbol-function 'file-notify-add-watch)
+                 (lambda (directory _flags callback)
+                   (let ((descriptor (gensym "watch")))
+                     (push directory directories)
+                     (push (cons descriptor callback) callbacks)
+                     descriptor)))
+                ((symbol-function 'file-notify-rm-watch)
+                 (lambda (descriptor) (push descriptor removed))))
+        (vowls-tests--watch-request server "register-a" "client/registerCapability" registration)
+        (cl-assert (vowls-tests--wait-until (lambda () (gethash key vowls--file-watches)) 2))
+        (let ((old (car callbacks)))
+          (vowls-tests--watch-request server "register-b" "client/registerCapability" registration)
+          (cl-assert (vowls-tests--wait-until (lambda () (gethash key vowls--file-watches)) 2))
+          (let ((current (car callbacks)))
+            (funcall (cdr old) (list (car old) 'created (expand-file-name "xold.txt" base)))
+            (dolist (test '((created "xyz.txt") (changed "xyz.txt") (deleted "nested/y1.txt")
+                            (created "y12.txt") (created "../xoutside.txt")))
+              (funcall (cdr current)
+                       (list (car current) (car test) (expand-file-name (cadr test) base))))
+            (let ((changes (plist-get (vowls-tests--log server) :watched)))
+              (vowls-tests--watch-request server "unregister-a" "client/unregisterCapability"
+                                          (list :unregisterations unregistration))
+              (vowls-tests--watch-request server "register-c" "client/registerCapability" registration)
+              (cl-assert (vowls-tests--wait-until (lambda () (gethash key vowls--file-watches)) 2))
+              (vowls-tests--watch-request server "unregister-b" "client/unregisterCapability"
+                                          (list :unregistrations unregistration))
+              (list (equal directories (list base base base))
+                    (mapcar (lambda (change)
+                              (cons (file-relative-name (vowls-uri-to-path (plist-get change :uri) server) base)
+                                    (plist-get change :type)))
+                            changes)
+                    (equal removed (mapcar #'car callbacks))
+                    (gethash key vowls--file-watches 'missing)))))))))
+
+(cort-deftest vowls/relative-watch
+  '((:equal (vowls-tests--relative-watch)
+            '(t (("xyz.txt" . 1) ("nested/y1.txt" . 3)) t missing))))
+
+(defun vowls-tests--default-completion ()
+  "Return the fuzzy input after using the default completion UI."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :completion [(:label "fb_x") (:label "foo_bar")]))
+      "fb"
+    (goto-char (point-max))
+    (vowls-completion-at-point)
+    (cl-assert (vowls-tests--wait-until (lambda () (vowls--session-answers vowls--completion-session)) 2))
+    (let ((completion-at-point-functions '(vowls-completion-at-point))
+          (this-command 'completion-at-point))
+      (cl-letf (((symbol-function 'minibuffer-message) #'ignore)
+                ((symbol-function 'completion--message) #'ignore))
+        (completion-at-point)))
+    (buffer-string)))
+
+(cort-deftest vowls/default-completion
+  '((:equal (vowls-tests--default-completion) "fb")
+    (:equal (vowls-passthrough-try-completion "fb" '("fb_x" "foo_bar") nil 1) '("fb" . 1))
+    (:equal (vowls-passthrough-try-completion "FB" '("fb_xy" "fb_xz") nil 2) '("fb_x" . 4))))
+
+(defun vowls-tests--teardown ()
+  "Return whether disabling vowls releases timers, markers and requests."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "abc\n"
+    (let* ((variables '(vowls--send-timer vowls--propertize-timer vowls--format-retry-timer
+                        vowls--save-format-timer vowls--display-timer))
+           (timers (mapcar (lambda (_) (run-at-time 60 nil #'ignore)) variables))
+           (imenu-token (vowls-token-create))
+           (inlay-token (vowls-token-create))
+           (server (car vowls--servers))
+           (marker (point-marker)))
+      (when vowls--display-timer (cancel-timer vowls--display-timer))
+      (cl-mapc #'set variables timers)
+      (setq vowls--line-cache (cons marker 0)
+            vowls--imenu-token imenu-token
+            vowls--inlay-tokens (list (cons server inlay-token)))
+      (vowls-snapshot)
+      (vowls-mode -1)
+      (unwind-protect
+          (list (cl-notany #'symbol-value variables)
+                (cl-notany (lambda (timer) (memq timer timer-list)) timers)
+                (marker-buffer marker)
+                (vowls-token-cancelled imenu-token)
+                (vowls-token-cancelled inlay-token)
+                vowls--snapshots
+                vowls--server-versions)
+        (vowls-server-shutdown server)))))
+
+(defun vowls-tests--did-save (sync)
+  "Return the number of didSave notifications and text sent for SYNC."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :sync sync)) "abc\n"
+    (save-restriction
+      (narrow-to-region 2 3)
+      (vowls--did-save))
+    (let ((saves (plist-get (vowls-tests--log (car vowls--servers)) :saves)))
+      (list (length saves) (and (> (length saves) 0) (plist-get (aref saves 0) :text))))))
+
+(cort-deftest vowls/teardown-and-save
+  '((:equal (vowls-tests--teardown) '(t t nil t t nil nil))
+    (:equal (vowls-tests--did-save '(:change 2)) '(0 nil))
+    (:equal (vowls-tests--did-save '(:change 2 :save :json-false)) '(0 nil))
+    (:equal (vowls-tests--did-save '(:change 2 :save t)) '(1 nil))
+    (:equal (vowls-tests--did-save '(:change 2 :save (:includeText t))) '(1 "abc\n"))
+    (:equal (vowls-tests--did-save 2) '(1 nil))))
+
+(defun vowls-tests--prepare-rename (result &optional errorp)
+  "Return the interactive rename's initial text and state for RESULT or ERRORP."
+  (vowls-tests--with-buffer
+      (list (apply #'vowls-tests--contact
+                   (when result (list :prepare_rename result :prepare_rename_error
+                                      (if errorp t :json-false)))))
+      "fred\n"
+    (let (initial)
+      (cl-letf (((symbol-function 'read-from-minibuffer)
+                 (lambda (_prompt name &rest _) (setq initial name) "new")))
+        (condition-case err
+            (progn
+              (call-interactively #'vowls-rename)
+              (cl-assert (vowls-tests--wait-until (lambda () (equal (buffer-string) "new\n")) 2)))
+          (user-error
+           (setq initial (cadr err)))))
+      (let ((methods (plist-get (vowls-tests--log (car vowls--servers)) :methods)))
+        (list initial (seq-contains-p methods "textDocument/prepareRename")
+              (seq-contains-p methods "textDocument/rename"))))))
+
+(defun vowls-tests--quickfix (fixes)
+  "Return the applied quick fix from FIXES, prompt count and LSP restriction."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :quickfixes fixes)) "abc\n"
+    (let ((prompts 0))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt choices &rest _)
+                   (cl-incf prompts)
+                   (cl-assert (= (length choices) 2))
+                   (caar choices))))
+        (call-interactively #'vowls-code-action-quickfix)
+        (cl-assert (vowls-tests--wait-until (lambda () (not (equal (buffer-string) "abc\n"))) 2)))
+      (list (buffer-string) prompts
+            (plist-get (aref (plist-get (vowls-tests--log (car vowls--servers)) :actions) 0) :only)))))
+
+(cort-deftest vowls/prepare-rename-and-quickfix
+  '((:equal (vowls-tests--prepare-rename nil) '("fred" nil t))
+    (:equal (vowls-tests--prepare-rename '(:placeholder "hint")) '("hint" t t))
+    (:equal (vowls-tests--prepare-rename (vowls-tests--range 0 1 3)) '("re" t t))
+    (:equal (vowls-tests--prepare-rename (list :range (vowls-tests--range 0 0 3))) '("fre" t t))
+    (:equal (vowls-tests--prepare-rename :null) '("[vowls] Cannot rename the symbol at point" t nil))
+    (:equal (vowls-tests--prepare-rename :null t) '("[vowls] Cannot rename the symbol at point" t nil))
+    (:equal (vowls-tests--quickfix [(:title "One")]) '("One\n" 0 ["quickfix"]))
+    (:equal (vowls-tests--quickfix [(:title "One") (:title "Two" :isPreferred t)])
+            '("Two\n" 0 ["quickfix"]))
+    (:equal (vowls-tests--quickfix [(:title "One") (:title "Two")]) '("One\n" 1 ["quickfix"]))
+    (:eq (lookup-key vowls-mode-map (kbd "C-c C-l .")) #'vowls-code-action-quickfix)
+    (:eq (plist-get (plist-get (plist-get (vowls--client-capabilities) :textDocument) :rename)
+                    :prepareSupport) t)
+    (:eq (assq :document-highlight vowls-feature-capabilities) nil)))
 
 ;;; vowls-tests.el ends here

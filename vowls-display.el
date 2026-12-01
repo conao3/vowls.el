@@ -121,57 +121,106 @@
 (defvar-local vowls--eldoc-tokens nil
   "Tokens of the hover and signature requests in flight.")
 
-(defun vowls--markup-string (contents)
-  "Return the text of the LSP hover CONTENTS."
-  (cond ((stringp contents) contents)
-        ((and (listp contents) (plist-member contents :value))
-         (plist-get contents :value))
-        ((vectorp contents)
-         (mapconcat #'vowls--markup-string contents "\n"))
-        ((listp contents) (plist-get contents :value))))
+(defun vowls--markdown-inline (text)
+  "Render inline Markdown in TEXT for ElDoc."
+  (let ((offset 0) parts
+        (regexp (concat "\\(`+\\)\\([^`\n]+\\)\\1"
+                        "\\|\\*\\*\\(.+?\\)\\*\\*"
+                        "\\|\\[\\([^]\n]+\\)\\](\\([^)\n]+\\))")))
+    (while (string-match regexp text offset)
+      (let ((beg (match-beginning 0))
+            (end (match-end 0))
+            (code (match-string 2 text))
+            (bold (match-string 3 text))
+            (label (match-string 4 text))
+            (url (match-string 5 text)))
+        (push (substring text offset beg) parts)
+        (push (cond (code (propertize code 'face 'fixed-pitch))
+                    (bold (let ((rendered (vowls--markdown-inline bold)))
+                            (add-face-text-property 0 (length rendered) 'bold t rendered)
+                            rendered))
+                    (t (propertize label 'face 'link 'help-echo url)))
+              parts)
+        (setq offset end)))
+    (apply #'concat (nreverse (cons (substring text offset) parts)))))
 
-(defun vowls--eldoc-request (feature method params-function render callback)
-  "Ask the servers for FEATURE with METHOD and pass the answers to CALLBACK.
+(defun vowls--markdown-string (text)
+  "Render Markdown TEXT for ElDoc."
+  (let (fence lines)
+    (dolist (line (split-string text "\n"))
+      (cond
+       (fence
+        (if (string-match-p (concat "\\`[ \t]*" (regexp-quote fence)
+                                    (regexp-quote (substring fence 0 1)) "*[ \t]*\\'")
+                            line)
+            (setq fence nil)
+          (push (propertize line 'face 'fixed-pitch) lines)))
+       ((string-match "\\`[ \t]*\\(```+\\|~~~+\\)" line)
+        (setq fence (match-string 1 line)))
+       ((string-match "\\`[ \t]*#\\{1,6\\}[ \t]+\\(.+?\\)[ \t]*\\'" line)
+        (let ((heading (vowls--markdown-inline (match-string 1 line))))
+          (add-face-text-property 0 (length heading) 'bold t heading)
+          (push heading lines)))
+       (t (push (vowls--markdown-inline line) lines))))
+    (string-join (nreverse lines) "\n")))
+
+(defun vowls--markup-string (contents)
+  "Return the rendered text of the LSP hover CONTENTS."
+  (cond ((stringp contents) (vowls--markdown-string contents))
+        ((vectorp contents) (mapconcat #'vowls--markup-string contents "\n"))
+        ((listp contents)
+         (when-let* ((value (plist-get contents :value)))
+           (cond ((plist-get contents :language) (propertize value 'face 'fixed-pitch))
+                 ((equal (plist-get contents :kind) "markdown") (vowls--markdown-string value))
+                 (t value))))))
+
+(vow-defun vowls--eldoc-request (servers method params-function render callback)
+  "Ask SERVERS with METHOD and pass the answers to CALLBACK.
 PARAMS-FUNCTION takes a server and returns the params.  RENDER takes
 an answer and returns a string or nil."
-  (let ((servers (cl-remove-if-not #'vowls-server-ready-p (vowls-servers-for feature)))
-        (buffer (current-buffer))
-        (point (point))
-        (version vowls--version))
-    (when servers
-      (let ((token (vowls-token-create)))
-        (push token vowls--eldoc-tokens)
-        (vowls-ignore-cancelled
-         (vow-then
-          (vow-all-settled
-           (mapcar (lambda (server)
-                     (vow-then (vowls-request server method (funcall params-function server)
-                                              :token token)
-                               (lambda (answer)
-                                 (when-let* ((text (and answer (funcall render answer))))
-                                   (unless (string-empty-p (string-trim text))
-                                     (string-trim text))))))
-                   servers))
-          (lambda (settled)
-            (if (not (buffer-live-p buffer))
-                (funcall callback nil)
-              (with-current-buffer buffer
-                (setq vowls--eldoc-tokens (delq token vowls--eldoc-tokens))
-                (let ((texts (when (and (= (point) point) (= vowls--version version)
-                                        (not (vowls-token-cancelled token)))
-                               (cl-loop for result in settled
-                                        when (and (eq (plist-get result :status) 'fulfilled)
-                                                  (plist-get result :value))
-                                        collect (plist-get result :value)))))
-                  (funcall callback (and texts (string-join (seq-uniq texts #'equal-including-properties)
-                                                           "\n")))))))))
-        t))))
+  (let ((point (point))
+        (version vowls--version)
+        (token (vowls-token-create)))
+    (push token vowls--eldoc-tokens)
+    (let ((settled
+           (condition-case _err
+               (unwind-protect
+                   (vow-await
+                    (vow-all-settled
+                     (mapcar (lambda (server)
+                               (vowls-request server method (funcall params-function server)
+                                              :token token))
+                             servers)))
+                 (setq vowls--eldoc-tokens (delq token vowls--eldoc-tokens)))
+             (vow-buffer-killed nil))))
+      (let* ((texts (when (and settled (= (point) point) (= vowls--version version)
+                               (not (vowls-token-cancelled token)))
+                      (cl-loop for result in settled
+                               for answer = (and (eq (plist-get result :status) 'fulfilled)
+                                                 (plist-get result :value))
+                               for text = (and answer (funcall render answer))
+                               for trimmed = (and text (string-trim text))
+                               when (and trimmed (not (string-empty-p trimmed)))
+                               collect trimmed)))
+             (body (and texts (string-join (seq-uniq texts #'equal-including-properties) "\n"))))
+        (if (and body (eq method :textDocument/hover))
+            (funcall callback body :echo (string-trim (car (split-string body "\n"))))
+          (funcall callback body))))))
+
+(defun vowls--eldoc-start (feature method params-function render callback)
+  "Start an ElDoc request for FEATURE with METHOD and return non-nil if sent.
+PARAMS-FUNCTION and RENDER produce the params and rendered result.
+CALLBACK receives the ElDoc text."
+  (when-let* ((servers (cl-remove-if-not #'vowls-server-ready-p (vowls-servers-for feature))))
+    (vowls-ignore-cancelled
+     (vowls--eldoc-request servers method params-function render callback))
+    t))
 
 (defun vowls-eldoc-hover (callback &rest _)
-  "Show the hover of the symbol at point with eldoc's CALLBACK."
-  (vowls--eldoc-request :hover :textDocument/hover #'vowls-position-params
-                        (lambda (hover) (vowls--markup-string (plist-get hover :contents)))
-                        callback))
+  "Show the hover of the symbol at point with ElDoc's CALLBACK."
+  (vowls--eldoc-start :hover :textDocument/hover #'vowls-position-params
+                      (lambda (hover) (vowls--markup-string (plist-get hover :contents)))
+                      callback))
 
 (defun vowls--render-signature (help)
   "Return the text of the LSP signature HELP."
@@ -195,7 +244,7 @@ an answer and returns a string or nil."
 
 (defun vowls-eldoc-signature (callback &rest _)
   "Show the signature of the call at point with eldoc's CALLBACK."
-  (vowls--eldoc-request :signature-help :textDocument/signatureHelp #'vowls-position-params
+  (vowls--eldoc-start :signature-help :textDocument/signatureHelp #'vowls-position-params
                         #'vowls--render-signature callback))
 
 (defun vowls--eldoc-cancel ()
@@ -330,7 +379,8 @@ Painting starts at the first token of the line of BEG."
         (lambda (answer)
           (when (and answer (buffer-live-p buffer))
             (with-current-buffer buffer
-              (when (= version vowls--version)
+              (when (and (= version vowls--version)
+                         (eq token (plist-get vowls--semantic :token)))
                 (let ((data (if (plist-member answer :edits)
                                 (vowls--semantic-apply-delta (plist-get old :data)
                                                              (plist-get answer :edits))
@@ -354,12 +404,22 @@ changed, is sent again once Emacs is idle."
   (lambda (reason)
     (if (and (eq (car-safe reason) 'vowls-server-error) (vowls-cancelled-p reason))
         (when (buffer-live-p buffer)
-          (with-current-buffer buffer (vowls--schedule-display)))
+          (with-current-buffer buffer
+            (when (bound-and-true-p vowls-mode) (vowls--schedule-display))))
       (vow-rejected reason))))
 
 ;;; Inlay hints
 
-(defvar-local vowls--inlay-token nil)
+(defvar-local vowls--inlay-tokens nil
+  "Alist of (SERVER . TOKEN) for in-flight inlay hint requests.")
+
+(defun vowls--delete-inlay-hints (beg end &optional server)
+  "Delete inlay hints between BEG and END, optionally from SERVER only."
+  (dolist (overlay (overlays-in beg (min (point-max) (1+ end))))
+    (when (and (overlay-get overlay 'vowls-inlay-hint)
+               (or (not server) (eq (overlay-get overlay 'vowls-inlay-server) server))
+               (<= beg (overlay-start overlay) end))
+      (delete-overlay overlay))))
 
 (defun vowls--inlay-paint (hints server beg end)
   "Replace the inlay hints from BEG to END with HINTS from SERVER."
@@ -368,9 +428,7 @@ changed, is sent again once Emacs is idle."
       (widen)
       ;; `remove-overlays' misses the empty overlays at END, so delete
       ;; the hints of the region one by one.
-      (dolist (o (overlays-in beg (min (point-max) (1+ end))))
-        (when (and (overlay-get o 'vowls-inlay-hint) (<= beg (overlay-start o) end))
-          (delete-overlay o)))
+      (vowls--delete-inlay-hints beg end server)
       (seq-doseq (hint hints)
         (let* ((pos (vowls-lsp-to-pos (plist-get hint :position) server))
                (label (plist-get hint :label))
@@ -383,6 +441,7 @@ changed, is sent again once Emacs is idle."
                              (if (eq (plist-get hint :paddingRight) t) " " "")))
                (ov (if after (make-overlay pos pos nil t nil) (make-overlay pos pos nil nil t))))
           (overlay-put ov 'vowls-inlay-hint t)
+          (overlay-put ov 'vowls-inlay-server server)
           (overlay-put ov 'evaporate nil)
           (overlay-put ov (if after 'after-string 'before-string)
                        (propertize text 'face (pcase kind
@@ -390,30 +449,44 @@ changed, is sent again once Emacs is idle."
                                                 (2 'vowls-parameter-hint)
                                                 (_ 'vowls-inlay-hint)))))))))
 
+(defun vowls--inlay-request-server (server beg end)
+  "Ask SERVER for the inlay hints between BEG and END."
+  (let ((buffer (current-buffer))
+        (version vowls--version)
+        (token (vowls-token-create)))
+    (vowls-token-cancel (alist-get server vowls--inlay-tokens))
+    (setf (alist-get server vowls--inlay-tokens) token)
+    (vowls-ignore-cancelled
+     (vow-finally
+      (vow-then (vowls-request server :textDocument/inlayHint
+                               (list :textDocument (vowls-text-document)
+                                     :range (vowls-region-to-lsp-range beg end server))
+                               :token token)
+                (lambda (hints)
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (when (and (= version vowls--version)
+                                 (eq token (alist-get server vowls--inlay-tokens)))
+                        (vowls--inlay-paint hints server beg end)))))
+                (vowls--display-dropped buffer))
+      (lambda ()
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (when (eq token (alist-get server vowls--inlay-tokens))
+              (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens)))))))
+     #'ignore)))
+
 (defun vowls--inlay-request (&optional window)
   "Ask for the inlay hints of the visible part of WINDOW."
   (let ((window (or window (selected-window))))
-    (when-let* ((server (and vowls-inlay-hints (vowls-server-for :inlay-hints))))
-      (with-current-buffer (window-buffer window)
-        (let* ((beg (save-excursion (goto-char (window-start window)) (line-beginning-position)))
-               (end (save-excursion (goto-char (window-end window t)) (line-end-position)))
-               (buffer (current-buffer))
-               (version vowls--version)
-               (token (vowls-token-create)))
-          (vowls-token-cancel vowls--inlay-token)
-          (setq vowls--inlay-token token)
-          (vowls-ignore-cancelled
-           (vow-then (vowls-request server :textDocument/inlayHint
-                                    (list :textDocument (vowls-text-document)
-                                          :range (vowls-region-to-lsp-range beg end server))
-                                    :token token)
-                     (lambda (hints)
-                       (when (buffer-live-p buffer)
-                         (with-current-buffer buffer
-                           (when (= version vowls--version)
-                             (vowls--inlay-paint hints server beg end)))))
-                     (vowls--display-dropped buffer))
-           #'ignore))))))
+    (with-current-buffer (window-buffer window)
+      (when-let* ((servers (and vowls-inlay-hints
+                                 (cl-remove-if-not #'vowls-server-ready-p
+                                                   (vowls-servers-for :inlay-hints)))))
+        (let ((beg (save-excursion (goto-char (window-start window)) (line-beginning-position)))
+              (end (save-excursion (goto-char (window-end window t)) (line-end-position))))
+          (dolist (server servers)
+            (vowls--inlay-request-server server beg end)))))))
 
 (defun vowls--window-scroll (window &optional _start)
   "Ask for the inlay hints of WINDOW after its visible part changed."
@@ -442,12 +515,19 @@ showing the buffer."
                    (when w (vowls--inlay-request w))))))))))
 
 (defun vowls--display-notification (server method params)
-  "Ask again for tokens and hints when SERVER says they changed.
-METHOD is a refresh request, or a server status in PARAMS that says the
-server finished indexing."
+  "Update tokens and hints based on METHOD and PARAMS from SERVER."
   (when (and (eq method 'experimental/serverStatus) (eq (plist-get params :quiescent) t))
     (setq method 'workspace/inlayHint/refresh))
   (pcase method
+    ('vowls/exited
+     (dolist (buffer (vowls-server-buffers server))
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (vowls-token-cancel (alist-get server vowls--inlay-tokens))
+           (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens))
+           (save-restriction
+             (widen)
+             (vowls--delete-inlay-hints (point-min) (point-max) server))))))
     ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh)
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)
@@ -488,8 +568,10 @@ server finished indexing."
                  (lambda (symbols)
                    (when (buffer-live-p buffer)
                      (with-current-buffer buffer
-                       (setq vowls--imenu-index
-                             (cons version (vowls--imenu-from-symbols symbols server)))))))))))
+                       (when (eq token vowls--imenu-token)
+                         (setq vowls--imenu-token nil
+                               vowls--imenu-index
+                               (cons version (vowls--imenu-from-symbols symbols server))))))))))))
 
 (defun vowls-imenu-create-index ()
   "Return the latest document symbols, and fetch newer ones in the background.
@@ -514,69 +596,99 @@ When none were fetched yet, wait for them while no input arrives."
     (maphash (lambda (_ v) (setq n (+ n (length v)))) vowls--file-watches)
     n))
 
+(defvar vowls--file-watch-tokens (make-hash-table :test #'equal)
+  "Map (SERVER . ID) to tokens invalidating asynchronous watch setup.")
+
+(defun vowls--glob-pattern (glob)
+  "Convert the LSP GLOB to an unanchored regexp."
+  (let ((offset 0) parts)
+    (while (string-match "\\*\\*/?\\|[?*]\\|{[^{}]*}" glob offset)
+      (let ((beg (match-beginning 0))
+            (end (match-end 0))
+            (part (match-string 0 glob)))
+        (push (regexp-quote (substring glob offset beg)) parts)
+        (push (pcase part
+                ("**/" "\\(?:.*/\\)?")
+                ("**" ".*")
+                ("*" "[^/]*")
+                ("?" "[^/]")
+                (_ (concat "\\(?:"
+                           (mapconcat #'vowls--glob-pattern
+                                      (split-string (substring part 1 -1) ",") "\\|")
+                           "\\)")))
+              parts)
+        (setq offset end)))
+    (apply #'concat (nreverse (cons (regexp-quote (substring glob offset)) parts)))))
+
 (defun vowls--glob-regexp (glob)
   "Return a regexp matching file names against the LSP GLOB pattern."
-  (let ((case-fold-search nil) (i 0) (out "") (len (length glob)))
-    (while (< i len)
-      (let ((c (aref glob i)))
-        (cond
-         ((and (= c ?*) (< (1+ i) len) (= (aref glob (1+ i)) ?*))
-          (setq out (concat out ".*") i (+ i 2))
-          (when (and (< i len) (= (aref glob i) ?/)) (setq i (1+ i))))
-         ((= c ?*) (setq out (concat out "[^/]*") i (1+ i)))
-         ((= c ??) (setq out (concat out "[^/]") i (1+ i)))
-         ((= c ?{)
-          (let ((close (or (cl-position ?} glob :start i) len)))
-            (setq out (concat out "\\(?:"
-                              (mapconcat #'regexp-quote
-                                         (split-string (substring glob (1+ i) close) ",") "\\|")
-                              "\\)")
-                  i (1+ close))))
-         (t (setq out (concat out (regexp-quote (char-to-string c))) i (1+ i))))))
-    (concat out "\\'")))
+  (concat "\\`" (vowls--glob-pattern glob) "\\'"))
+
+(defun vowls--watch-rule (server root watcher)
+  "Return the base, regexp and mask of WATCHER for SERVER in ROOT."
+  (let* ((glob (plist-get watcher :globPattern))
+         (base (and (listp glob) (plist-get glob :baseUri)))
+         (pattern (if (stringp glob) glob (plist-get glob :pattern))))
+    (when (stringp pattern)
+      (list (if base
+                (file-name-as-directory
+                 (vowls-uri-to-path (if (stringp base) base (plist-get base :uri)) server))
+              root)
+            (vowls--glob-regexp (if (and (not base) (string-prefix-p "/" pattern))
+                                    (string-remove-prefix (file-local-name root) pattern)
+                                  pattern))
+            (or (plist-get watcher :kind) 7)))))
+
+(defun vowls--watch-git-directories (server directory)
+  "Return a vow for directories under DIRECTORY on SERVER known to Git."
+  (let ((args '("ls-files" "--cached" "--others" "--exclude-standard")))
+    (vow-then
+     (if (vowls-server-remote server)
+         (vowls--remote-run directory (string-join (cons "git" args) " ") "")
+       (apply #'vow-process "git" "-C" directory args))
+     (lambda (output)
+       (cons directory
+             (mapcar (lambda (file) (file-name-directory (expand-file-name file directory)))
+                     (split-string output "\n" t))))
+     (lambda (_) (list directory)))))
 
 (defun vowls--register-watches (server id watchers)
-  "Watch the project directories of SERVER for the file WATCHERS of ID.
+  "Watch the directories of SERVER for the file WATCHERS of ID.
 Directories are added a few at a time from timers."
-  (let* ((root (vowls--project-root (vowls-server-project server)))
-         (regexps (mapcar (lambda (w)
-                            (let ((glob (plist-get w :globPattern)))
-                              (vowls--glob-regexp (if (stringp glob) glob (plist-get glob :pattern)))))
-                          (append watchers nil)))
-         (key (cons server id)))
+  (let* ((root (file-name-as-directory (vowls--project-root (vowls-server-project server))))
+         (rules (delq nil (seq-map (lambda (w) (vowls--watch-rule server root w)) watchers)))
+         (key (cons server id))
+         (token (vow-token-create)))
+    (vowls--unregister-watches key)
     (puthash key nil vowls--file-watches)
+    (puthash key token vowls--file-watch-tokens)
     (vowls-ignore-cancelled
      (vow-then
-      (if (vowls-server-remote server)
-          (vowls--remote-run root "git ls-files --cached --others --exclude-standard" "")
-        (vow-process "git" "-C" root "ls-files" "--cached" "--others" "--exclude-standard"))
-      (lambda (output)
-        (let ((dirs (delete-dups
-                     (cons root
-                           (mapcar (lambda (f) (file-name-directory (expand-file-name f root)))
-                                   (split-string output "\n" t))))))
-          (vowls--watch-directories server key dirs regexps)))
-      (lambda (_)
-        (vowls--watch-directories server key (list root) regexps))))))
+      (vow-all (mapcar (lambda (dir) (vowls--watch-git-directories server dir))
+                       (delete-dups (mapcar #'car rules))))
+      (lambda (groups)
+        (vowls--watch-directories server key (delete-dups (apply #'append groups))
+                                  rules token))))))
 
-(defun vowls--watch-directories (server key dirs regexps)
-  "Watch DIRS for SERVER under KEY, notifying changes matching REGEXPS."
-  (cond
-   ((not (vowls-server-remote server))
-    (vowls--add-watches server key dirs regexps))
-   ((and (vowls-server-live-p server)
-         (not (eq (gethash key vowls--file-watches 'gone) 'gone)))
-    (push (vowls--remote-watch
-           (seq-take dirs vowls-max-file-watches)
-           (lambda (action file)
-             (vowls--file-changed server (list nil action file) regexps)))
-          (gethash key vowls--file-watches)))))
+(defun vowls--watch-directories (server key dirs rules token)
+  "Watch DIRS for SERVER under KEY for changes matching RULES until TOKEN cancels."
+  (when (and dirs (vowls-server-live-p server) (not (vow-token-cancelled token)))
+    (if (vowls-server-remote server)
+        (when-let* ((limited (seq-take dirs vowls-max-file-watches))
+                    (process (vowls--remote-watch
+                              limited
+                              (lambda (action file)
+                                (unless (vow-token-cancelled token)
+                                  (vowls--file-changed server (list nil action file) rules))))))
+          (if (vow-token-cancelled token)
+              (delete-process process)
+            (push process (gethash key vowls--file-watches))))
+      (vowls--add-watches server key dirs rules token))))
 
-(defun vowls--add-watches (server key dirs regexps)
-  "Watch DIRS for SERVER under KEY in chunks, notifying changes matching REGEXPS."
+(defun vowls--add-watches (server key dirs rules token)
+  "Add local watches for DIRS under KEY in chunks for SERVER, RULES and TOKEN."
   (let ((chunk (seq-take dirs 50)) (rest (seq-drop dirs 50)))
-    (when (and (vowls-server-live-p server)
-               (not (eq (gethash key vowls--file-watches 'gone) 'gone)))
+    (when (and (vowls-server-live-p server) (not (vow-token-cancelled token)))
       (dolist (dir chunk)
         (if (>= (vowls--watch-count) vowls-max-file-watches)
             (progn (setq rest nil)
@@ -587,24 +699,35 @@ Directories are added a few at a time from timers."
                 (push (file-notify-add-watch
                        dir '(change)
                        (lambda (event)
-                         (vowls--file-changed server event regexps)))
+                         (unless (vow-token-cancelled token)
+                           (vowls--file-changed server event rules))))
                       (gethash key vowls--file-watches))
               (error nil)))))
       (when rest
-        (run-at-time 0.05 nil #'vowls--add-watches server key rest regexps)))))
+        (run-at-time 0.05 nil #'vowls--add-watches server key rest rules token)))))
 
-(defun vowls--file-changed (server event regexps)
-  "Tell SERVER about the file EVENT when the file matches REGEXPS."
-  (pcase-let ((`(,_ ,action ,file . ,_) event))
-    (when (and (vowls-server-live-p server)
-               (cl-some (lambda (r) (string-match-p r file)) regexps))
+(defun vowls--file-changed (server event rules)
+  "Tell SERVER about the file EVENT when its path and kind match RULES."
+  (pcase-let ((`(,_ ,action ,file . ,rest) event)
+              (case-fold-search nil))
+    (if (eq action 'renamed)
+        (progn
+          (vowls--file-changed server (list nil 'deleted file) rules)
+          (vowls--file-changed server (list nil 'created (car rest)) rules))
       (let ((type (pcase action ('created 1) ('changed 2) ('deleted 3))))
-        (when type
+        (when (and type (vowls-server-live-p server)
+                   (cl-some (pcase-lambda (`(,base ,regexp ,kind))
+                              (and (not (zerop (logand kind (ash 1 (1- type)))))
+                                   (string-prefix-p base file)
+                                   (string-match-p regexp (substring file (length base)))))
+                            rules))
           (vowls-notify server :workspace/didChangeWatchedFiles
                         (list :changes (vector (list :uri (vowls-path-to-uri file) :type type)))))))))
 
 (defun vowls--unregister-watches (key)
   "Remove the watches of KEY."
+  (vow-token-cancel (gethash key vowls--file-watch-tokens))
+  (remhash key vowls--file-watch-tokens)
   (dolist (d (gethash key vowls--file-watches))
     (ignore-errors
       (if (processp d) (delete-process d) (file-notify-rm-watch d))))
@@ -617,6 +740,8 @@ Directories are added a few at a time from timers."
      (when (equal (plist-get params :method) "workspace/didChangeWatchedFiles")
        (vowls--register-watches server (plist-get params :id)
                                 (plist-get (plist-get params :registerOptions) :watchers))))
+    ('vowls/unregister
+     (vowls--unregister-watches (cons server (plist-get params :id))))
     ('vowls/exited
      (maphash (lambda (key _) (when (eq (car key) server) (vowls--unregister-watches key)))
               vowls--file-watches))))
@@ -655,10 +780,15 @@ Directories are added a few at a time from timers."
   (kill-local-variable 'imenu-create-index-function)
   (vowls--eldoc-cancel)
   (vowls-token-cancel (plist-get vowls--semantic :token))
-  (vowls-token-cancel vowls--inlay-token)
-  (dolist (o (overlays-in (point-min) (point-max)))
-    (when (overlay-get o 'vowls-inlay-hint) (delete-overlay o)))
-  (setq vowls--semantic nil)
+  (when vowls--display-timer (cancel-timer vowls--display-timer))
+  (vowls-token-cancel vowls--imenu-token)
+  (dolist (entry vowls--inlay-tokens) (vowls-token-cancel (cdr entry)))
+  (save-restriction
+    (widen)
+    (vowls--delete-inlay-hints (point-min) (point-max)))
+  (setq vowls--semantic nil vowls--display-timer nil
+        vowls--imenu-token nil vowls--inlay-tokens nil
+        vowls--imenu-index nil)
   (font-lock-flush))
 
 (provide 'vowls-display)

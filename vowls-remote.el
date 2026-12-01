@@ -61,6 +61,8 @@ A tty would change the bytes and mix standard error into the output."
 
 (defun vowls--make-process (&rest args)
   "Call `make-process' with ARGS, on the host of `default-directory'."
+  (unless (plist-member args :noquery)
+    (setq args (plist-put args :noquery t)))
   (if (not (file-remote-p default-directory))
       (apply #'make-process args)
     (require 'tramp)
@@ -96,29 +98,18 @@ A tty would change the bytes and mix standard error into the output."
 (defun vowls--remote-run (directory script input)
   "Run the shell SCRIPT in the remote DIRECTORY and return a vow for its output.
 INPUT is sent to it, followed by an empty line."
-  (let ((default-directory directory)
-        (buffer (generate-new-buffer " *vowls-remote*")))
-    (vow-new
-     (lambda (resolve reject)
-       (condition-case err
-           (let ((process
-                  (vowls--make-process
-                   :name "vowls-remote" :buffer buffer :noquery t
-                   :connection-type 'pipe :coding 'no-conversion
-                   :command (list "/bin/sh" "-c" script)
-                   :sentinel
-                   (lambda (process _event)
-                     (unless (process-live-p process)
-                       (when (buffer-live-p buffer)
-                         (let ((output (with-current-buffer buffer (buffer-string))))
-                           (kill-buffer buffer)
-                           (if (zerop (process-exit-status process))
-                               (funcall resolve (decode-coding-string output 'utf-8-unix))
-                             (funcall reject (list 'vowls-remote-failed output))))))))))
-             (process-send-string process (concat (encode-coding-string input 'utf-8-unix) "\n")))
-         (error
-          (when (buffer-live-p buffer) (kill-buffer buffer))
-          (funcall reject err)))))))
+  (let ((default-directory directory))
+    (vow-catch
+     (vow-process-run (list "/bin/sh" "-c" script)
+                      :make-process #'vowls--make-process
+                      :coding 'no-conversion :decode 'utf-8-unix :stderr nil
+                      :input (concat (encode-coding-string input 'utf-8-unix) "\n")
+                      :eof nil)
+     (lambda (reason)
+       (vow-rejected
+        (if (eq (car-safe reason) 'vow-process-failed)
+            (list 'vowls-remote-failed (encode-coding-string (nth 4 reason) 'utf-8-unix))
+          reason))))))
 
 (defconst vowls--read-lines-script
   "while IFS= read -r f && [ -n \"$f\" ]; do IFS= read -r s; printf '\\001\\n'; \

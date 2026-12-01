@@ -24,7 +24,7 @@
 ;; Servers are started and initialized asynchronously, and requests
 ;; made before the server is ready wait in a queue.  `vowls-request'
 ;; sends a request and returns a vow, so the caller never waits on the
-;; main thread.  A `vowls-token' cancels the requests it was given:
+;; main thread.  A `vow-token' cancels the requests it was given:
 ;; cancelling sends `$/cancelRequest' and rejects their vows with
 ;; `vowls-cancelled'.
 
@@ -74,39 +74,18 @@ takes the server and returns one.  When nil, the value of
 
 ;;; Tokens
 
-(cl-defstruct (vowls-token (:constructor vowls-token-create)
-                           (:copier nil))
-  "A value that cancels the requests it is given to."
-  (cancelled nil :documentation "Non-nil once the token was cancelled.")
-  (-callbacks nil :documentation "Functions called when the token is cancelled."))
-
-(defun vowls-token-cancel (token)
-  "Cancel TOKEN and every request that was made with it.
-Do nothing when TOKEN is nil or already cancelled."
-  (when (and token (not (vowls-token-cancelled token)))
-    (setf (vowls-token-cancelled token) t)
-    (let ((callbacks (vowls-token--callbacks token)))
-      (setf (vowls-token--callbacks token) nil)
-      (mapc #'funcall callbacks))))
-
-(defun vowls-token--add (token function)
-  "Call FUNCTION when TOKEN is cancelled."
-  (when token
-    (if (vowls-token-cancelled token)
-        (funcall function)
-      (push function (vowls-token--callbacks token)))))
-
-(defun vowls-token--remove (token function)
-  "Stop calling FUNCTION when TOKEN is cancelled."
-  (when token
-    (setf (vowls-token--callbacks token)
-          (delq function (vowls-token--callbacks token)))))
+(defalias 'vowls-token-create #'vow-token-create)
+(defalias 'vowls-token-cancel #'vow-token-cancel)
+(defalias 'vowls-token-cancelled #'vow-token-cancelled)
+(defalias 'vowls-token--add #'vow-token-add)
+(defalias 'vowls-token--remove #'vow-token-remove)
 
 (defun vowls-cancelled-p (reason)
   "Return non-nil if REASON, a rejection reason, means a cancelled request.
 A request is cancelled by its token, or by the server with
 RequestCancelled, ServerCancelled or ContentModified."
   (or (eq (car-safe reason) 'vowls-cancelled)
+      (eq (car-safe reason) 'vow-cancelled)
       (and (eq (car-safe reason) 'vowls-server-error)
            (memq (nth 1 reason) (list vowls--content-modified vowls--request-cancelled
                                   vowls--server-cancelled)))))
@@ -283,7 +262,7 @@ An empty options object counts as present."
     :formatting '(:dynamicRegistration :json-false)
     :rangeFormatting '(:dynamicRegistration :json-false)
     :onTypeFormatting '(:dynamicRegistration :json-false)
-    :rename '(:dynamicRegistration :json-false :prepareSupport :json-false)
+    :rename '(:dynamicRegistration :json-false :prepareSupport t)
     :semanticTokens (list :dynamicRegistration :json-false
                           :requests '(:full (:delta t))
                           :overlappingTokenSupport t
@@ -322,7 +301,13 @@ An empty options object counts as present."
        (vconcat (mapcar (lambda (item)
                           (vowls--configuration-section config (plist-get item :section)))
                         (plist-get params :items)))))
-    ((or 'window/workDoneProgress/create 'client/unregisterCapability) nil)
+    ('window/workDoneProgress/create nil)
+    ('client/unregisterCapability
+     (seq-doseq (reg (or (plist-get params :unregisterations)
+                         (plist-get params :unregistrations)))
+       (run-hook-with-args 'vowls-server-notification-functions
+                           server 'vowls/unregister reg))
+     nil)
     ('client/registerCapability
      (dolist (reg (append (plist-get params :registrations) nil))
        (run-hook-with-args 'vowls-server-notification-functions
@@ -439,22 +424,28 @@ Call `vowls-forget-partial-result-token' when the request is done."
 
 (defun vowls--on-shutdown (server)
   "Forget SERVER, whose process has exited."
-  (unless (eq (vowls-server-status server) 'exited)
-    (setf (vowls-server-status server) 'exited)
-    (maphash (lambda (key value)
-               (when (eq value server)
-                 (remhash key vowls--server-table)))
-             vowls--server-table)
-    (vowls--drain-server-queue server)
-    (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited nil)
-    (force-mode-line-update t)))
+  (let ((status (vowls-server-status server)))
+    (unless (eq status 'exited)
+      (setf (vowls-server-status server) 'exited)
+      (let ((key (vowls--server-key (vowls-server-project server)
+                                    (vowls-server-contact server))))
+        (when (eq (gethash key vowls--server-table) server)
+          (remhash key vowls--server-table)))
+      (vowls--drain-server-queue server)
+      (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited status)
+      (setf (vowls-server-buffers server) nil)
+      (force-mode-line-update t))))
+
+(defun vowls--server-key (project contact)
+  "Return the key for servers started with PROJECT and CONTACT."
+  (cons (vowls--project-root project) contact))
 
 (defun vowls-server-start (project contact &optional language-id)
   "Return the server for PROJECT and CONTACT, starting it if needed.
 CONTACT is a list of the program and its arguments, followed by an
 optional plist with `:initializationOptions', `:vowls-features' and
 `:vowls-priority'.  LANGUAGE-ID is the LSP language of the documents."
-  (let* ((key (cons (vowls--project-root project) contact))
+  (let* ((key (vowls--server-key project contact))
          (server (gethash key vowls--server-table)))
     (if (vowls-server-live-p server)
         server

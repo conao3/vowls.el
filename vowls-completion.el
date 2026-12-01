@@ -173,12 +173,15 @@ The characters of INPUT must appear in STRING in order, ignoring case."
           (setq j (1+ j))))
       string)))
 
-(defun vowls-passthrough-try-completion (_string table pred _point)
-  "Return the common prefix of TABLE with PRED, which vowls already filtered."
+(defun vowls-passthrough-try-completion (string table pred point)
+  "Extend STRING at POINT with the common prefix of TABLE with PRED.
+Keep the input when fuzzy matches share a different prefix."
   (let* ((completion-ignore-case t)
          (try (try-completion "" table pred))
          (newstr (or (and (stringp try) try) "")))
-    (cons newstr (length newstr))))
+    (if (string-prefix-p string newstr t)
+        (cons newstr (length newstr))
+      (cons string point))))
 
 (defun vowls-passthrough-all-completions (string table pred point)
   "Return the candidates of TABLE with PRED as vowls filtered them.

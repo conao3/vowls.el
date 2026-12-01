@@ -363,15 +363,15 @@ the next change send the whole document."
   (dolist (server vowls--opened)
     (when (jsonrpc-running-p server)
       (let* ((sync (vowls-server-capable server :textDocumentSync))
-             (save (and (listp sync) (plist-get sync :save)))
-             (include (and (listp save) (eq (plist-get save :includeText) t))))
-        (jsonrpc-notify server :textDocument/didSave
-                        (append (list :textDocument (vowls-text-document))
-                                (when include
-                                  (list :text (save-restriction
-                                                (widen)
-                                                (buffer-substring-no-properties
-                                                 (point-min) (point-max)))))))))))
+             (save (and (listp sync) (plist-get sync :save))))
+        (when (or (not (listp sync)) (vowls-server-capable-p server :textDocumentSync :save))
+          (jsonrpc-notify server :textDocument/didSave
+                          (append (list :textDocument (vowls-text-document))
+                                  (when (and (listp save) (eq (plist-get save :includeText) t))
+                                    (list :text (save-restriction
+                                                  (widen)
+                                                  (buffer-substring-no-properties
+                                                   (point-min) (point-max))))))))))))
 
 (defun vowls--did-close ()
   "Close the document of the current buffer in its servers."
@@ -499,6 +499,15 @@ answer can be applied after later changes."
 (defun vowls--text-at-version (version)
   "Return the text of the document at VERSION, or nil if it is not kept."
   (cdr (assq version vowls--snapshots)))
+
+(defun vowls--document-teardown ()
+  "Release the timers and document sync state of the current buffer."
+  (when vowls--send-timer (cancel-timer vowls--send-timer))
+  (when vowls--propertize-timer (cancel-timer vowls--propertize-timer))
+  (when vowls--line-cache (set-marker (car vowls--line-cache) nil))
+  (setq vowls--send-timer nil vowls--propertize-timer nil vowls--line-cache nil
+        vowls--server-versions nil vowls--snapshots nil vowls--pending-changes nil
+        vowls--before-change nil))
 
 (provide 'vowls-document)
 

@@ -198,11 +198,11 @@
     "vow": {
       "flake": false,
       "locked": {
-        "lastModified": 1796115099,
-        "narHash": "sha256-lTgzNyCwEw44RVxuQM7MWu324UpaRypICfUGO40DvLU=",
+        "lastModified": 1796130560,
+        "narHash": "sha256-tRzyCl/Jly6Bictn+QhrwwdcOZ7fQ1ofVpCDvS252JM=",
         "owner": "conao3",
         "repo": "vow.el",
-        "rev": "3a769d3eaf49af3873d596b7c053b5760591aed7",
+        "rev": "329d89a83215a9c8ec37930b48366ad8dc551ef6",
         "type": "github"
       },
       "original": {

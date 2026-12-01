@@ -163,7 +163,7 @@ The files are read one at a time, letting other work run in between."
       (vow-await (vow-delay 0)))
     xrefs))
 
-(defun vowls--request-all (feature method params-function &optional token)
+(vow-defun vowls--request-all (feature method params-function &optional token)
   "Ask every server for FEATURE with METHOD and return a vow for the answers.
 PARAMS-FUNCTION is called with each server and returns the params.
 The vow is fulfilled with a list of (SERVER . RESULT) of the servers
@@ -172,24 +172,28 @@ changed is sent again.  TOKEN cancels the requests."
   (let ((buffer (current-buffer))
         (marker (point-marker))
         (servers (vowls-servers-for feature)))
-    (vow-then
-     (vow-all-settled
-      (mapcar (lambda (server)
-                (vowls--request-retrying server method
-                                         (lambda ()
-                                           (unless (buffer-live-p buffer)
-                                             (signal 'vowls-cancelled (list method)))
-                                           (with-current-buffer buffer
-                                             (save-excursion
-                                               (goto-char marker)
-                                               (funcall params-function server))))
-                                         token))
-              servers))
-     (lambda (settled)
-       (set-marker marker nil)
-       (cl-loop for s in settled for server in servers
-                when (eq (plist-get s :status) 'fulfilled)
-                collect (cons server (plist-get s :value)))))))
+    (unwind-protect
+        (condition-case _err
+            (cl-loop
+             for result in
+             (vow-await
+              (vow-all-settled
+               (mapcar (lambda (server)
+                         (vowls--request-retrying server method
+                                                  (lambda ()
+                                                    (unless (buffer-live-p buffer)
+                                                      (signal 'vowls-cancelled (list method)))
+                                                    (with-current-buffer buffer
+                                                      (save-excursion
+                                                        (goto-char marker)
+                                                        (funcall params-function server))))
+                                                  token))
+                       servers)))
+             for server in servers
+             when (eq (plist-get result :status) 'fulfilled)
+             collect (cons server (plist-get result :value)))
+          (vow-buffer-killed nil))
+      (set-marker marker nil))))
 
 (defun vowls--request-retrying (server method params-function token)
   "Send METHOD to SERVER and send it again when the document changed under it.
