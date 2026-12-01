@@ -37,6 +37,9 @@
 (defvar vowls-tests--remote nil
   "Remote prefix of the files of the tests, or nil for local files.")
 
+(defvar vowls-tests--wait-for-open t
+  "Non-nil when the file fixture should wait for all servers to open it.")
+
 (defun vowls-tests--contact (&rest config)
   "Return the contact of a fake server with CONFIG, a plist of its settings."
   (list vowls-tests--python (expand-file-name "fake-server.py" vowls-tests--dir)
@@ -50,7 +53,7 @@
   "Wait until PREDICATE returns non-nil, at most SECONDS; return its value."
   (let ((deadline (+ (float-time) (or seconds 10))) value)
     (while (and (not (setq value (funcall predicate))) (< (float-time) deadline))
-      (if vow--jobs-head (vow--drain) (accept-process-output nil 0.01)))
+      (accept-process-output nil 0.01))
     value))
 
 (defmacro vowls-tests--with-buffer (contacts text &rest body)
@@ -70,18 +73,25 @@ Point is at the start of the buffer.  The servers are shut down after."
            (with-current-buffer buffer
              (text-mode)
              (vowls-ensure)
-             (vowls-tests--wait-until (lambda () (cl-every #'vowls-server-ready-p vowls--servers)))
-             (vowls-tests--wait-until (lambda () (= (length vowls--opened) (length vowls--servers))))
+             (when vowls-tests--wait-for-open
+               (cl-assert (vowls-tests--wait-until
+                           (lambda () (= (length vowls--opened) (length vowls--servers))))))
              (goto-char (point-min))
              ,@body))
-       (when (buffer-live-p buffer)
-         (with-current-buffer buffer
-           (let ((servers vowls--servers))
-             (set-buffer-modified-p nil)
-             (kill-buffer buffer)
-             (dolist (s servers)
-               (ignore-errors (delete-process (jsonrpc--process s)))))))
-       (delete-directory dir t))))
+       (unwind-protect
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (let ((servers vowls--servers))
+                 (unwind-protect
+                     (dolist (server vowls--opened)
+                       (when (vowls-server-ready-p server)
+                         (cl-assert (equal (vowls-tests--server-text server)
+                                           (buffer-substring-no-properties (point-min) (point-max))))))
+                   (set-buffer-modified-p nil)
+                   (kill-buffer buffer)
+                   (dolist (server servers)
+                     (ignore-errors (delete-process (jsonrpc--process server))))))))
+         (delete-directory dir t)))))
 
 (defun vowls-tests--server-text (server)
   "Return the text of the current buffer as SERVER sees it."
@@ -117,7 +127,7 @@ Point is at the start of the buffer.  The servers are shut down after."
       (insert "A")
       (goto-char (point-max))
       (insert "Z")
-      (list (cl-notany (lambda (c) (eq (cadr c) 'full)) vowls--pending-changes)
+      (list (cl-notany (lambda (c) (eq (nth 2 c) 'full)) vowls--pending-changes)
             (memq #'vowls--before-change before-change-functions)
             (equal (vowls-tests--server-text server) (buffer-string))))))
 
@@ -515,6 +525,506 @@ Return the number of hints painted after the request is sent again."
 
 (cort-deftest vowls/hints
   '((:eql (vowls-tests--dropped-hints) 1)))
+
+(defun vowls-tests--release (server method)
+  "Release the requests for METHOD held by the fake SERVER."
+  (jsonrpc-notify server 'fake/release (list :method method)))
+
+(defun vowls-tests--late-disk-save (failure)
+  "Return the disk text, buffer text and format requests after a save.
+When FAILURE is non-nil, make the underlying write fail."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["textDocument/formatting"]
+                                  :formatting (vector (vowls-tests--edit '(0 . 0) '(0 . 1) "A"))))
+      "a"
+    (let ((server (car vowls--servers))
+          (require-final-newline nil))
+      (setq-local vowls-format-on-save t)
+      (goto-char (point-max))
+      (insert "bc")
+      (if failure
+          (let ((write-contents-functions (list (lambda () (error "Write failed")))))
+            (condition-case nil (save-buffer) (error nil)))
+        (save-buffer))
+      (insert " UNSAVED")
+      (vowls-tests--wait (vow-delay 0))
+      (vowls-tests--release server "textDocument/formatting")
+      (unless failure
+        (cl-assert (vowls-tests--wait-until (lambda () (string-prefix-p "Abc" (buffer-string))))))
+      (list (with-temp-buffer (insert-file-contents file) (buffer-string))
+            (buffer-string) (buffer-modified-p)
+            (cl-count "textDocument/formatting" (plist-get (vowls-tests--log server) :methods)
+                      :test #'equal)))))
+
+(cort-deftest vowls/late-disk-save
+  '((:equal (vowls-tests--late-disk-save nil) '("abc" "Abc UNSAVED" t 1))
+    (:equal (vowls-tests--late-disk-save t) '("a" "abc UNSAVED" t 0))))
+
+(defun vowls-tests--document-edit (file version)
+  "Return a TextDocumentEdit for FILE at VERSION."
+  (list :textDocument (list :uri (vowls-path-to-uri file) :version version)
+        :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 1) "X"))))
+
+(defun vowls-tests--workspace-edit (case)
+  "Return the result, texts and commands for the workspace edit CASE."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "abc"
+    (let* ((server (car vowls--servers))
+           (other (expand-file-name "other.txt" dir))
+           (source (current-buffer))
+           (other-buffer (progn (with-temp-file other (insert "def"))
+                                (find-file-noselect other)))
+           (first (vowls-tests--document-edit file vowls--version)))
+      (unwind-protect
+          (let* ((versions (when (eq case 'conflict)
+                             (with-current-buffer other-buffer (vowls-ensure))
+                             (vowls--workspace-versions)))
+                 (second (pcase case
+                           ('unsupported '(:kind "delete" :uri "file:///unsupported"))
+                           ('conflict (vowls-tests--document-edit other nil))
+                           ('stale (vowls-tests--document-edit other -1))
+                           ('overlap (list :textDocument (list :uri (vowls-path-to-uri other))
+                                           :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 2) "X")
+                                                          (vowls-tests--edit '(0 . 1) '(0 . 3) "Y"))))
+                           (_ (vowls-tests--document-edit other 0))))
+                 (edit (list :documentChanges (vector first second))))
+            (when versions
+              (with-current-buffer other-buffer
+                (goto-char (point-min))
+                (delete-char 1)
+                (insert "D")))
+            (let ((result (if versions
+                              (vowls-apply-workspace-edit edit server versions)
+                            (vowls--handle-apply-edit server (list :edit edit)))))
+              (when (eq case 'stale)
+                (vowls-tests--wait
+                 (vowls--run-code-action server (list :edit edit :command "fake.apply") nil)))
+              (list result
+                    (with-current-buffer source (buffer-string))
+                    (with-current-buffer other-buffer (buffer-string))
+                    (cl-count "workspace/executeCommand" (plist-get (vowls-tests--log server) :methods)
+                              :test #'equal))))
+        (with-current-buffer other-buffer (set-buffer-modified-p nil))
+        (kill-buffer other-buffer)))))
+
+(cort-deftest vowls/workspace-edit
+  '((:equal (vowls-tests--workspace-edit 'matching) '((:applied t) "Xbc" "Xef" 0))
+    (:equal (vowls-tests--workspace-edit 'stale) '((:applied :json-false) "abc" "def" 0))
+    (:equal (vowls-tests--workspace-edit 'unsupported) '((:applied :json-false) "abc" "def" 0))
+    (:equal (vowls-tests--workspace-edit 'overlap) '((:applied :json-false) "abc" "def" 0))
+    (:equal (vowls-tests--workspace-edit 'conflict) '(nil "abc" "Def" 0))))
+
+(defun vowls-tests--staggered-open ()
+  "Return both servers' text, change counts and sent versions at two sync points."
+  (let ((vowls-tests--wait-for-open nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :name "early")
+              (vowls-tests--contact :name "late" :hold ["initialize"]))
+        "a"
+      (pcase-let ((`(,early ,late) vowls--servers))
+        (cl-assert (vowls-tests--wait-until (lambda () (memq early vowls--opened))))
+        (cl-assert (eq (vowls-server-status late) 'starting))
+        (goto-char (point-max))
+        (insert "b")
+        (vowls-tests--release late "initialize")
+        (cl-assert (vowls-tests--wait-until (lambda () (memq late vowls--opened))))
+        (let ((texts (mapcar #'vowls-tests--server-text vowls--servers))
+              (counts (mapcar (lambda (s)
+                                (cl-count "textDocument/didChange" (plist-get (vowls-tests--log s) :methods)
+                                          :test #'equal))
+                              vowls--servers)))
+          (insert "c")
+          (list texts counts (mapcar #'vowls-tests--server-text vowls--servers)
+                (mapcar #'cdr vowls--server-versions)))))))
+
+(defun vowls-tests--language-id ()
+  "Return the language ids of two buffers sharing one server."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x"
+    (let ((server (car vowls--servers))
+          (vowls-server-programs
+           (list (cons '(text-mode :language-id "typescriptreact") (list (vowls-tests--contact)))))
+          (tsx (expand-file-name "b.tsx" dir)))
+      (with-temp-file tsx (insert "y"))
+      (let ((tsx-buffer (find-file-noselect tsx)))
+        (unwind-protect
+            (with-current-buffer tsx-buffer
+              (text-mode)
+              (vowls-ensure)
+              (list (eq server (car vowls--servers))
+                    (mapcar (lambda (doc) (plist-get doc :languageId))
+                            (plist-get (vowls-tests--log server) :opened))))
+          (kill-buffer tsx-buffer))))))
+
+(defun vowls-tests--revert (starting)
+  "Return the identity and status of the server after reverting.
+When STARTING is non-nil, revert before didOpen."
+  (let ((vowls-tests--wait-for-open (not starting)))
+    (vowls-tests--with-buffer
+        (list (if starting (vowls-tests--contact :hold ["initialize"]) (vowls-tests--contact)))
+        "abc"
+      (let ((server (car vowls--servers))
+            (text-mode-hook '(vowls-ensure))
+            (timer-ran nil))
+        (revert-buffer t t)
+        (run-at-time 0 nil (lambda () (setq timer-ran t)))
+        (cl-assert (vowls-tests--wait-until (lambda () timer-ran)))
+        (let ((status (vowls-server-status server)))
+          (when starting
+            (vowls-tests--release server "initialize")
+            (cl-assert (vowls-tests--wait-until (lambda () (memq server vowls--opened)))))
+          (list (eq server (car vowls--servers)) status (vowls-server-status server)))))))
+
+(cort-deftest vowls/open
+  '((:equal (vowls-tests--staggered-open) '(("ab" "ab") (1 0) ("abc" "abc") (2 2)))
+    (:equal (vowls-tests--language-id) '(t ("text" "typescriptreact")))
+    (:equal (vowls-tests--revert nil) '(t ready ready))
+    (:equal (vowls-tests--revert t) '(t starting ready))))
+
+(defun vowls-tests--other-buffer ()
+  "Return the request's server identity and workspace candidates in another buffer."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\nfred\n"
+    (let ((server (car vowls--servers))
+          (all (vowls--request-all :hover :textDocument/hover #'vowls-position-params))
+          (table (vowls--workspace-symbol-table (current-buffer)))
+          (vowls--workspace-symbol-state nil))
+      (with-temp-buffer
+        (funcall table "fr" nil t)
+        (list (eq server (caar (vowls-tests--wait all)))
+              (mapcar #'substring-no-properties
+                      (vowls-tests--wait-until (lambda () (funcall table "fr" nil t)) 1)))))))
+
+(defun vowls-tests--retry-after-kill ()
+  "Return the answers and request count when a retry loses its source buffer."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["textDocument/hover"]
+                                  :content_modified ["textDocument/hover"])) "a"
+    (let* ((server (car vowls--servers))
+           (query (with-temp-buffer
+                    (setq-local vowls--servers (list server))
+                    (vowls--request-all :hover :textDocument/hover #'vowls-position-params))))
+      (vowls-tests--release server "textDocument/hover")
+      (list (vowls-tests--wait query)
+            (cl-count "textDocument/hover" (plist-get (vowls-tests--log server) :methods)
+                      :test #'equal)))))
+
+(cort-deftest vowls/request-origin
+  '((:equal (vowls-tests--other-buffer) '(t ("fred")))
+    (:equal (vowls-tests--retry-after-kill) '(nil 1))))
+
+(defun vowls-tests--startup-failure (exit)
+  "Return the result of queued and later requests after an initialize failure.
+When EXIT is non-nil, kill the process before it answers."
+  (let ((vowls-tests--wait-for-open nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :hold ["initialize"] :initialize_error t)
+              (vowls-tests--contact :name "working")) "a"
+      (let ((bad (car vowls--servers))
+            (good (cadr vowls--servers)))
+        (vowls-server-when-ready bad (lambda () (error "Test queue callback")))
+        (let ((request (vow-all-settled (list (vowls-request bad 'fake/log nil))))
+              (all (vowls--request-all :hover :textDocument/hover #'vowls-position-params)))
+          (if exit (delete-process (jsonrpc--process bad))
+            (vowls-tests--release bad "initialize"))
+          (list (car (plist-get (car (vowls-tests--wait request)) :reason))
+                (eq good (caar (vowls-tests--wait all)))
+                (vowls-server-status bad)
+                (jsonrpc-running-p bad)
+                (length (vowls-server--queue bad))
+                (memq bad (vowls-servers))
+                (condition-case err
+                    (vowls-tests--wait (vowls-request bad 'fake/log nil) 1)
+                  (vowls-server-exited (car err)))))))))
+
+(defun vowls-tests--startup-timeout ()
+  "Return timeout and cancellation reasons for queued requests."
+  (let ((vowls-tests--wait-for-open nil))
+    (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["initialize"])) "a"
+      (let* ((server (car vowls--servers))
+             (token (vowls-token-create))
+             (results (vow-all-settled (list (vowls-request server 'fake/log nil :timeout 0.02)
+                                            (vowls-request server 'fake/log nil :token token)))))
+        (vowls-token-cancel token)
+        (list (mapcar (lambda (result) (car (plist-get result :reason)))
+                      (vowls-tests--wait results 1))
+              (vowls-server-status server)
+              (length (vowls-server--queue server)))))))
+
+(defun vowls-tests--shutdown-during-startup ()
+  "Return rejection reasons for requests before and during shutdown."
+  (let ((vowls-tests--wait-for-open nil))
+    (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["initialize" "shutdown"])) "a"
+      (let* ((server (car vowls--servers))
+             (first (vowls-request server 'fake/log nil)))
+        (vowls-server-shutdown server)
+        (let ((results (vow-all-settled (list first (vowls-request server 'fake/log nil)))))
+          (list (mapcar (lambda (result) (car (plist-get result :reason)))
+                        (vowls-tests--wait results 1))
+                (vowls-server-status server)
+                (length (vowls-server--queue server))))))))
+
+(defun vowls-tests--disable-before-open ()
+  "Return the documents opened after disabling the mode while initializing."
+  (let ((vowls-tests--wait-for-open nil))
+    (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["initialize"])) "a"
+      (let ((server (car vowls--servers)))
+        (unwind-protect
+            (progn
+              (vowls-mode -1)
+              (vowls-tests--release server "initialize")
+              (plist-get (vowls-tests--log server) :opened))
+          (delete-process (jsonrpc--process server)))))))
+
+(cort-deftest vowls/startup
+  '((:equal (vowls-tests--startup-failure nil) '(vowls-server-exited t exited nil 0 nil vowls-server-exited))
+    (:equal (vowls-tests--startup-failure t) '(vowls-server-exited t exited nil 0 nil vowls-server-exited))
+    (:equal (vowls-tests--startup-timeout) '((vowls-timeout vowls-cancelled) starting 1))
+    (:equal (vowls-tests--shutdown-during-startup) '((vowls-server-exited vowls-server-exited) shutdown 0))
+    (:eq (vowls-tests--disable-before-open) [])))
+
+(defun vowls-tests--completion-shape (shape provider)
+  "Return the completion candidates and answer count for SHAPE and PROVIDER."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :completion_shape shape :completion_provider provider
+                                  :completion [(:label "fred")])) "fr"
+    (goto-char (point-max))
+    (let* ((this-command 'completion-at-point)
+           (vowls-completion-wait 2)
+           (capf (vowls-completion-at-point)))
+      (list (mapcar #'substring-no-properties (and capf (all-completions "fr" (nth 2 capf))))
+            (length (and capf (vowls--session-answers vowls--completion-session)))))))
+
+(defun vowls-tests--resolve-on-exit (state &optional multiline)
+  "Complete a candidate with a resolve in STATE and return the buffer and request count.
+When MULTILINE is non-nil, the completion adds a line above the resolve edit."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["completionItem/resolve"]
+                                  :completion (if multiline [(:label "foobar" :insertText "foobar\nextra")]
+                                                [(:label "foobar")])
+                                  :resolve_edits (vector (if multiline
+                                                             (vowls-tests--edit '(2 . 0) '(2 . 3) "new")
+                                                           (vowls-tests--edit '(0 . 0) '(0 . 0) "import foobar")))))
+      (if multiline "\nfoo\nold\n" "\nfoo")
+    (forward-line 1)
+    (end-of-line)
+    (let* ((server (car vowls--servers))
+           (this-command 'completion-at-point)
+           (vowls-completion-wait 2)
+           (vowls-completion-resolve-prefetch 0)
+           (capf (vowls-completion-at-point))
+           (candidate (car (all-completions "foo" (nth 2 capf))))
+           (exit (plist-get (nthcdr 3 capf) :exit-function))
+           (session vowls--completion-session))
+      (when state
+        (let ((probe (vowls--completion-resolve candidate (vowls--session-resolved session))))
+          (if (eq state 'pending)
+              (cl-assert (eq (vow-state probe) 'pending))
+            (vowls-tests--release server "completionItem/resolve")
+            (vowls-tests--wait probe))))
+      (delete-region (nth 0 capf) (nth 1 capf))
+      (insert candidate)
+      (funcall exit candidate 'finished)
+      (funcall exit candidate 'exact)
+      (vowls-tests--release server "completionItem/resolve")
+      (cl-assert (vowls-tests--wait-until (lambda ()
+                                           (string-match-p (if multiline "new" "import ") (buffer-string)))))
+      (list (buffer-substring-no-properties (point-min) (point-max))
+            (cl-count "completionItem/resolve" (plist-get (vowls-tests--log server) :methods)
+                      :test #'equal)))))
+
+(defun vowls-tests--completion-range (kind)
+  "Return the text after a CAPF completion with an edit of KIND."
+  (let* ((start '(:line 0 :character 0))
+         (finish (if (eq kind 'insert) 3 10))
+         (range (list :start start :end (list :line 0 :character finish)))
+         (edit (pcase kind
+                 ('replace (list :range range))
+                 ('insert (list :insert range :replace (list :start start :end '(:line 0 :character 9))))))
+         (item (append '(:label "foobar")
+                       (when edit (list :textEdit (append edit '(:newText "bar")))))))
+    (vowls-tests--with-buffer (list (vowls-tests--contact :completion (vector item)))
+        (if (eq kind 'replace) "foo.suffix keep" "foosuffix keep")
+      (goto-char 4)
+      (let* ((this-command 'completion-at-point)
+             (vowls-completion-wait 2)
+             (capf (vowls-completion-at-point))
+             (candidate (car (all-completions "foo" (nth 2 capf)))))
+        (delete-region (nth 0 capf) (nth 1 capf))
+        (insert candidate)
+        (funcall (plist-get (nthcdr 3 capf) :exit-function) candidate 'finished)
+        (buffer-string)))))
+
+(defun vowls-tests--wait-interrupted ()
+  "Return results and timeouts when input interrupts the three bounded waits."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["textDocument/completion" "textDocument/documentSymbol"]))
+      "fr"
+    (let ((this-command 'completion-at-point)
+          (vowls-completion-wait 0.2)
+          calls)
+      (cl-letf (((symbol-function 'vow-wait-while-no-input)
+                 (lambda (_vow timeout)
+                   (push timeout calls)
+                   (signal 'vow-interrupted nil))))
+        (list (and (vowls-completion-at-point) t)
+              (vowls--wait (vow-resolved t) 0.4)
+              (vowls-imenu-create-index)
+              (nreverse calls))))))
+
+(cort-deftest vowls/completion-exit
+  '((:equal (vowls-tests--completion-shape "array" (make-hash-table)) '(("fred") 1))
+    (:equal (vowls-tests--completion-shape "array" :false) '(nil 0))
+    (:equal (vowls-tests--completion-shape "null" (make-hash-table)) '(nil 1))
+    (:equal (vowls-tests--resolve-on-exit nil) '("import foobar\nfoobar" 1))
+    (:equal (vowls-tests--resolve-on-exit 'pending) '("import foobar\nfoobar" 1))
+    (:equal (vowls-tests--resolve-on-exit 'resolved) '("import foobar\nfoobar" 1))
+    (:equal (vowls-tests--resolve-on-exit 'pending t) '("\nfoobar\nextra\nnew\n" 1))
+    (:equal (vowls-tests--completion-range 'replace) "bar keep")
+    (:equal (vowls-tests--completion-range 'insert) "barsuffix keep")
+    (:equal (vowls-tests--completion-range nil) "foobar keep")
+    (:equal (vowls-tests--wait-interrupted) '(t input nil (0.2 0.4 1.0)))))
+
+(defun vowls-tests--eldoc-compose (strategy)
+  "Return the strategy, Vowls hooks, Flymake calls and docs shown using STRATEGY."
+  (let ((eldoc-documentation-strategy (or strategy #'eldoc-documentation-default)))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :name "A")
+              (vowls-tests--contact :name "B")) "f(a, b)\n"
+      (goto-char 3)
+      (let* ((flymake (symbol-function 'flymake-eldoc-function))
+             (calls 0)
+             (shown nil)
+             (eldoc-display-functions
+              (list (lambda (docs _) (setq shown (mapcar (lambda (doc)
+                                                           (substring-no-properties (car doc)))
+                                                         docs))))))
+        (cl-letf (((symbol-function 'flymake-eldoc-function)
+                   (lambda (&rest args) (cl-incf calls) (apply flymake args))))
+          (eldoc--invoke-strategy nil)
+          (cl-assert (vowls-tests--wait-until (lambda () (= (length shown) 2)) 1))
+          (list eldoc-documentation-strategy (seq-take eldoc-documentation-functions 2)
+                calls (sort shown #'string<)))))))
+
+(defun vowls-tests--eldoc-empty (stale)
+  "Return the callbacks of a hover request with an empty or STALE response."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["textDocument/hover"] :hover (if stale "docs" " ")))
+      "abc"
+    (let ((server (car vowls--servers)) callbacks)
+      (vowls-eldoc-hover (lambda (text) (push text callbacks)))
+      (when stale (forward-char 1))
+      (vowls-tests--release server "textDocument/hover")
+      (vowls-tests--wait-until (lambda () callbacks) 1)
+      callbacks)))
+
+(cort-deftest vowls/eldoc-compose
+  '((:equal (vowls-tests--eldoc-compose nil)
+            '(eldoc-documentation-compose-eagerly (vowls-eldoc-signature vowls-eldoc-hover)
+              1 ("A hover\nB hover" "f(a, b)")))
+    (:equal (vowls-tests--eldoc-compose #'eldoc-documentation-compose)
+            '(eldoc-documentation-compose (vowls-eldoc-signature vowls-eldoc-hover)
+              1 ("A hover\nB hover" "f(a, b)")))
+    (:equal (vowls-tests--eldoc-empty nil) '(nil))
+    (:equal (vowls-tests--eldoc-empty t) '(nil))))
+
+(defun vowls-tests--tab-xref ()
+  "Return the character column and match face bounds of a location after a tab."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "\tfoo\n"
+    (let* ((server (car vowls--servers))
+           (location (list :uri (vowls-path-to-uri file)
+                           :range '(:start (:line 0 :character 1) :end (:line 0 :character 4))))
+           (xref (car (vowls--xrefs-in-file file (list (cons location server)))))
+           (summary (xref-item-summary xref)))
+      (list (xref-file-location-column (xref-item-location xref))
+            (get-text-property 0 'face summary)
+            (get-text-property 1 'face summary)))))
+
+(defun vowls-tests--references-restart ()
+  "Return whether back-to-back reference searches preserve the latest results."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\nb\n"
+    (let* ((server (car vowls--servers))
+           (convert (symbol-function 'vowls--xrefs-async))
+           (vowls--partial-result-handlers (make-hash-table :test #'equal))
+           requests delayed rendered
+           (vowls-references-functions
+            (list (lambda (xrefs done)
+                    (push (cons done (mapcar (lambda (xref)
+                                               (xref-location-line (xref-item-location xref)))
+                                             xrefs))
+                          rendered)))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vowls--request-all)
+                     (lambda (_feature _method params token)
+                       (pcase-let ((`(,vow ,resolve ,_) (vow-with-resolvers)))
+                         (push (list token resolve (plist-get (funcall params server) :partialResultToken))
+                               requests)
+                         vow)))
+                    ((symbol-function 'vowls--xrefs-async)
+                     (lambda (results name)
+                       (let ((xrefs (funcall convert results name)))
+                         (if (and (= (length requests) 1) rendered)
+                             (pcase-let ((`(,vow ,resolve ,_) (vow-with-resolvers)))
+                               (setq delayed (lambda () (funcall resolve xrefs)))
+                               vow)
+                           xrefs)))))
+            (vowls-find-references)
+            (pcase-let* ((`(,first ,resolve ,partial) (car requests))
+                         (xref-buffer (get-buffer xref-buffer-name))
+                         (locations (vector (vowls-tests--location 0))))
+              (funcall (gethash partial vowls--partial-result-handlers) server locations)
+              (cl-assert (vowls-tests--wait-until (lambda () rendered) 2))
+              (cl-assert (eq (buffer-local-value 'vowls--references-token xref-buffer) first))
+              (funcall resolve (list (cons server locations)))
+              (cl-assert (vowls-tests--wait-until (lambda () delayed) 1))
+              (vowls-find-references)
+              (pcase-let ((`(,second ,latest ,_) (car requests)))
+                (funcall latest (list (cons server (vector (vowls-tests--location 1)))))
+                (cl-assert (vowls-tests--wait-until (lambda () (car-safe (car rendered))) 1))
+                (funcall delayed)
+                (vowls-tests--wait (vow-delay 0))
+                (kill-buffer xref-buffer)
+                (list (vowls-token-cancelled first)
+                      (vowls-token-cancelled second)
+                      (reverse rendered)))))
+        (when-let* ((xref-buffer (get-buffer xref-buffer-name))) (kill-buffer xref-buffer))))))
+
+(cort-deftest vowls/references-restart
+  '((:equal (vowls-tests--tab-xref) '(1 nil xref-match))
+    (:equal (vowls-tests--references-restart) '(t t ((nil 1) (t 2))))))
+
+(defun vowls-tests--eglot-fallback ()
+  "Return the lazy Eglot load count around custom and fallback lookups."
+  (let* ((require-library (symbol-function 'require))
+         (loads 0)
+         (vowls-server-programs '((text-mode . ("custom")))))
+    (cl-letf (((symbol-function 'require)
+               (lambda (feature &rest args)
+                 (when (eq feature 'eglot) (cl-incf loads))
+                 (apply require-library feature args))))
+      (list (vowls--lookup 'text-mode nil) loads
+            (let ((result (vowls--lookup 'rust-mode nil)))
+              (and (featurep 'eglot) (cadr result) (car result)))
+            (>= loads 1)))))
+
+(defun vowls-tests--imenu-cancel ()
+  "Return the imenu index and any unhandled rejections after cancelling a request."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["textDocument/documentSymbol"])) "x\nfred\n"
+    (let* ((server (car vowls--servers))
+           warnings
+           (vow-unhandled-rejection-function (lambda (vow) (push (vow-value vow) warnings)))
+           (first (vowls--imenu-request)))
+      (insert "y")
+      (let ((second (vowls--imenu-request)))
+        (vowls-tests--release server "textDocument/documentSymbol")
+        (cl-assert (vowls-tests--wait-until (lambda () (eq (vow-state second) 'fulfilled)) 1))
+        (list (vow-state first) (mapcar #'car (cdr vowls--imenu-index)) warnings)))))
+
+(cort-deftest vowls/setup
+  '((:equal (vowls-tests--eglot-fallback) '(("text" ("custom")) 0 "rust" t))
+    (:equal (vowls--contacts (lambda () '("zero")) 'project) '(("zero")))
+    (:equal (vowls--contacts (lambda (&optional interactive)
+                               (list (if interactive "interactive" "one"))) 'project) '(("one")))
+    (:equal (vowls--contacts (lambda (&optional _interactive project) (list project)) "two") '(("two")))
+    (:equal (vowls-tests--imenu-cancel) '(fulfilled ("fred") nil))))
 
 ;;; Remote files
 

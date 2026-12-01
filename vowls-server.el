@@ -133,7 +133,7 @@ RequestCancelled, ServerCancelled or ContentModified."
    (status :initform 'starting :accessor vowls-server-status
            :documentation "One of `starting', `ready', `shutdown' and `exited'.")
    (queue :initform nil :accessor vowls-server--queue
-          :documentation "Functions to call once the server is ready, newest first.")
+          :documentation "Callbacks waiting for startup to finish, newest first.")
    (buffers :initform nil :accessor vowls-server-buffers
             :documentation "Buffers whose documents are open in the server.")
    (position-encoding :initform 'utf-16 :accessor vowls-server-position-encoding
@@ -178,11 +178,30 @@ A capability of `:json-false' is nil."
       (setq value (and (listp value) (plist-get value (pop path)))))
     (unless (eq value :json-false) value)))
 
+(defun vowls-server-capable-p (server &rest path)
+  "Return non-nil if SERVER announces the capability at PATH.
+An empty options object counts as present."
+  (let* ((key (car (last path)))
+         (parent (if (cdr path)
+                     (apply #'vowls-server-capable server (butlast path))
+                   (vowls-server-capabilities server)))
+         (entry (and (listp parent) (plist-member parent key))))
+    (and entry (not (eq (cadr entry) :json-false)))))
+
 (defun vowls-server-when-ready (server function)
-  "Call FUNCTION once SERVER is ready, at once if it already is."
-  (if (vowls-server-ready-p server)
-      (funcall function)
-    (push function (vowls-server--queue server))))
+  "Call FUNCTION once SERVER leaves the starting state."
+  (if (eq (vowls-server-status server) 'starting)
+      (push function (vowls-server--queue server))
+    (funcall function)))
+
+(defun vowls--drain-server-queue (server)
+  "Run the queued callbacks of SERVER in the order they were added."
+  (let ((queue (nreverse (vowls-server--queue server))))
+    (setf (vowls-server--queue server) nil)
+    (dolist (function queue)
+      (condition-case err
+          (funcall function)
+        (error (message "[%s] %s" (jsonrpc-name server) (error-message-string err)))))))
 
 (defun vowls--project-root (project)
   "Return the root directory of PROJECT."
@@ -396,34 +415,39 @@ Call `vowls-forget-partial-result-token' when the request is done."
                                            :name (file-local-name root))))
      :success-fn
      (lambda (result)
-       (setf (vowls-server-capabilities server) (plist-get result :capabilities)
-             (vowls-server-info server) (plist-get result :serverInfo)
-             (vowls-server-position-encoding server)
-             (pcase (plist-get (plist-get result :capabilities) :positionEncoding)
-               ("utf-8" 'utf-8) ("utf-32" 'utf-32) (_ 'utf-16))
-             (vowls-server-status server) 'ready)
-       (jsonrpc-notify server :initialized (make-hash-table))
-       (when-let* ((config (vowls--workspace-configuration server)))
-         (jsonrpc-notify server :workspace/didChangeConfiguration (list :settings config)))
-       (let ((queue (reverse (vowls-server--queue server))))
-         (setf (vowls-server--queue server) nil)
-         (mapc #'funcall queue))
-       (run-hook-with-args 'vowls-connect-hook server)
-       (force-mode-line-update t))
+       (when (eq (vowls-server-status server) 'starting)
+         (setf (vowls-server-capabilities server) (plist-get result :capabilities)
+               (vowls-server-info server) (plist-get result :serverInfo)
+               (vowls-server-position-encoding server)
+               (pcase (plist-get (plist-get result :capabilities) :positionEncoding)
+                 ("utf-8" 'utf-8) ("utf-32" 'utf-32) (_ 'utf-16))
+               (vowls-server-status server) 'ready)
+         (jsonrpc-notify server :initialized (make-hash-table))
+         (when-let* ((config (vowls--workspace-configuration server)))
+           (jsonrpc-notify server :workspace/didChangeConfiguration (list :settings config)))
+         (vowls--drain-server-queue server)
+         (run-hook-with-args 'vowls-connect-hook server)
+         (force-mode-line-update t)))
      :error-fn
      (lambda (err)
-       (message "[%s] initialize failed: %s" (jsonrpc-name server) (plist-get err :message)))
+       (when (eq (vowls-server-status server) 'starting)
+         (message "[%s] initialize failed: %s" (jsonrpc-name server) (plist-get err :message))
+         (when (jsonrpc-running-p server)
+           (delete-process (jsonrpc--process server)))
+         (vowls--on-shutdown server)))
      :timeout nil)))
 
 (defun vowls--on-shutdown (server)
   "Forget SERVER, whose process has exited."
-  (setf (vowls-server-status server) 'exited)
-  (maphash (lambda (key value)
-             (when (eq value server)
-               (remhash key vowls--server-table)))
-           vowls--server-table)
-  (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited nil)
-  (force-mode-line-update t))
+  (unless (eq (vowls-server-status server) 'exited)
+    (setf (vowls-server-status server) 'exited)
+    (maphash (lambda (key value)
+               (when (eq value server)
+                 (remhash key vowls--server-table)))
+             vowls--server-table)
+    (vowls--drain-server-queue server)
+    (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited nil)
+    (force-mode-line-update t)))
 
 (defun vowls-server-start (project contact &optional language-id)
   "Return the server for PROJECT and CONTACT, starting it if needed.
@@ -464,6 +488,7 @@ optional plist with `:initializationOptions', `:vowls-features' and
   "Ask SERVER to shut down and exit, without waiting."
   (when (vowls-server-live-p server)
     (setf (vowls-server-status server) 'shutdown)
+    (vowls--drain-server-queue server)
     (jsonrpc-async-request
      server :shutdown :jsonrpc-omit
      :success-fn (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))
@@ -495,53 +520,68 @@ SERVER is ready.  Nothing waits on the main thread."
               (buffer (current-buffer)))
     (if (and token (vowls-token-cancelled token))
         (funcall reject (list 'vowls-cancelled method))
-      (let* ((done nil) (id nil) (cancel nil)
-             (finish (lambda () (setq done t) (vowls-token--remove token cancel)))
-             (send
-              (lambda ()
-                (unless done
-                  (if (not (jsonrpc-running-p server))
-                      (progn (funcall finish)
-                             (funcall reject (list 'vowls-server-exited (vowls-server-name server))))
-                    (with-current-buffer (if (buffer-live-p buffer) buffer (current-buffer))
-                      (run-hook-with-args 'vowls-before-request-functions server))
-                    (setq id
-                          (car (jsonrpc-async-request
-                                server method params
-                                :success-fn (lambda (result)
-                                              (unless done
-                                                (funcall finish)
-                                                (funcall resolve result)))
-                                :error-fn (lambda (err)
-                                            (unless done
-                                              (funcall finish)
-                                              (funcall reject
-                                                       (list 'vowls-server-error
-                                                             (plist-get err :code)
-                                                             (plist-get err :message)))))
-                                :timeout timeout
-                                :timeout-fn (lambda ()
-                                              (unless done
-                                                (funcall finish)
-                                                (ignore-errors
-                                                  (jsonrpc-notify server :$/cancelRequest
-                                                                  (list :id id)))
-                                                (funcall reject (list 'vowls-timeout method))))))))))))
-        (setq cancel (lambda ()
-                       (unless done
-                         (setq done t)
-                         (when (and id (jsonrpc-running-p server))
-                           (ignore-errors (jsonrpc-notify server :$/cancelRequest (list :id id))))
-                         (funcall reject (list 'vowls-cancelled method)))))
-        (vowls-token--add token cancel)
-        (vowls-server-when-ready server send)))
+      (let ((deadline (and timeout (+ (float-time) timeout)))
+            done id cancel send timer)
+        (cl-labels
+            ((finish ()
+               (setq done t)
+               (when timer (cancel-timer timer))
+               (setf (vowls-server--queue server) (delq send (vowls-server--queue server)))
+               (vowls-token--remove token cancel))
+             (fail (reason)
+               (unless done
+                 (finish)
+                 (funcall reject reason)))
+             (cancel-remote ()
+               (when (and id (jsonrpc-running-p server))
+                 (ignore-errors (jsonrpc-notify server :$/cancelRequest (list :id id)))))
+             (expire ()
+               (unless done
+                 (cancel-remote)
+                 (fail (list 'vowls-timeout method)))))
+          (setq send
+                (lambda ()
+                  (unless done
+                    (condition-case err
+                        (if (not (vowls-server-ready-p server))
+                            (fail (list 'vowls-server-exited (vowls-server-name server)))
+                          (when (buffer-live-p buffer)
+                            (with-current-buffer buffer
+                              (run-hook-with-args 'vowls-before-request-functions server)))
+                          (let ((remaining (and deadline (- deadline (float-time)))))
+                            (cond
+                             (done nil)
+                             ((and remaining (<= remaining 0)) (expire))
+                             (t
+                              (when timer (cancel-timer timer) (setq timer nil))
+                              (setq id
+                                    (car (jsonrpc-async-request
+                                          server method params
+                                          :success-fn (lambda (result)
+                                                        (unless done
+                                                          (finish)
+                                                          (funcall resolve result)))
+                                          :error-fn (lambda (err)
+                                                      (fail (list 'vowls-server-error
+                                                                  (plist-get err :code)
+                                                                  (plist-get err :message))))
+                                          :timeout remaining
+                                          :timeout-fn #'expire)))))))
+                      (error (fail err))))))
+          (setq cancel (lambda ()
+                         (unless done
+                           (cancel-remote)
+                           (fail (list 'vowls-cancelled method)))))
+          (when timeout (setq timer (run-at-time timeout nil #'expire)))
+          (vowls-token--add token cancel)
+          (vowls-server-when-ready server send))))
     vow))
 
 (defun vowls-notify (server method params)
   "Send the notification METHOD with PARAMS to SERVER once it is ready."
   (vowls-server-when-ready
    server (lambda ()
-            (when (jsonrpc-running-p server)
+            (when (vowls-server-ready-p server)
               (jsonrpc-notify server method params)))))
 
 (defun vowls-ignore-cancelled (vow &optional function)

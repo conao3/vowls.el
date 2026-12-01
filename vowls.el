@@ -5,7 +5,7 @@
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; Version: 0.1.1
 ;; Keywords: tools languages
-;; Package-Requires: ((emacs "31.1") (vow "0.1.0"))
+;; Package-Requires: ((emacs "31.1") (vow "0.1.1"))
 ;; URL: https://github.com/conao3/vowls.el
 
 ;; This program is free software: you can redistribute it and/or modify
@@ -101,9 +101,10 @@ Return t when KEY matches without giving a language id, nil otherwise."
 (defun vowls--contacts (value project)
   "Return the list of contacts of the server program VALUE for PROJECT."
   (let ((value (if (functionp value)
-                   (if (= (car (func-arity value)) 0)
-                       (funcall value)
-                     (funcall value nil project))
+                   (pcase (cdr (func-arity value))
+                       (0 (funcall value))
+                       (1 (funcall value nil))
+                       (_ (funcall value nil project)))
                  value)))
     (cond ((null value) nil)
           ((stringp (car-safe value)) (list value))
@@ -117,13 +118,14 @@ Return t when KEY matches without giving a language id, nil otherwise."
 
 (defun vowls--lookup (mode project)
   "Return (LANGUAGE-ID . CONTACTS) of the servers for MODE in PROJECT."
-  (cl-loop for programs in (list vowls-server-programs
-                                 (and (boundp 'eglot-server-programs) eglot-server-programs))
-           thereis (cl-loop for (key . value) in programs
-                            for id = (vowls--mode-matches key mode)
-                            when id
-                            return (cons (if (stringp id) id (vowls--language-id mode))
-                                         (vowls--contacts value project)))))
+  (cl-flet ((lookup (programs)
+              (cl-loop for (key . value) in programs
+                       for id = (vowls--mode-matches key mode)
+                       when id
+                       return (cons (if (stringp id) id (vowls--language-id mode))
+                                    (vowls--contacts value project)))))
+    (or (lookup vowls-server-programs)
+        (progn (require 'eglot) (lookup eglot-server-programs)))))
 
 
 ;;; The minor mode
@@ -183,9 +185,13 @@ Return t when KEY matches without giving a language id, nil otherwise."
     (when vowls-mode (vowls-mode -1))
     (when vowls-autoshutdown
       (dolist (server servers)
-        (unless (cl-some #'buffer-live-p
-                         (delq (current-buffer) (vowls-server-buffers server)))
-          (run-at-time 0 nil #'vowls-server-shutdown server))))))
+        (run-at-time
+         0 nil
+         (lambda ()
+           (unless (cl-some (lambda (buffer)
+                              (memq server (buffer-local-value 'vowls--servers buffer)))
+                            (buffer-list))
+             (vowls-server-shutdown server))))))))
 
 ;;;###autoload
 (defun vowls-ensure ()

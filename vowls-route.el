@@ -62,7 +62,7 @@ A capability of t means every server may provide the feature.")
     (and (vowls-server-live-p server)
          (or (null allowed) (memq feature allowed))
          (or (eq capability t)
-             (vowls-server-capable server capability)))))
+             (vowls-server-capable-p server capability)))))
 
 (defun vowls-servers-for (feature)
   "Return the servers of the current buffer that are asked for FEATURE.

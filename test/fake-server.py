@@ -7,7 +7,13 @@ CONFIG is a JSON object:
   name              name used in the answers (default "fake")
   encoding          positionEncoding to choose: "utf-8", "utf-16" or "utf-32"
   delays            {method: seconds} to wait before answering
+  hold              methods to hold until the fake/release notification
+  initialize_error  true to respond to initialize with an error
   completion        list of completion items
+  completion_shape  "array" for CompletionItem[], "null" for no result
+  completion_provider  capability override, e.g. {} or false
+  resolve_edits     additional text edits returned by completionItem/resolve
+  hover             text of the hover response, including an empty string
   incomplete        true to mark completion answers incomplete
   references        list of locations
   formatting        list of text edits
@@ -19,7 +25,8 @@ CONFIG is a JSON object:
 Besides LSP, it answers these requests:
 
   fake/text       the text of a document as the server sees it ({"uri": ...})
-  fake/log        the methods received, with the ids of cancelled requests
+  fake/log        the methods, opened documents, and ids of cancelled requests
+  fake/release    release pending and future requests for {"method": ...}
 """
 
 import json
@@ -30,6 +37,8 @@ CONFIG = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
 LOCK = threading.Lock()
 DOCS = {}
 LOG = []
+OPENED = []
+HELD = {method: [] for method in CONFIG.get("hold", [])}
 CANCELLED = set()
 FAILED_ONCE = set()
 ENCODING = CONFIG.get("encoding", "utf-16")
@@ -93,7 +102,8 @@ def capabilities():
     return {
         "positionEncoding": ENCODING,
         "textDocumentSync": {"openClose": True, "change": 2, "save": {"includeText": False}},
-        "completionProvider": {"triggerCharacters": ["."], "resolveProvider": True},
+        "completionProvider": CONFIG.get("completion_provider",
+                                         {"triggerCharacters": ["."], "resolveProvider": True}),
         "referencesProvider": True,
         "definitionProvider": True,
         "hoverProvider": True,
@@ -128,10 +138,17 @@ def answer(message):
     if method == "shutdown":
         return None
     if method == "textDocument/completion":
-        return {"isIncomplete": bool(CONFIG.get("incomplete")), "items": CONFIG.get("completion", [])}
+        items = CONFIG.get("completion", [])
+        if CONFIG.get("completion_shape") == "array":
+            return items
+        if CONFIG.get("completion_shape") == "null":
+            return None
+        return {"isIncomplete": bool(CONFIG.get("incomplete")), "items": items}
     if method == "completionItem/resolve":
         item = dict(params)
         item["documentation"] = "doc of " + item["label"]
+        if "resolve_edits" in CONFIG:
+            item["additionalTextEdits"] = CONFIG["resolve_edits"]
         return item
     if method == "textDocument/references":
         token = params.get("partialResultToken")
@@ -144,7 +161,7 @@ def answer(message):
     if method == "textDocument/definition":
         return CONFIG.get("references", [])[:1]
     if method == "textDocument/hover":
-        return {"contents": {"kind": "plaintext", "value": CONFIG.get("name", "fake") + " hover"}}
+        return {"contents": {"kind": "plaintext", "value": CONFIG.get("hover", CONFIG.get("name", "fake") + " hover")}}
     if method == "textDocument/formatting":
         return CONFIG.get("formatting", [])
     if method == "textDocument/signatureHelp":
@@ -176,7 +193,7 @@ def answer(message):
     if method == "fake/text":
         return DOCS.get(params["uri"])
     if method == "fake/log":
-        return {"methods": [m for m in LOG], "cancelled": sorted(CANCELLED)}
+        return {"methods": list(LOG), "opened": list(OPENED), "cancelled": sorted(CANCELLED)}
     raise KeyError(method)
 
 
@@ -185,6 +202,10 @@ def respond(message, delay):
         if message["id"] in CANCELLED:
             send({"jsonrpc": "2.0", "id": message["id"],
                   "error": {"code": -32800, "message": "cancelled"}})
+            return
+        if message["method"] == "initialize" and CONFIG.get("initialize_error"):
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32603, "message": "initialization failed"}})
             return
         if message["method"] in CONFIG.get("content_modified", []) and message["method"] not in FAILED_ONCE:
             FAILED_ONCE.add(message["method"])
@@ -224,7 +245,13 @@ def main():
         LOG.append(method)
         params = message.get("params") or {}
         if "id" in message:
-            respond(message, CONFIG.get("delays", {}).get(method, 0))
+            if method in HELD:
+                HELD[method].append(message)
+            else:
+                respond(message, CONFIG.get("delays", {}).get(method, 0))
+        elif method == "fake/release":
+            for request in HELD.pop(params["method"], []):
+                respond(request, 0)
         elif method == "exit":
             return
         elif method == "initialized" and CONFIG.get("watch"):
@@ -236,6 +263,7 @@ def main():
         elif method == "textDocument/didOpen":
             doc = params["textDocument"]
             DOCS[doc["uri"]] = doc["text"]
+            OPENED.append(doc)
             publish(doc["uri"])
         elif method == "textDocument/didChange":
             uri = params["textDocument"]["uri"]

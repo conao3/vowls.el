@@ -66,6 +66,9 @@ typing is requested again."
 
 (defvar-local vowls--save-format-token nil)
 
+(defvar-local vowls--save-format-needed nil
+  "Non-nil when the save in progress needs a formatting request.")
+
 (defvar-local vowls--resaving nil
   "Non-nil while the buffer is saved again after a late formatting.")
 
@@ -193,32 +196,36 @@ The edits are applied when they arrive; typing goes on meanwhile."
 
 (defun vowls--before-save ()
   "Apply the formatting computed for this version before saving."
+  (setq vowls--save-format-needed nil)
   (when (and vowls-format-on-save (not vowls--resaving))
     (let ((answer vowls--save-format))
       (setq vowls--save-format nil)
       (if (and answer (= (car answer) vowls--version))
           (when-let* ((server (vowls-server-for :formatting)))
             (vowls-apply-text-edits (cdr answer) server (car answer)))
-        ;; Format after saving, and save again when the edits arrive.
-        (let ((buffer (current-buffer)))
-          (run-at-time 0 nil #'vowls--format-after-save buffer))))))
+        (setq vowls--save-format-needed t)))))
 
-(defun vowls--format-after-save (buffer)
-  "Format BUFFER after it was saved, and save it again if configured."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (when-let* ((server (vowls-server-for :formatting)))
+(defun vowls--format-after-save ()
+  "Format the saved buffer and save again if it still has the saved text."
+  (when vowls--save-format-needed
+    (setq vowls--save-format-needed nil)
+    (when-let* ((file buffer-file-name)
+                (server (vowls-server-for :formatting)))
+      (let ((buffer (current-buffer))
+            (tick (unless (buffer-modified-p) (buffer-chars-modified-tick))))
         (vowls-ignore-cancelled
          (vow-then (vowls--request-format server)
                    (lambda (answer)
                      (when (buffer-live-p buffer)
                        (with-current-buffer buffer
-                         (when (and (vowls-apply-text-edits (cdr answer) server (car answer))
-                                    (not (seq-empty-p (cdr answer)))
-                                    vowls-format-on-save-resave
-                                    (buffer-modified-p))
-                           (let ((vowls--resaving t))
-                             (save-buffer))))))))))))
+                         (when (equal buffer-file-name file)
+                           (let ((unchanged (eql (buffer-chars-modified-tick) tick)))
+                             (when (and (vowls-apply-text-edits (cdr answer) server (car answer))
+                                        unchanged
+                                        vowls-format-on-save-resave
+                                        (buffer-modified-p))
+                               (let ((vowls--resaving t))
+                                 (save-buffer))))))))))))))
 
 
 ;;; On-type formatting
@@ -265,37 +272,70 @@ The edits are applied when they arrive; typing goes on meanwhile."
 
 ;;; Workspace edits
 
-(defun vowls--with-file-buffer (file function)
-  "Call FUNCTION in the buffer of FILE, visiting it if needed."
-  (with-current-buffer (or (vowls--file-buffer file) (find-file-noselect file))
-    (funcall function)))
+(defun vowls--workspace-edit-regions (edit server versions)
+  "Return the mapped regions of EDIT from SERVER by buffer.
+VERSIONS holds the versions at request time for unversioned edits."
+  (let (changes buffers)
+    (dolist (change (append (plist-get edit :documentChanges) nil))
+      (let ((doc (plist-get change :textDocument)))
+        (unless doc (error "Unsupported workspace resource operation"))
+        (push (list (plist-get doc :uri) (plist-get doc :version)
+                    (plist-get change :edits))
+              changes)))
+    (cl-loop for (key value) on (plist-get edit :changes) by #'cddr
+             do (push (list (substring (symbol-name key) 1) nil value) changes))
+    (pcase-dolist (`(,uri ,version ,edits) (nreverse changes))
+      (let* ((file (vowls-uri-to-path uri server))
+             (open (vowls--file-buffer file)))
+        (when (and (integerp version)
+                   (not (and open (= version (buffer-local-value 'vowls--version open)))))
+          (error "The document version changed for %s" file))
+        (unless (seq-empty-p edits)
+          (with-current-buffer (or open (find-file-noselect file))
+            (let* ((base (if (integerp version)
+                             version
+                           (or (alist-get file versions nil nil #'equal) vowls--version)))
+                   (regions (vowls-edit-regions-at-version edits server base)))
+              (unless regions (error "The text changed in %s" file))
+              (let ((entry (assq (current-buffer) buffers)))
+                (if entry
+                    (nconc entry regions)
+                  (push (cl-list* (current-buffer) (buffer-chars-modified-tick) regions) buffers))))))))
+    (pcase-dolist (`(,buffer ,tick . ,regions) buffers)
+      (with-current-buffer buffer
+        (unless (= tick (buffer-chars-modified-tick))
+          (error "The text changed in %s" buffer-file-name))
+        (save-restriction
+          (widen)
+          (let ((previous-end (point-min)))
+            (pcase-dolist (`(,beg ,end ,text) (sort (copy-sequence regions) :key #'car))
+              (unless (and (<= previous-end beg end (point-max)) (stringp text))
+                (error "Invalid or overlapping edits in %s" buffer-file-name))
+              (setq previous-end end))))))
+    buffers))
 
 (defun vowls-apply-workspace-edit (edit server versions)
   "Apply the LSP WorkspaceEdit EDIT from SERVER.
 VERSIONS is an alist of (FILE . VERSION) of the documents when the
-request was sent; a document changed since then is not edited.
-Return non-nil when every edit was applied."
-  (let ((changes nil) (ok t))
-    (dolist (change (append (plist-get edit :documentChanges) nil))
-      (when-let* ((doc (plist-get change :textDocument)))
-        (push (cons (vowls-uri-to-path (plist-get doc :uri) server)
-                    (plist-get change :edits))
-              changes)))
-    (cl-loop for (key value) on (plist-get edit :changes) by #'cddr
-             do (push (cons (vowls-uri-to-path (substring (symbol-name key) 1) server) value)
-                      changes))
-    (dolist (change (nreverse changes))
-      (vowls--with-file-buffer
-       (car change)
-       (lambda ()
-         (let ((version (alist-get (car change) versions nil nil #'equal)))
-           (unless (and vowls--servers
-                        (vowls-apply-text-edits (cdr change) server (or version vowls--version)))
-             (unless vowls--servers
-               (vowls-apply-regions (vowls-edit-regions-at-version (cdr change) server 0)))
-             (when vowls--servers (setq ok nil)))))))
-    (unless ok (message "[vowls] The text changed; some edits were not applied"))
-    ok))
+request was sent.  Return non-nil if all edits were applied."
+  (condition-case err
+      (let* ((buffers (vowls--workspace-edit-regions edit server versions))
+             (group (cl-loop for (buffer . _) in buffers
+                             nconc (prepare-change-group buffer)))
+             (applied nil))
+        (unwind-protect
+            (progn
+              (activate-change-group group)
+              (pcase-dolist (`(,buffer ,_ . ,regions) buffers)
+                (with-current-buffer buffer
+                  (vowls-apply-regions regions)
+                  (vowls--propertize-after-edits (apply #'min (mapcar #'car regions)))))
+              (setq applied t))
+          (if applied
+              (accept-change-group group)
+            (cancel-change-group group)))
+        t)
+    (error (message "[vowls] Workspace edit failed: %s" (error-message-string err)) nil)))
 
 (defun vowls--workspace-versions ()
   "Return an alist of (FILE . VERSION) of every buffer with servers."
@@ -307,8 +347,7 @@ Return non-nil when every edit was applied."
 
 (defun vowls--handle-apply-edit (server params)
   "Apply the workspace edit SERVER asked for in PARAMS."
-  (list :applied (if (vowls-apply-workspace-edit (plist-get params :edit) server
-                                                 (vowls--workspace-versions))
+  (list :applied (if (vowls-apply-workspace-edit (plist-get params :edit) server nil)
                      t :json-false)))
 
 (add-to-list 'vowls-server-request-handlers
@@ -350,14 +389,15 @@ Return non-nil when every edit was applied."
 (defun vowls--run-code-action (server action versions)
   "Run the code ACTION from SERVER, resolving it first if needed."
   (let ((resolve (if (and (not (plist-get action :edit)) (plist-get action :data)
-                          (vowls-server-capable server :codeActionProvider :resolveProvider))
+                          (vowls-server-capable-p server :codeActionProvider :resolveProvider))
                      (vowls-request server :codeAction/resolve action)
                    (vow-resolved action))))
     (vowls-ignore-cancelled
      (vow-then resolve
                (lambda (action)
                  (when-let* ((edit (plist-get action :edit)))
-                   (vowls-apply-workspace-edit edit server versions))
+                   (unless (vowls-apply-workspace-edit edit server versions)
+                     (setq action nil)))
                  (when-let* ((command (plist-get action :command)))
                    (if (stringp command)
                        (vowls-request server :workspace/executeCommand
@@ -400,12 +440,14 @@ The question is asked only if point has not moved meanwhile."
 (defun vowls--edit-setup ()
   "Set up formatting on save and on-type formatting in the current buffer."
   (add-hook 'before-save-hook #'vowls--before-save nil t)
+  (add-hook 'after-save-hook #'vowls--format-after-save 10 t)
   (add-hook 'vowls-document-change-functions #'vowls--schedule-save-format nil t)
   (add-hook 'post-self-insert-hook #'vowls--on-type-format nil t))
 
 (defun vowls--edit-teardown ()
   "Remove the formatting hooks of the current buffer."
   (remove-hook 'before-save-hook #'vowls--before-save t)
+  (remove-hook 'after-save-hook #'vowls--format-after-save t)
   (remove-hook 'vowls-document-change-functions #'vowls--schedule-save-format t)
   (remove-hook 'post-self-insert-hook #'vowls--on-type-format t)
   (vowls-token-cancel vowls--format-token)

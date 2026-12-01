@@ -85,7 +85,7 @@ LINES is the list of (LINE . TEXT) read from a remote FILE."
                           (line (plist-get start :line))
                           (beg (vowls-lsp-to-pos start server))
                           (end (vowls-lsp-to-pos (plist-get range :end) server))
-                          (column (save-excursion (goto-char beg) (current-column)))
+                          (column (save-excursion (goto-char beg) (- beg (line-beginning-position))))
                           (summary (vowls--line-text line))
                           (len (max 0 (min (- end beg) (- (length summary) column)))))
                      (when (> len 0)
@@ -170,36 +170,39 @@ The vow is fulfilled with a list of (SERVER . RESULT) of the servers
 that answered.  A request the server dropped because the document
 changed is sent again.  TOKEN cancels the requests."
   (let ((buffer (current-buffer))
-        (marker (point-marker)))
+        (marker (point-marker))
+        (servers (vowls-servers-for feature)))
     (vow-then
      (vow-all-settled
       (mapcar (lambda (server)
                 (vowls--request-retrying server method
                                          (lambda ()
+                                           (unless (buffer-live-p buffer)
+                                             (signal 'vowls-cancelled (list method)))
                                            (with-current-buffer buffer
                                              (save-excursion
                                                (goto-char marker)
                                                (funcall params-function server))))
                                          token))
-              (vowls-servers-for feature)))
+              servers))
      (lambda (settled)
        (set-marker marker nil)
-       (let ((servers (vowls-servers-for feature)) (answers nil))
-         (cl-loop for s in settled for server in servers
-                  when (eq (plist-get s :status) 'fulfilled)
-                  do (push (cons server (plist-get s :value)) answers))
-         (nreverse answers))))))
+       (cl-loop for s in settled for server in servers
+                when (eq (plist-get s :status) 'fulfilled)
+                collect (cons server (plist-get s :value)))))))
 
 (defun vowls--request-retrying (server method params-function token)
   "Send METHOD to SERVER and send it again when the document changed under it.
 PARAMS-FUNCTION returns the params of each attempt."
-  (vow-catch (vowls-request server method (funcall params-function) :token token)
-             (lambda (reason)
-               (if (and (eq (car-safe reason) 'vowls-server-error)
-                        (eql (nth 1 reason) vowls--content-modified)
-                        (not (and token (vowls-token-cancelled token))))
-                   (vowls--request-retrying server method params-function token)
-                 (vow-rejected reason)))))
+  (condition-case err
+      (vow-catch (vowls-request server method (funcall params-function) :token token)
+                 (lambda (reason)
+                   (if (and (eq (car-safe reason) 'vowls-server-error)
+                            (eql (nth 1 reason) vowls--content-modified)
+                            (not (and token (vowls-token-cancelled token))))
+                       (vowls--request-retrying server method params-function token)
+                     (vow-rejected reason))))
+    (error (vow-rejected err))))
 
 
 ;;; Xref backend
@@ -216,12 +219,10 @@ PARAMS-FUNCTION returns the params of each attempt."
 (defun vowls--wait (vow seconds)
   "Return the value of VOW within SECONDS while no input arrives, or `timeout'.
 Return `input' when input arrived first."
-  (let ((result
-         (while-no-input
-           (condition-case nil
-               (vow-wait vow seconds)
-             (vow-timeout 'timeout)))))
-    (if (eq result t) 'input result)))
+  (condition-case nil
+      (vow-wait-while-no-input vow seconds)
+    (vow-timeout 'timeout)
+    (vow-interrupted 'input)))
 
 (defun vowls--xref-at (identifier feature method)
   "Return the xrefs of IDENTIFIER for FEATURE with METHOD, waiting a little."
@@ -309,14 +310,25 @@ Return `input' when input arrived first."
   "Cancel the request of the references list being killed."
   (vowls-token-cancel vowls--references-token))
 
-(defun vowls--show-references (xrefs done)
-  "Show XREFS in the references list; DONE is non-nil when all servers answered."
+(defvar vowls--references-generation 0
+  "Number of reference searches started.")
+
+(defun vowls--track-references (buffer token)
+  "Cancel the reference search TOKEN when BUFFER is killed."
+  (with-current-buffer buffer
+    (setq vowls--references-token token)
+    (add-hook 'kill-buffer-hook #'vowls--references-buffer-killed nil t)))
+
+(defun vowls--show-references (xrefs done token)
+  "Show XREFS from TOKEN; DONE is non-nil when all servers answered."
   (let ((fetcher (lambda () xrefs)))
     (if vowls-references-select
         (xref-show-xrefs fetcher nil)
       (save-selected-window
         (funcall xref-show-xrefs-function fetcher
                  `((window . ,(selected-window)) (display-action) (auto-jump)))))
+    (when-let* ((buffer (get-buffer xref-buffer-name)))
+      (vowls--track-references buffer token))
     (run-hook-with-args 'vowls-references-functions xrefs done)))
 
 (defun vowls--references-placeholder (name token)
@@ -328,9 +340,8 @@ Killing the list buffer cancels TOKEN."
         (erase-buffer)
         (xref--xref-buffer-mode)
         (insert (propertize (format "Searching the references of %s...\n" name)
-                            'face 'shadow)))
-      (setq vowls--references-token token)
-      (add-hook 'kill-buffer-hook #'vowls--references-buffer-killed nil t))
+                            'face 'shadow))))
+    (vowls--track-references buffer token)
     (if vowls-references-select
         (pop-to-buffer buffer)
       (display-buffer buffer))))
@@ -343,50 +354,60 @@ results add them to the list as they come."
   (interactive)
   (unless (vowls-servers-for :references)
     (user-error "[vowls] No server finds references here"))
+  (when-let* ((buffer (get-buffer xref-buffer-name)))
+    (vowls-token-cancel (buffer-local-value 'vowls--references-token buffer)))
   (let* ((name (or (thing-at-point 'symbol t) ""))
          (token (vowls-token-create))
-         (partial nil)
-         (render-timer nil)
-         (partial-token
-          (vowls-partial-result-token
-           (lambda (server value)
-             (push (cons server value) partial)
-             (unless (or render-timer (vowls-token-cancelled token))
-               (setq render-timer
-                     (run-at-time
-                      0.3 nil
-                      (lambda ()
-                        (setq render-timer nil)
-                        (unless (vowls-token-cancelled token)
-                          (vowls-ignore-cancelled
-                           (vow-then (vowls--xrefs-async (reverse partial) name)
-                                     (lambda (xrefs)
-                                       (unless (vowls-token-cancelled token)
-                                         (vowls--show-references xrefs nil)))))))))))))
-         (vow (vowls--request-all
-               :references :textDocument/references
-               (lambda (server)
-                 (append (vowls-position-params server)
-                         (list :context '(:includeDeclaration t)
-                               :partialResultToken partial-token)))
-               token)))
-    (vowls--references-placeholder name token)
-    (vowls-ignore-cancelled
-     (vow-finally
-      (vow-then (vow-then vow (lambda (results)
-                                (vowls--xrefs-async (append (reverse partial) results) name)))
-                (lambda (xrefs)
-                  (when render-timer (cancel-timer render-timer))
-                  (unless (vowls-token-cancelled token)
-                    (if xrefs
-                        (vowls--show-references xrefs t)
-                      (when-let* ((buffer (get-buffer xref-buffer-name)))
-                        (with-current-buffer buffer
-                          (let ((inhibit-read-only t))
-                            (erase-buffer)
-                            (insert (format "No references of %s\n" name)))))
-                      (run-hook-with-args 'vowls-references-functions nil t)))))
-      (lambda () (vowls-forget-partial-result-token partial-token))))))
+         (generation (cl-incf vowls--references-generation))
+         partial render-timer finished)
+    (cl-labels ((current-p ()
+                  (and (= generation vowls--references-generation)
+                       (not (vowls-token-cancelled token))))
+                (render-partial ()
+                  (setq render-timer nil)
+                  (when (and (current-p) (not finished))
+                    (vowls-ignore-cancelled
+                     (vow-then (vowls--xrefs-async (reverse partial) name)
+                               (lambda (xrefs)
+                                 (when (and (current-p) (not finished))
+                                   (vowls--show-references xrefs nil token))))))))
+      (let* ((partial-token
+              (vowls-partial-result-token
+               (lambda (server value)
+                 (when (and (current-p) (not finished))
+                   (push (cons server value) partial)
+                   (unless render-timer
+                     (setq render-timer (run-at-time 0.3 nil #'render-partial)))))))
+             (vow (vowls--request-all
+                   :references :textDocument/references
+                   (lambda (server)
+                     (append (vowls-position-params server)
+                             (list :context '(:includeDeclaration t)
+                                   :partialResultToken partial-token)))
+                   token)))
+        (vowls--references-placeholder name token)
+        (vowls-ignore-cancelled
+         (vow-finally
+          (vow-then
+           (vow-then vow
+                     (lambda (results)
+                       (setq finished t)
+                       (when (current-p)
+                         (vowls--xrefs-async (append (reverse partial) results) name))))
+           (lambda (xrefs)
+             (when (current-p)
+               (if xrefs
+                   (vowls--show-references xrefs t token)
+                 (when-let* ((buffer (get-buffer xref-buffer-name)))
+                   (with-current-buffer buffer
+                     (let ((inhibit-read-only t))
+                       (erase-buffer)
+                       (insert (format "No references of %s\n" name)))))
+                 (run-hook-with-args 'vowls-references-functions nil t)))))
+          (lambda ()
+            (when render-timer (cancel-timer render-timer))
+            (vowls-forget-partial-result-token partial-token))))))))
+
 
 
 ;;; Workspace symbols

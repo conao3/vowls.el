@@ -136,20 +136,35 @@ PARAMS-FUNCTION takes a server and returns the params.  RENDER takes
 an answer and returns a string or nil."
   (let ((servers (cl-remove-if-not #'vowls-server-ready-p (vowls-servers-for feature)))
         (buffer (current-buffer))
-        (point (point)))
+        (point (point))
+        (version vowls--version))
     (when servers
       (let ((token (vowls-token-create)))
         (push token vowls--eldoc-tokens)
-        (dolist (server servers)
-          (vowls-ignore-cancelled
-           (vow-then (vowls-request server method (funcall params-function server) :token token)
-                     (lambda (answer)
-                       (when (and (buffer-live-p buffer)
-                                  (with-current-buffer buffer (= (point) point)))
-                         (when-let* ((text (and answer (funcall render answer))))
-                           (unless (string-empty-p (string-trim text))
-                             (funcall callback (string-trim text)))))))
-           #'ignore))
+        (vowls-ignore-cancelled
+         (vow-then
+          (vow-all-settled
+           (mapcar (lambda (server)
+                     (vow-then (vowls-request server method (funcall params-function server)
+                                              :token token)
+                               (lambda (answer)
+                                 (when-let* ((text (and answer (funcall render answer))))
+                                   (unless (string-empty-p (string-trim text))
+                                     (string-trim text))))))
+                   servers))
+          (lambda (settled)
+            (if (not (buffer-live-p buffer))
+                (funcall callback nil)
+              (with-current-buffer buffer
+                (setq vowls--eldoc-tokens (delq token vowls--eldoc-tokens))
+                (let ((texts (when (and (= (point) point) (= vowls--version version)
+                                        (not (vowls-token-cancelled token)))
+                               (cl-loop for result in settled
+                                        when (and (eq (plist-get result :status) 'fulfilled)
+                                                  (plist-get result :value))
+                                        collect (plist-get result :value)))))
+                  (funcall callback (and texts (string-join (seq-uniq texts #'equal-including-properties)
+                                                           "\n")))))))))
         t))))
 
 (defun vowls-eldoc-hover (callback &rest _)
@@ -301,7 +316,7 @@ Painting starts at the first token of the line of BEG."
            (old vowls--semantic)
            (delta (and (eq (plist-get old :server) server)
                        (plist-get old :result-id)
-                       (vowls-server-capable server :semanticTokensProvider :full :delta)))
+                       (vowls-server-capable-p server :semanticTokensProvider :full :delta)))
            (token (vowls-token-create)))
       (vowls-token-cancel (plist-get old :token))
       (setq vowls--semantic (plist-put vowls--semantic :token token))
@@ -467,13 +482,14 @@ server finished indexing."
     (let ((buffer (current-buffer)) (version vowls--version) (token (vowls-token-create)))
       (vowls-token-cancel vowls--imenu-token)
       (setq vowls--imenu-token token)
-      (vow-then (vowls-request server :textDocument/documentSymbol
-                               (list :textDocument (vowls-text-document)) :token token)
-                (lambda (symbols)
-                  (when (buffer-live-p buffer)
-                    (with-current-buffer buffer
-                      (setq vowls--imenu-index
-                            (cons version (vowls--imenu-from-symbols symbols server))))))))))
+      (vowls-ignore-cancelled
+       (vow-then (vowls-request server :textDocument/documentSymbol
+                                (list :textDocument (vowls-text-document)) :token token)
+                 (lambda (symbols)
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (setq vowls--imenu-index
+                             (cons version (vowls--imenu-from-symbols symbols server)))))))))))
 
 (defun vowls-imenu-create-index ()
   "Return the latest document symbols, and fetch newer ones in the background.
@@ -481,8 +497,9 @@ When none were fetched yet, wait for them while no input arrives."
   (let ((vow (unless (eql (car vowls--imenu-index) vowls--version)
                (vowls--imenu-request))))
     (when (and vow (null vowls--imenu-index))
-      (while-no-input
-        (condition-case nil (vow-wait vow 1.0) (error nil))))
+      (condition-case nil
+          (vow-wait-while-no-input vow 1.0)
+        ((vow-interrupted vow-timeout) nil)))
     (cdr vowls--imenu-index)))
 
 
@@ -611,8 +628,10 @@ Directories are added a few at a time from timers."
 
 (defun vowls--display-setup ()
   "Set up eldoc, semantic tokens, inlay hints and imenu in the current buffer."
-  (add-hook 'eldoc-documentation-functions #'vowls-eldoc-signature nil t)
+  (when (eq eldoc-documentation-strategy #'eldoc-documentation-default)
+    (setq-local eldoc-documentation-strategy #'eldoc-documentation-compose-eagerly))
   (add-hook 'eldoc-documentation-functions #'vowls-eldoc-hover nil t)
+  (add-hook 'eldoc-documentation-functions #'vowls-eldoc-signature nil t)
   (add-hook 'pre-command-hook #'vowls--eldoc-cancel nil t)
   (eldoc-mode 1)
   (font-lock-add-keywords nil '((vowls--semantic-font-lock)) 'append)

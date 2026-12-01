@@ -50,9 +50,9 @@ Changes are also sent before every request."
 
 (defvar-local vowls--pending-changes nil
   "Changes not sent yet, newest first.
-Each element is (START-LINE START-PREFIX END-LINE END-PREFIX TEXT), where
-the prefixes are the text of the line before the position, or the
-symbol `full' when the whole document must be sent.")
+Each element is (VERSION START-LINE START-PREFIX END-LINE END-PREFIX TEXT).
+The prefixes are the text of the lines before the positions.  A start
+prefix of `full' means the whole document must be sent.")
 
 (defvar-local vowls--before-change nil
   "(BEG END START-LINE START-PREFIX END-LINE END-PREFIX) of the change in progress.")
@@ -72,6 +72,11 @@ VERSION replaced OLD-LENGTH characters at BEG with NEW-LENGTH ones.")
 
 (defvar-local vowls--opened nil
   "Servers the document of the current buffer was opened in.")
+
+(defvar-local vowls--server-versions nil
+  "Alist of (SERVER . VERSION) of the latest text sent to each server.")
+
+(defvar vowls-mode)
 
 (defvar vowls-document-change-functions nil
   "Abnormal hook called in the buffer with (BEG END OLD-LEN) after a change.")
@@ -235,27 +240,32 @@ END leaves the region before it."
     (vowls-server-when-ready
      server
      (lambda ()
-       (when (and (buffer-live-p buffer) (jsonrpc-running-p server))
+       (when (and (buffer-live-p buffer)
+                  (buffer-local-value 'vowls-mode buffer)
+                  (memq server (buffer-local-value 'vowls--servers buffer))
+                  (vowls-server-ready-p server))
          (with-current-buffer buffer
            (unless (memq server vowls--opened)
-             (push server vowls--opened)
-             (cl-pushnew buffer (vowls-server-buffers server))
-             (jsonrpc-notify
-              server :textDocument/didOpen
-              (list :textDocument
-                    (list :uri (plist-get (vowls-text-document) :uri)
-                          :languageId (or (vowls-server-language-id server) vowls--language-id "")
-                          :version vowls--version
-                          :text (save-restriction
-                                  (widen)
-                                  (buffer-substring-no-properties (point-min) (point-max)))))))
+             (let ((version vowls--version))
+               (jsonrpc-notify
+                server :textDocument/didOpen
+                (list :textDocument
+                      (list :uri (plist-get (vowls-text-document) :uri)
+                            :languageId (or vowls--language-id (vowls-server-language-id server) "")
+                            :version version
+                            :text (save-restriction
+                                    (widen)
+                                    (buffer-substring-no-properties (point-min) (point-max))))))
+               (push server vowls--opened)
+               (cl-pushnew buffer (vowls-server-buffers server))
+               (setf (alist-get server vowls--server-versions) version)))
            ;; What depends on the server's view of the document, such as
            ;; semantic tokens, can be asked for now.
            (run-hooks 'vowls-document-send-functions)))))))
 
 (defun vowls--change-event (change server)
   "Return the TextDocumentContentChangeEvent of CHANGE for SERVER."
-  (pcase-let ((`(,sline ,sprefix ,eline ,eprefix ,text) change)
+  (pcase-let ((`(,_ ,sline ,sprefix ,eline ,eprefix ,text) change)
               (encoding (vowls-server-position-encoding server)))
     (list :range (list :start (list :line sline :character (vowls--units sprefix encoding))
                        :end (list :line eline :character (vowls--units eprefix encoding)))
@@ -267,26 +277,30 @@ END leaves the region before it."
     (cancel-timer vowls--send-timer)
     (setq vowls--send-timer nil))
   (when vowls--pending-changes
-    (let ((changes (reverse vowls--pending-changes))
-          (doc (list :uri (plist-get (vowls-text-document) :uri) :version vowls--version))
-          full-text)
+    (let* ((changes (reverse vowls--pending-changes))
+           (version vowls--version)
+           (doc (list :uri (plist-get (vowls-text-document) :uri) :version version))
+           full-text)
       (setq vowls--pending-changes nil)
       (dolist (server vowls--opened)
         (when (jsonrpc-running-p server)
-          (let ((kind (vowls--server-sync-kind server)))
-            (unless (= kind 0)
+          (let* ((kind (vowls--server-sync-kind server))
+                 (sent (alist-get server vowls--server-versions))
+                 (newer (seq-drop-while (lambda (change) (<= (car change) sent)) changes)))
+            (when (and newer (/= kind 0))
               (jsonrpc-notify
                server :textDocument/didChange
                (list :textDocument doc
                      :contentChanges
-                     (if (or (= kind 1) (cl-some (lambda (c) (eq (cadr c) 'full)) changes))
+                     (if (or (= kind 1) (cl-some (lambda (c) (eq (nth 2 c) 'full)) newer))
                          (vector (list :text (or full-text
                                                  (setq full-text
                                                        (save-restriction
                                                          (widen)
                                                          (buffer-substring-no-properties
                                                           (point-min) (point-max)))))))
-                       (vconcat (mapcar (lambda (c) (vowls--change-event c server)) changes))))))))))
+                       (vconcat (mapcar (lambda (c) (vowls--change-event c server)) newer)))))
+              (setf (alist-get server vowls--server-versions) version))))))
     (run-hooks 'vowls-document-send-functions)))
 
 (defun vowls--before-change (beg end)
@@ -322,8 +336,8 @@ the next change send the whole document."
                         (buffer-substring-no-properties beg end))))
       (setq vowls--before-change nil)
       (if (and bbeg (= bbeg beg) (= bend (+ beg old-len)))
-          (push (list sline sprefix eline eprefix text) vowls--pending-changes)
-        (push (list 0 'full 0 "" "") vowls--pending-changes)))
+          (push (list vowls--version sline sprefix eline eprefix text) vowls--pending-changes)
+        (push (list vowls--version 0 'full 0 "" "") vowls--pending-changes)))
     (run-hook-with-args 'vowls-document-change-functions beg end old-len)
     (unless vowls--send-timer
       (let ((buffer (current-buffer)))
@@ -367,7 +381,7 @@ the next change send the whole document."
                       (list :textDocument (vowls-text-document))))
     (setf (vowls-server-buffers server)
           (delq (current-buffer) (vowls-server-buffers server))))
-  (setq vowls--opened nil))
+  (setq vowls--opened nil vowls--server-versions nil))
 
 
 ;;; Text edits

@@ -121,7 +121,7 @@ runs any backend, which would wait for a remote host each time."
   (lambda (report-fn &rest _)
     (setf (alist-get server vowls--flymake-reporters) report-fn)
     (if (and (vowls-server-ready-p server)
-             (vowls-server-capable server :diagnosticProvider)
+             (vowls-server-capable-p server :diagnosticProvider)
              (not (gethash server vowls--pushing-servers)))
         (vowls--pull-diagnostics server)
       (when (assq server vowls--diagnostics)
