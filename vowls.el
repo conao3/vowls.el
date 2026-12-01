@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026  Naoya Yamashita
 
 ;; Author: Naoya Yamashita <conao3@gmail.com>
-;; Version: 0.1.2
+;; Version: 0.2.0
 ;; Keywords: tools languages
 ;; Package-Requires: ((emacs "31.1") (vow "0.2.0"))
 ;; URL: https://github.com/conao3/vowls.el

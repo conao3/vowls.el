@@ -33,7 +33,7 @@
           };
           pkg = emacs.pkgs.trivialBuild {
             pname = "vowls";
-            version = "0.1.2";
+            version = "0.2.0";
             packageRequires = [ vow ];
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
