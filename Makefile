@@ -18,6 +18,7 @@ help:
 	$(info   - make test     # Compile Elisp files and run the tests)
 	$(info   - make check    # Run lint and test)
 	$(info   - make integration # Run the tests with ruff and ty)
+	$(info   - make check-protocol # Check LSP conformance against Touchstone)
 	$(info   - make clean    # Clean compiled files)
 	$(info )
 
@@ -40,6 +41,40 @@ test: build
 .PHONY: integration
 integration: build
 	keg exec $(EMACS) --batch -L . -L test -l test/$(PACKAGE_NAME)-integration.el -f cort-test-run
+
+define touchstone-summary
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as stream:
+    report = json.load(stream)
+
+session, = report["Sessions"]
+print(f"{path}: {session['Messages']} messages, {report['Errors']} client errors, "
+      f"{report['Warnings']} client warnings, {report['CounterpartFindings']} server findings, "
+      f"client exit {report['CommandExitCode']}")
+for finding in report["Findings"]:
+    print(*(finding[key] for key in ("Severity", "Party", "Code", "Method", "Message")), sep="\t")
+sys.exit(report["CommandExitCode"] != 0)
+endef
+
+.PHONY: check-protocol
+check-protocol: export TOUCHSTONE_SUMMARY := $(touchstone-summary)
+check-protocol: build
+	@mkdir -p test-out
+	@out=$$(mktemp -d test-out/touchstone.XXXXXX) || exit 1; \
+	status=0; \
+	for mode in strict probe; do \
+	  probe=; \
+	  if [ "$$mode" = probe ]; then probe=--probe-undeclared-requests; fi; \
+	  report="$$out/$$mode.json"; \
+	  lsp-touchstone check check-client --record-file "$$out/$$mode.ndjson" $$probe \
+	    --client-command-args keg exec $(EMACS) --batch -L . -l test/$(PACKAGE_NAME)-touchstone.el \
+	    > "$$report" || status=1; \
+	  python3 -c "$$TOUCHSTONE_SUMMARY" "$$report" || status=1; \
+	done; \
+	exit $$status
 
 .PHONY: check
 check: lint test

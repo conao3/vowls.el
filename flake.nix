@@ -6,6 +6,8 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     keg.url = "github:conao3/keg.el";
+    touchstone.url = "github:conao3/rust-lsp-touchstone/b47561b63e0826ef1fb095f0a3bf8d619eb6d637";
+    touchstone.inputs.nixpkgs.follows = "nixpkgs";
     vow = {
       url = "github:conao3/vow.el";
       flake = false;
@@ -41,6 +43,7 @@
                 path: _:
                 !(builtins.elem (baseNameOf path) [
                   "test"
+                  "test-out"
                   "bench"
                   ".claude-dev"
                   "images"
@@ -108,6 +111,7 @@
               pkgs.ruff
               pkgs.ty
               inputs.keg.packages.${system}.default
+              inputs.touchstone.packages.${system}.default
             ];
           };
 

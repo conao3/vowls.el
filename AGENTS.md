@@ -6,10 +6,11 @@
 
 - `vowls.el`: the package.
 - `test/vowls-tests.el`: tests written with cort. The test file does not provide a feature, as MELPA requires.
+- `test/vowls-touchstone.el`: batch driver for the Touchstone strict server.
 - `Keg`: package recipe and development dependencies for keg.
 - `Makefile`: the build, lint, test, and check targets.
 - `flake.nix`: the development shell (Emacs, GNU Make, keg), `nix run` (Emacs with the package loaded), and `nix fmt`.
-- `.github/workflows/ci.yml`: runs `make check` on every Emacs version in the matrix.
+- `.github/workflows/ci.yml`: runs `make check` on the Emacs matrix and `make check-protocol` in the Nix development shell.
 
 ## Design
 
@@ -34,9 +35,14 @@ Run the checks inside the development shell:
 
 ```sh
 nix develop --command make check
+nix develop --command make check-protocol
 ```
 
-`make check` runs `keg lint` and the cort tests. CI runs the same target.
+`make check` runs `keg lint` and the cort tests. `make check-protocol` runs
+the Touchstone strict server with and without undeclared request probes and
+writes the session records and JSON reports to `test-out/`. The probe
+omits three client capabilities during initialization and checks that
+vowls still answers the corresponding server requests.
 
 ## Conventions
 
