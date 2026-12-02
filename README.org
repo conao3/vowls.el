@@ -43,6 +43,9 @@ vowls uses the =jsonrpc= library and the standard Emacs interfaces
 Eglot (=eglot-server-programs=, =eglot-workspace-configuration=), so an
 Eglot configuration works as it is.
 
+The name =vowls= combines =vow= (=vow.el=) and =LS= (language server),
+pronounced like /vowels/.
+
 * Install
 vowls needs Emacs 31.1 and vow.el 0.2.0 or later.
 
