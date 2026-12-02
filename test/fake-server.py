@@ -49,6 +49,8 @@ OPENED = []
 SAVES = []
 WATCH_CHANGES = []
 ACTION_CONTEXTS = []
+COMMAND_PARAMS = []
+RESPONSES = []
 HELD = {method: [] for method in CONFIG.get("hold", [])}
 CANCELLED = set()
 FAILED_ONCE = set()
@@ -122,7 +124,7 @@ def capabilities():
         "documentFormattingProvider": True,
         "renameProvider": {"prepareProvider": True} if "prepare_rename" in CONFIG else True,
         "codeActionProvider": True,
-        "executeCommandProvider": {"commands": ["fake.apply"]},
+        "executeCommandProvider": {"commands": ["fake.apply", "fake.arguments"]},
         "workspaceSymbolProvider": True,
         "inlayHintProvider": True,
         "documentSymbolProvider": True,
@@ -198,6 +200,9 @@ def answer(message):
                  "edit": {"changes": {uri: [whole_first_word(uri, "SHOUT")]}}},
                 {"title": "Apply by command", "command": {"title": "apply", "command": "fake.apply"}}]
     if method == "workspace/executeCommand":
+        COMMAND_PARAMS.append(params)
+        if params.get("command") == "fake.arguments":
+            return None
         uri = first_uri()
         send({"jsonrpc": "2.0", "id": "applyEdit-1", "method": "workspace/applyEdit",
               "params": {"edit": {"changes": {uri: [whole_first_word(uri, "applied")]}}}})
@@ -216,7 +221,8 @@ def answer(message):
         return DOCS.get(params["uri"])
     if method == "fake/log":
         return {"methods": list(LOG), "opened": list(OPENED), "cancelled": sorted(CANCELLED),
-                "saves": list(SAVES), "watched": list(WATCH_CHANGES), "actions": list(ACTION_CONTEXTS)}
+                "saves": list(SAVES), "watched": list(WATCH_CHANGES), "actions": list(ACTION_CONTEXTS),
+                "commands": list(COMMAND_PARAMS), "responses": list(RESPONSES)}
     if method == "fake/publish":
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
         return None
@@ -273,6 +279,7 @@ def main():
             return
         method = message.get("method")
         if method is None:
+            RESPONSES.append(message)
             LOG.append("response:" + str(message.get("id")))
             continue
         LOG.append(method)

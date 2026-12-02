@@ -568,6 +568,12 @@ SERVER is ready.  Nothing waits on the main thread."
           (vowls-server-when-ready server send))))
     vow))
 
+(defun vowls--execute-command (server command arguments)
+  "Run COMMAND on SERVER with ARGUMENTS, an array or nil if omitted."
+  (vowls-request server :workspace/executeCommand
+                 (append (list :command command)
+                         (when arguments (list :arguments arguments)))))
+
 (defun vowls-notify (server method params)
   "Send the notification METHOD with PARAMS to SERVER once it is ready."
   (vowls-server-when-ready

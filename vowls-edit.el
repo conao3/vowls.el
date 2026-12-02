@@ -433,11 +433,9 @@ Interactively, ask for a placeholder when the server supports it."
                      (setq action nil)))
                  (when-let* ((command (plist-get action :command)))
                    (if (stringp command)
-                       (vowls-request server :workspace/executeCommand
-                                      (list :command command :arguments (plist-get action :arguments)))
-                     (vowls-request server :workspace/executeCommand
-                                    (list :command (plist-get command :command)
-                                          :arguments (plist-get command :arguments))))))))))
+                       (vowls--execute-command server command (plist-get action :arguments))
+                     (vowls--execute-command server (plist-get command :command)
+                                             (plist-get command :arguments)))))))))
 
 (defun vowls--choose-code-action (choices quickfix)
   "Choose a code action from CHOICES, applying a unique QUICKFIX automatically."

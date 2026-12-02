@@ -1537,4 +1537,54 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                     :prepareSupport) t)
     (:eq (assq :document-highlight vowls-feature-capabilities) nil)))
 
+(defun vowls-tests--execute-command-arguments ()
+  "Return wire params for commands from code actions and completion."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact
+             :completion [(:label "foobar" :command (:title "Complete" :command "fake.arguments"))]))
+      "foo"
+    (let* ((server (car vowls--servers))
+           (this-command 'completion-at-point)
+           (vowls-completion-wait 2))
+      (dolist (action '((:title "Command" :command "fake.arguments")
+                        (:title "Code action" :command (:title "Run" :command "fake.arguments"))
+                        (:title "Empty arguments" :command "fake.arguments" :arguments [])
+                        (:title "With arguments" :command "fake.arguments" :arguments ["argument"])))
+        (vowls-tests--wait (vowls--run-code-action server action nil)))
+      (goto-char (point-max))
+      (let* ((capf (vowls-completion-at-point))
+             (candidate (car (all-completions "foo" (nth 2 capf)))))
+        (delete-region (nth 0 capf) (nth 1 capf))
+        (insert candidate)
+        (funcall (plist-get (nthcdr 3 capf) :exit-function) candidate 'finished))
+      (plist-get (vowls-tests--log server) :commands))))
+
+(cort-deftest vowls/execute-command-arguments
+  '((:equal (vowls-tests--execute-command-arguments)
+            [(:command "fake.arguments")
+             (:command "fake.arguments")
+             (:command "fake.arguments" :arguments [])
+             (:command "fake.arguments" :arguments ["argument"])
+             (:command "fake.arguments")])))
+
+(defun vowls-tests--unknown-server-request ()
+  "Return the wire response to an unknown server request."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "abc"
+    (let* ((server (car vowls--servers))
+           (id "unknown-request")
+           response)
+      (vowls-tests--wait
+       (vowls-request server 'fake/request (list :id id :method "test/unknown" :params [])))
+      (cl-assert (vowls-tests--wait-until
+                  (lambda ()
+                    (setq response
+                          (seq-find (lambda (item) (equal (plist-get item :id) id))
+                                    (plist-get (vowls-tests--log server) :responses))))))
+      (list (plist-get response :jsonrpc) (plist-get response :id)
+            (plist-get (plist-get response :error) :code)
+            (plist-member response :result)))))
+
+(cort-deftest vowls/unknown-server-request
+  '((:equal (vowls-tests--unknown-server-request) '("2.0" "unknown-request" -32601 nil))))
+
 ;;; vowls-tests.el ends here

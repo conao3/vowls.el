@@ -543,9 +543,8 @@ FIELD-END defaults to point.  ANSWER records the original request line."
                                    (vowls-apply-text-edits late server version)))))))))))
           (when-let* ((command (plist-get resolved :command)))
             (vowls-ignore-cancelled
-             (vowls-request server :workspace/executeCommand
-                            (list :command (plist-get command :command)
-                                  :arguments (plist-get command :arguments))))))
+             (vowls--execute-command server (plist-get command :command)
+                                     (plist-get command :arguments)))))
         (when (vowls--session-live-p session)
           (vowls--completion-abandon session)
           (setq vowls--completion-session nil))))))
