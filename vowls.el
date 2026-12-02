@@ -55,7 +55,8 @@
 
 (defvar eglot-server-programs)
 
-(defcustom vowls-server-programs nil
+(defcustom vowls-server-programs
+  '((emacs-lisp-mode . ("elsmith" "server" "run-server")))
   "Servers for each major mode, in the format of `eglot-server-programs'.
 Each element is (MODES . CONTACTS).  MODES is a major mode, a list of
 them, or (MODE :language-id ID).  CONTACTS is one contact, a list of

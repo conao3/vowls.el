@@ -99,10 +99,12 @@ line shows each server and its progress.
 
 * Customize
 - =vowls-server-programs=: servers for each major mode, in the format of
-  =eglot-server-programs=, where a mode can list several contacts.  A
-  contact can end with =:vowls-features= (the features to ask that
-  server for) and =:vowls-priority= (larger is asked first for features
-  one server answers, such as formatting and rename).
+  =eglot-server-programs=, where a mode can list several contacts.  It
+  defaults to =elsmith= for =emacs-lisp-mode=; major modes missing here
+  fall back to =eglot-server-programs=.  A contact can end with
+  =:vowls-features= (the features to ask that server for) and
+  =:vowls-priority= (larger is asked first for features one server
+  answers, such as formatting and rename).
 - =vowls-autoreconnect=: maximum automatic reconnect attempts per server
   within 60 seconds (default 3).  Set it to nil to disable automatic
   reconnection.  =M-x vowls-reconnect= restarts the buffer's servers.

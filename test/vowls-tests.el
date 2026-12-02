@@ -1021,6 +1021,8 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 (cort-deftest vowls/setup
   '((:equal (vowls-tests--eglot-fallback) '(("text" ("custom")) 0 "rust" t))
+    (:equal (vowls--lookup 'emacs-lisp-mode nil)
+            '("emacs-lisp" ("elsmith" "server" "run-server")))
     (:equal (vowls--contacts (lambda () '("zero")) 'project) '(("zero")))
     (:equal (vowls--contacts (lambda (&optional interactive)
                                (list (if interactive "interactive" "one"))) 'project) '(("one")))
