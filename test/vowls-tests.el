@@ -456,6 +456,27 @@ Return the number of references and whether the source window stayed selected."
       (vowls-tests--wait-until #'flymake-diagnostics)
       (length (flymake-diagnostics)))))
 
+(defun vowls-tests--inline-diagnostics-teardown ()
+  "Return whether the inline diagnostic disappears when vowls is disabled."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :diagnostics
+                                 (vector (list :range (vowls-tests--range 0)
+                                               :message "inline diagnostic" :severity 1))))
+      "x\ny\n"
+    (set (make-local-variable
+          (if (boundp 'flymake-inline-diagnostics)
+              'flymake-inline-diagnostics
+            'flymake-show-diagnostics-at-end-of-line))
+         'eol)
+    (vowls-tests--wait-until (lambda () vowls--diagnostics))
+    (flymake-start)
+    (cl-flet ((inline-overlay ()
+                (cl-find-if (lambda (overlay) (overlay-get overlay 'flymake--eol-overlay))
+                            (overlays-in (point-min) (point-max)))))
+      (cl-assert (vowls-tests--wait-until #'inline-overlay))
+      (vowls-mode -1)
+      (and (null (flymake-diagnostics)) (not (inline-overlay))))))
+
 (defun vowls-tests--range (line &optional start end)
   "Return the range in LINE between START and END, defaulting to 0 and 1."
   (list :start (list :line line :character (or start 0))
@@ -463,7 +484,8 @@ Return the number of references and whether the source window stayed selected."
 
 (cort-deftest vowls/diagnostics
   '((:equal (vowls-tests--diagnostics) '(1 2))
-    (:eql (vowls-tests--untrusted-diagnostics) 1)))
+    (:eql (vowls-tests--untrusted-diagnostics) 1)
+    (:eq (vowls-tests--inline-diagnostics-teardown) t)))
 
 (cort-deftest vowls/lookup
   '((:equal (let ((vowls-server-programs '(((foo-mode bar-mode) . ("x" "y")))))

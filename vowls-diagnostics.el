@@ -260,8 +260,14 @@ runs any backend, which would wait for a remote host each time."
     (flymake--clear-state state)
     (remhash backend flymake--state)
     (setq flymake--mode-line-counter-cache nil)
-    (when flymake-show-diagnostics-at-end-of-line
-      (flymake--update-eol-overlays))
+    (cond
+     ((fboundp 'flymake--update-all-eol-overlays)
+      (when (bound-and-true-p flymake-inline-diagnostics)
+        (flymake--update-all-eol-overlays)))
+     ((fboundp 'flymake--update-eol-overlays)
+      (with-suppressed-warnings ((obsolete flymake-show-diagnostics-at-end-of-line))
+        (when flymake-show-diagnostics-at-end-of-line
+          (flymake--update-eol-overlays)))))
     (flymake--update-diagnostics-listings (current-buffer))))
 
 (defun vowls--diagnostics-teardown ()
