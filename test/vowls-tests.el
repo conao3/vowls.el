@@ -1138,7 +1138,9 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 (defmacro vowls-tests--remotely (form)
   "Return the values of FORM with remote files, with and without a tty."
   `(let ((tramp-verbose 1) (enable-remote-dir-locals nil) (project-find-functions nil))
-     (mapcar (lambda (vowls-tests--remote) ,form)
+     (mapcar (lambda (remote)
+               (let ((vowls-tests--remote remote))
+                 ,form))
              '("/vowlsdirect::" "/vowlstty::"))))
 
 (defun vowls-tests--both (value)
@@ -1340,11 +1342,11 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (vowls--diagnostics-notification
          server 'textDocument/publishDiagnostics (vowls-tests--diagnostic-params "older" :version 1))
         (cl-assert (vowls-tests--wait-until (lambda () (assq server vowls--diagnostics)) 2))
-        (let ((latest (mapcar #'flymake-diagnostic-text (flymake-diagnostics))))
+        (let ((latest (mapcar #'flymake-diagnostic-message (flymake-diagnostics))))
           (vowls-tests--wait (vowls-request server 'fake/publish
                                            (vowls-tests--diagnostic-params "stale" :version 0)))
           (cl-assert (vowls-tests--wait-until (lambda () (null vowls--diagnostics-timer)) 2))
-          (let ((after-stale (mapcar #'flymake-diagnostic-text (flymake-diagnostics))))
+          (let ((after-stale (mapcar #'flymake-diagnostic-message (flymake-diagnostics))))
             (vowls-tests--wait (vowls-request server 'fake/publish
                                              (vowls-tests--diagnostic-params "unversioned" :version nil)))
             (cl-assert (vowls-tests--wait-until (lambda () (null vowls--diagnostics-timer)) 2))
@@ -1352,7 +1354,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                   (alist-get excluded vowls--flymake-backends)
                   (assq excluded vowls--diagnostics)
                   latest after-stale
-                  (mapcar #'flymake-diagnostic-text (flymake-diagnostics)))))))))
+                  (mapcar #'flymake-diagnostic-message (flymake-diagnostics)))))))))
 
 (cort-deftest vowls/diagnostics-versions
   '((:equal (vowls-tests--diagnostics-versions)
