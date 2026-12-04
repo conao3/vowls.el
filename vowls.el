@@ -52,6 +52,7 @@
 (require 'vowls-xref)
 (require 'vowls-edit)
 (require 'vowls-display)
+(require 'vowls-inspector)
 
 (defvar eglot-server-programs)
 

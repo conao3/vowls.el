@@ -100,6 +100,22 @@ Completion, diagnostics (Flymake), hover and signature help (eldoc),
 semantic tokens, inlay hints and imenu work without commands.  The mode
 line shows each server and its progress.
 
+** Inspect LSP traffic
+Run =M-x vowls-inspector-record-mode= to start capturing messages from
+all vowls servers, including servers that are already connected.  Then
+run =M-x vowls-inspector= to see requests, responses, and notifications
+with timestamps, directions, server names, and request IDs when present.
+
+In the inspector, press =RET= on a message to expand or collapse its
+JSON, =s= to filter by text in the summary or payload, and =g= to refresh
+the list.  For example, search for =textDocument/completion= to find
+completion traffic.  Press =q= to close the inspector.
+
+Run =M-x vowls-inspector-record-mode= again to stop recording.  The last
+200 messages stay in memory by default (=vowls-inspector-message-limit=).
+Payloads can contain source code and paths.  Press =C= in the inspector
+to discard the captured messages.
+
 * Customize
 - =vowls-server-programs=: servers for each major mode, in the format of
   =eglot-server-programs=, where a mode can list several contacts.  It
