@@ -203,11 +203,25 @@ Return t when KEY matches without giving a language id, nil otherwise."
            (unless (vowls--server-buffers server)
              (vowls-server-shutdown server))))))))
 
+(defun vowls--detach-server (server)
+  "Remove SERVER and its document state from the current buffer."
+  (setq vowls--servers (delq server vowls--servers))
+  (vowls--close-document server)
+  (when-let* ((backend (alist-get server vowls--flymake-backends)))
+    (vowls--remove-flymake-backend server backend))
+  (vowls--remove-server-display server)
+  (vowls--eldoc-cancel)
+  (vowls--cancel-code-action)
+  (when vowls--completion-session
+    (vowls--completion-abandon vowls--completion-session)
+    (setq vowls--completion-session nil))
+  (force-mode-line-update))
+
 ;;;###autoload
 (defun vowls-ensure ()
-  "Attach the servers of the current major mode to the current buffer.
-Servers are started and initialized in the background, so this
-returns at once."
+  "Attach the configured servers to the current buffer.
+Close the document on replaced servers.  New servers start and
+initialize in the background, so this returns at once."
   (interactive)
   (when buffer-file-name
     (let* ((project (or (project-current) (cons 'transient default-directory)))
@@ -223,10 +237,19 @@ returns at once."
                                               (user-error (message "%s" (error-message-string err)) nil)))
                                           (cdr found))))))
           (when servers
+            (dolist (old (copy-sequence vowls--servers))
+              (unless (memq old servers)
+                (vowls--detach-server old)
+                (when (and vowls-autoshutdown (not (vowls--server-buffers old)))
+                  (vowls-server-shutdown old))))
             (setq vowls--servers servers)
             (if vowls-mode
-                (progn (vowls--diagnostics-setup)
-                       (dolist (s servers) (vowls--did-open s)))
+                (progn
+                  (vowls--diagnostics-setup)
+                  (dolist (server servers)
+                    (unless (memq server vowls--opened)
+                      (vowls--did-open server)
+                      (vowls--diagnostics-start server))))
               (vowls-mode 1))))))))
 
 (defun vowls--server-buffers (server)
@@ -287,7 +310,10 @@ returns at once."
   (dolist (s (if server (list server) vowls--servers))
     (dolist (buffer (vowls--server-buffers s))
       (when (buffer-live-p buffer)
-        (with-current-buffer buffer (when vowls-mode (vowls-mode -1)))))
+        (with-current-buffer buffer
+          (vowls--detach-server s)
+          (when (and vowls-mode (not vowls--servers))
+            (vowls-mode -1)))))
     (vowls-server-shutdown s)))
 
 (defun vowls-reconnect ()

@@ -314,6 +314,8 @@ def main():
             DOCS[doc["uri"]] = doc["text"]
             OPENED.append(doc)
             publish(doc["uri"])
+        elif method == "textDocument/didClose":
+            DOCS.pop(params["textDocument"]["uri"], None)
         elif method == "workspace/didChangeWatchedFiles":
             WATCH_CHANGES.extend(params["changes"])
         elif method == "textDocument/didSave":

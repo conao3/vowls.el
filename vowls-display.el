@@ -381,6 +381,7 @@ Painting starts at the first token of the line of BEG."
             (with-current-buffer buffer
               (when (and (= version vowls--version)
                          (vowls-server-ready-p server)
+                         (memq server vowls--servers)
                          (eq token (plist-get vowls--semantic :token)))
                 (let ((data (if (plist-member answer :edits)
                                 (vowls--semantic-apply-delta (plist-get old :data)
@@ -528,6 +529,19 @@ changed, is sent again once Emacs is idle."
                  (when-let* ((window (get-buffer-window buffer 'visible)))
                    (vowls--inlay-request window)))))))))
 
+(defun vowls--remove-server-display (server)
+  "Remove hints and semantic tokens from SERVER in the current buffer."
+  (vowls-token-cancel (alist-get server vowls--inlay-tokens))
+  (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens))
+  (save-restriction
+    (widen)
+    (vowls--delete-inlay-hints (point-min) (point-max) server)
+    (when (eq server (plist-get vowls--semantic :server))
+      (vowls-token-cancel (plist-get vowls--semantic :token))
+      (setq vowls--semantic nil)
+      (font-lock-flush)
+      (vowls--schedule-display))))
+
 (defun vowls--display-notification (server method params)
   "Update tokens and hints based on METHOD and PARAMS from SERVER."
   (when (and (eq method 'experimental/serverStatus) (eq (plist-get params :quiescent) t))
@@ -537,16 +551,7 @@ changed, is sent again once Emacs is idle."
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
-           (when (eq server (plist-get vowls--semantic :server))
-             (vowls-token-cancel (plist-get vowls--semantic :token))
-             (setq vowls--semantic nil)
-             (font-lock-flush)
-             (vowls--schedule-display))
-           (vowls-token-cancel (alist-get server vowls--inlay-tokens))
-           (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens))
-           (save-restriction
-             (widen)
-             (vowls--delete-inlay-hints (point-min) (point-max) server))))))
+           (vowls--remove-server-display server)))))
     ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh)
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)

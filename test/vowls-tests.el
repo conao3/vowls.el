@@ -1424,6 +1424,45 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (cl-assert (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2))
         (hash-table-count vowls--reconnect-attempts)))))
 
+(defun vowls-tests--change-servers ()
+  "Return the connections and documents after reconfiguring and stopping a server."
+  (let ((removed (vowls-tests--contact :name "removed"))
+        (retained (vowls-tests--contact :name "retained")))
+    (vowls-tests--with-buffer (list removed retained) "original"
+      (let* ((old (car vowls--servers))
+             (keep (cadr vowls--servers))
+             (other-file (expand-file-name "other.txt" dir))
+             (other nil))
+        (with-temp-file other-file (insert "other"))
+        (unwind-protect
+            (progn
+              (setq other (find-file-noselect other-file))
+              (with-current-buffer other
+                (text-mode)
+                (vowls-ensure))
+              (dolist (server (list old keep))
+                (vowls--inlay-paint [(:position (:line 0 :character 1) :label "hint" :kind 1)]
+                                   server (point-min) (point-max)))
+              (let ((vowls-server-programs (list (cons 'text-mode (list retained)))))
+                (vowls-ensure))
+              (goto-char (point-max))
+              (insert " edit")
+              (let ((detached (null (vowls-tests--server-text old)))
+                    (synced (vowls-tests--server-text keep))
+                    (backend-removed (null (assq old vowls--flymake-backends)))
+                    (hints (vowls-tests--inlay-labels))
+                    (shared (with-current-buffer other (vowls-tests--server-text old))))
+                (vowls-shutdown old)
+                (list detached synced backend-removed hints shared
+                      (with-current-buffer other
+                        (and vowls-mode (equal vowls--opened (list keep)))))))
+          (when (buffer-live-p other) (kill-buffer other))
+          (when (process-live-p (jsonrpc--process old))
+            (delete-process (jsonrpc--process old))))))))
+
+(cort-deftest vowls/change-servers
+  '((:equal (vowls-tests--change-servers) '(t "original edit" t ("hint") "other" t))))
+
 (defun vowls-tests--server-buffers-distinct ()
   "Return whether servers with the same executable have separate JSON-RPC buffers."
   (vowls-tests--with-buffer

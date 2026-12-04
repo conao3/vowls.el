@@ -373,15 +373,20 @@ the next change send the whole document."
                                                   (buffer-substring-no-properties
                                                    (point-min) (point-max))))))))))))
 
-(defun vowls--did-close ()
-  "Close the document of the current buffer in its servers."
-  (dolist (server vowls--opened)
+(defun vowls--close-document (server)
+  "Close the document of the current buffer in SERVER."
+  (when (memq server vowls--opened)
     (when (jsonrpc-running-p server)
       (jsonrpc-notify server :textDocument/didClose
                       (list :textDocument (vowls-text-document))))
     (setf (vowls-server-buffers server)
-          (delq (current-buffer) (vowls-server-buffers server))))
-  (setq vowls--opened nil vowls--server-versions nil))
+          (delq (current-buffer) (vowls-server-buffers server)))
+    (setq vowls--opened (delq server vowls--opened)
+          vowls--server-versions (assq-delete-all server vowls--server-versions))))
+
+(defun vowls--did-close ()
+  "Close the document of the current buffer in its servers."
+  (mapc #'vowls--close-document (copy-sequence vowls--opened)))
 
 
 ;;; Text edits
