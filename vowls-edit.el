@@ -406,6 +406,19 @@ Interactively, ask for a placeholder when the server supports it."
 
 ;;; Code actions
 
+(defvar-local vowls--code-action-token nil
+  "Token for the current code action request.")
+
+(defun vowls--cancel-code-action ()
+  "Cancel the pending code action of the current buffer."
+  (vowls-token-cancel vowls--code-action-token)
+  (setq vowls--code-action-token nil))
+
+(defun vowls--code-action-pre-command ()
+  "Discard pending code actions when the user quits."
+  (when (eq this-command 'keyboard-quit)
+    (vowls--cancel-code-action)))
+
 (defun vowls--code-action-params (server beg end &optional quickfix)
   "Return code action params for SERVER, BEG to END, and optionally QUICKFIX."
   (list :textDocument (vowls-text-document)
@@ -419,15 +432,17 @@ Interactively, ask for a placeholder when the server supports it."
                                   collect d)))
                   (when quickfix '(:only ["quickfix"])))))
 
-(defun vowls--run-code-action (server action versions)
-  "Run the code ACTION from SERVER, resolving it first if needed."
+(defun vowls--run-code-action (server action versions &optional token)
+  "Run ACTION from SERVER against VERSIONS, resolving it with TOKEN if needed."
   (let ((resolve (if (and (not (plist-get action :edit)) (plist-get action :data)
                           (vowls-server-capable-p server :codeActionProvider :resolveProvider))
-                     (vowls-request server :codeAction/resolve action)
+                     (vowls-request server :codeAction/resolve action :token token)
                    (vow-resolved action))))
     (vowls-ignore-cancelled
      (vow-then resolve
                (lambda (action)
+                 (when (and token (vowls-token-cancelled token))
+                   (setq action nil))
                  (when-let* ((edit (plist-get action :edit)))
                    (unless (vowls-apply-workspace-edit edit server versions)
                      (setq action nil)))
@@ -447,39 +462,62 @@ Interactively, ask for a placeholder when the server supports it."
      ((null choices) (message "[vowls] %s" (if quickfix "No quick fixes here" "No code actions here")) nil)
      ((and quickfix (null (cdr choices))) (cdar choices))
      ((and preferred (null (cdr preferred))) (cdar preferred))
-     (t (cdr (assoc (completing-read "Code action: " choices nil t) choices))))))
+     (t
+      (let ((counts (make-hash-table :test #'equal)))
+        (dolist (choice choices)
+          (cl-incf (gethash (car choice) counts 0)))
+        (setq choices
+              (cl-loop for choice in choices for i from 1
+                       collect (if (> (gethash (car choice) counts) 1)
+                                   (cons (format "%s [%d]" (car choice) i) (cdr choice))
+                                 choice)))
+        (cdr (assoc (completing-read "Code action: " choices nil t) choices)))))))
 
 (defun vowls--code-actions (beg end quickfix)
   "Ask for code actions from BEG to END and offer only fixes when QUICKFIX is set."
   (let* ((buffer (current-buffer))
          (point (point))
+         (window (and (eq buffer (window-buffer)) (selected-window)))
          (servers (or (vowls-servers-for :code-actions)
                       (user-error "[vowls] No server offers code actions here")))
-         (versions (vowls--workspace-versions)))
+         (versions (vowls--workspace-versions))
+         (token (vowls-token-create)))
+    (vowls--cancel-code-action)
+    (setq vowls--code-action-token token)
     (vowls-ignore-cancelled
-     (vow-then
-      (vow-all-settled-keyed
-       (mapcar (lambda (server)
-                 (cons server (vowls-request server :textDocument/codeAction
-                                             (vowls--code-action-params server beg end quickfix))))
-               servers))
-      (lambda (settled)
-        (when (and (buffer-live-p buffer) (eq (current-buffer) buffer) (= (point) point))
-          (let* ((choices
-                  (cl-loop for (server . result) in settled
-                           when (eq (plist-get result :status) 'fulfilled)
-                           nconc (cl-loop for action across (or (plist-get result :value) [])
-                                          for kind = (plist-get action :kind)
-                                          when (or (not quickfix)
-                                                   (and (stringp kind)
-                                                        (or (equal kind "quickfix")
-                                                            (string-prefix-p "quickfix." kind))))
-                                          collect (cons (format "%s (%s)" (plist-get action :title)
-                                                                (vowls-server-name server))
-                                                        (cons server action)))))
-                 (entry (vowls--choose-code-action choices quickfix)))
-            (when entry
-              (vowls--run-code-action (car entry) (cdr entry) versions)))))))))
+     (vow-finally
+      (vow-then
+       (vow-all-settled-keyed
+        (mapcar (lambda (server)
+                  (cons server (vowls-request server :textDocument/codeAction
+                                              (vowls--code-action-params server beg end quickfix)
+                                              :token token)))
+                servers))
+       (lambda (settled)
+         (when (and (eq (current-buffer) buffer) (= (point) point)
+                    (or (not window) (eq (selected-window) window))
+                    (not (vowls-token-cancelled token)))
+           (let* ((choices
+                   (cl-loop for (server . result) in settled
+                            for name = (or (plist-get (vowls-server-info server) :name)
+                                           (vowls-server-name server))
+                            when (eq (plist-get result :status) 'fulfilled)
+                            nconc (cl-loop for action across (or (plist-get result :value) [])
+                                           for kind = (plist-get action :kind)
+                                           when (or (not quickfix)
+                                                    (and (stringp kind)
+                                                         (or (equal kind "quickfix")
+                                                             (string-prefix-p "quickfix." kind))))
+                                           collect (cons (format "%s (%s)" (plist-get action :title) name)
+                                                         (cons server action)))))
+                  (entry (vowls--choose-code-action choices quickfix)))
+             (when entry
+               (vowls--run-code-action (car entry) (cdr entry) versions token))))))
+      (lambda ()
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (when (eq vowls--code-action-token token)
+              (setq vowls--code-action-token nil)))))))))
 
 (defun vowls-code-actions (beg end)
   "Ask the servers for code actions from BEG to END and offer them later.
@@ -498,7 +536,8 @@ Apply the sole fix or sole preferred fix immediately when it arrives."
   (add-hook 'before-save-hook #'vowls--before-save nil t)
   (add-hook 'after-save-hook #'vowls--format-after-save 10 t)
   (add-hook 'vowls-document-change-functions #'vowls--schedule-save-format nil t)
-  (add-hook 'post-self-insert-hook #'vowls--on-type-format nil t))
+  (add-hook 'post-self-insert-hook #'vowls--on-type-format nil t)
+  (add-hook 'pre-command-hook #'vowls--code-action-pre-command nil t))
 
 (defun vowls--edit-teardown ()
   "Remove the formatting hooks of the current buffer."
@@ -506,6 +545,8 @@ Apply the sole fix or sole preferred fix immediately when it arrives."
   (remove-hook 'after-save-hook #'vowls--format-after-save t)
   (remove-hook 'vowls-document-change-functions #'vowls--schedule-save-format t)
   (remove-hook 'post-self-insert-hook #'vowls--on-type-format t)
+  (remove-hook 'pre-command-hook #'vowls--code-action-pre-command t)
+  (vowls--cancel-code-action)
   (when vowls--format-retry-timer (cancel-timer vowls--format-retry-timer))
   (when vowls--save-format-timer (cancel-timer vowls--save-format-timer))
   (setq vowls--format-retry-timer nil vowls--save-format-timer nil)

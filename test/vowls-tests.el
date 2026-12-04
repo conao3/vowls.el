@@ -140,7 +140,7 @@ Point is at the start of the buffer.  The servers are shut down after."
     (:eq (vowls-tests--sync "utf-32") t)))
 
 (defun vowls-tests--cancel ()
-  "Cancel a slow request; return its rejection and whether the server saw the cancel."
+  "Cancel a slow request and return its rejection and remaining continuations."
   (vowls-tests--with-buffer (list (vowls-tests--contact :delays '(:textDocument/hover 1.0)))
       "hello\n"
     (let* ((server (car vowls--servers))
@@ -149,7 +149,9 @@ Point is at the start of the buffer.  The servers are shut down after."
            (reason nil))
       (vowls-token-cancel token)
       (condition-case err (vowls-tests--wait vow) (vowls-cancelled (setq reason (car err))))
-      (list reason (and (plist-get (vowls-tests--log server) :cancelled) t)))))
+      (list reason
+            (length (plist-get (vowls-tests--log server) :cancelled))
+            (length (jsonrpc--continuations server))))))
 
 (defun vowls-tests--timeout ()
   "Return the rejection of a request that takes longer than its timeout."
@@ -162,7 +164,7 @@ Point is at the start of the buffer.  The servers are shut down after."
         (vowls-timeout (car err))))))
 
 (cort-deftest vowls/request
-  '((:equal (vowls-tests--cancel) '(vowls-cancelled t))
+  '((:equal (vowls-tests--cancel) '(vowls-cancelled 1 0))
     (:eq (vowls-tests--timeout) 'vowls-timeout)))
 
 (defun vowls-tests--inspector ()
@@ -1422,6 +1424,32 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (cl-assert (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2))
         (hash-table-count vowls--reconnect-attempts)))))
 
+(defun vowls-tests--server-buffers-distinct ()
+  "Return whether servers with the same executable have separate JSON-RPC buffers."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :name "first") (vowls-tests--contact :name "second"))
+      "abc"
+    (cl-loop for getter in (list (lambda (server) (process-buffer (jsonrpc--process server)))
+                                 #'jsonrpc-stderr-buffer #'jsonrpc-events-buffer)
+             collect (let ((buffers (mapcar getter vowls--servers)))
+                       (and (cl-every #'buffer-live-p buffers)
+                            (not (eq (car buffers) (cadr buffers))))))))
+
+(cort-deftest vowls/server-buffers-distinct
+  '((:equal (vowls-tests--server-buffers-distinct) '(t t t))))
+
+(defun vowls-tests--shutdown-ignoring-exit ()
+  "Return non-nil if shutdown stops a server which ignores exit."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :ignore_exit t)) "abc"
+    (let* ((server (car vowls--servers))
+           (process (jsonrpc--process server)))
+      (vowls-server-shutdown server)
+      (and (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 4)
+           (not (process-live-p process))))))
+
+(cort-deftest vowls/shutdown-ignoring-exit
+  '((:eq (vowls-tests--shutdown-ignoring-exit) t)))
+
 (cort-deftest vowls/reconnect
   '((:equal (vowls-tests--reconnect) '(t t t t t t))
     (:eql (vowls-tests--no-reconnect t) 0)
@@ -1454,6 +1482,81 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 (cort-deftest vowls/multi-inlay
   '((:equal (vowls-tests--multi-inlay) '(2 ("A" "B") ("B")))))
+
+(defun vowls-tests--semantic-crash ()
+  "Return the semantic tokens that remain after their server has crashed."
+  (let ((vowls-autoreconnect nil))
+    (vowls-tests--with-buffer (list (vowls-tests--contact :semantic_tokens [0 0 1 0 0])) "abc"
+      (setq-local vowls-semantic-tokens t)
+      (vowls--semantic-request)
+      (cl-assert (vowls-tests--wait-until (lambda () (plist-get vowls--semantic :data)) 2))
+      (let ((server (car vowls--servers)))
+        (delete-process (jsonrpc--process server))
+        (cl-assert (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2))
+        (plist-get vowls--semantic :data)))))
+
+(cort-deftest vowls/semantic-crash
+  '((:eq (vowls-tests--semantic-crash) nil)))
+
+(defun vowls-tests--inlay-windows ()
+  "Return the ranges and hints for two distant views of one buffer."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) (make-string 80 ?\n)
+    (setq-local vowls-inlay-hints t)
+    (save-window-excursion
+      (let* ((source (current-buffer))
+             (left (selected-window))
+             (right (split-window-right))
+             ranges)
+        (set-window-buffer left source)
+        (set-window-buffer right source)
+        (set-window-start left 1)
+        (set-window-start right 51)
+        (cl-letf (((symbol-function 'window-end)
+                   (lambda (window &optional _) (+ (window-start window) 10)))
+                  ((symbol-function 'vowls-request)
+                   (lambda (_server _method params &rest _)
+                     (let ((range (plist-get params :range)))
+                       (push (mapcar (lambda (key) (plist-get (plist-get range key) :line))
+                                     '(:start :end))
+                             ranges))
+                     (vow-resolved [(:position (:line 0 :character 0) :label "hint" :kind 1)]))))
+          (vowls--inlay-request left))
+        (cl-assert (vowls-tests--wait-until (lambda () (null vowls--inlay-tokens)) 2))
+        (list (sort ranges (lambda (a b) (< (car a) (car b))))
+              (vowls-tests--inlay-labels))))))
+
+(cort-deftest vowls/inlay-windows
+  '((:equal (vowls-tests--inlay-windows) '(((0 10) (50 60)) ("hint")))))
+
+(defun vowls-tests--duplicate-code-actions ()
+  "Return the result of choosing the second of two identically named actions."
+  (let ((choices '(("Fix (server)" one :title "Fix") ("Fix (server)" two :title "Fix"))))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt candidates &rest _)
+                 (caar (last candidates)))))
+      (car (vowls--choose-code-action choices nil)))))
+
+(cort-deftest vowls/duplicate-code-actions
+  '((:eq (vowls-tests--duplicate-code-actions) 'two)))
+
+(defun vowls-tests--code-action-abandon (quit)
+  "Return the source text and wire cancellations after QUIT or disabling the mode."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["textDocument/codeAction"]))
+      "greet"
+    (let ((server (car vowls--servers)))
+      (vowls-code-action-quickfix (point) (point))
+      (if quit
+          (let ((this-command 'keyboard-quit))
+            (run-hooks 'pre-command-hook))
+        (vowls-mode -1))
+      (vowls-tests--release server "textDocument/codeAction")
+      (let ((log (vowls-tests--log server)))
+        (vowls-tests--wait-until (lambda () (not (equal (buffer-string) "greet"))) 0.1)
+        (list (buffer-string) (length (plist-get log :cancelled)))))))
+
+(cort-deftest vowls/code-action-abandon
+  '((:equal (vowls-tests--code-action-abandon t) '("greet" 1))
+    (:equal (vowls-tests--code-action-abandon nil) '("greet" 1))))
 
 (defun vowls-tests--watch-request (server id method params)
   "Send a watch request from SERVER with ID, METHOD and PARAMS."

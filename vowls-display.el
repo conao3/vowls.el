@@ -380,6 +380,7 @@ Painting starts at the first token of the line of BEG."
           (when (and answer (buffer-live-p buffer))
             (with-current-buffer buffer
               (when (and (= version vowls--version)
+                         (vowls-server-ready-p server)
                          (eq token (plist-get vowls--semantic :token)))
                 (let ((data (if (plist-member answer :edits)
                                 (vowls--semantic-apply-delta (plist-get old :data)
@@ -430,77 +431,90 @@ changed, is sent again once Emacs is idle."
       ;; the hints of the region one by one.
       (vowls--delete-inlay-hints beg end server)
       (seq-doseq (hint hints)
-        (let* ((pos (vowls-lsp-to-pos (plist-get hint :position) server))
-               (label (plist-get hint :label))
-               (text (if (stringp label) label
-                       (mapconcat (lambda (part) (plist-get part :value)) label "")))
-               (kind (plist-get hint :kind))
-               (after (eql kind 1))
-               (text (concat (if (eq (plist-get hint :paddingLeft) t) " " "")
-                             text
-                             (if (eq (plist-get hint :paddingRight) t) " " "")))
-               (ov (if after (make-overlay pos pos nil t nil) (make-overlay pos pos nil nil t))))
-          (overlay-put ov 'vowls-inlay-hint t)
-          (overlay-put ov 'vowls-inlay-server server)
-          (overlay-put ov 'evaporate nil)
-          (overlay-put ov (if after 'after-string 'before-string)
-                       (propertize text 'face (pcase kind
-                                                (1 'vowls-type-hint)
-                                                (2 'vowls-parameter-hint)
-                                                (_ 'vowls-inlay-hint)))))))))
+        (let ((pos (vowls-lsp-to-pos (plist-get hint :position) server)))
+          (when (<= beg pos end)
+            (let* ((label (plist-get hint :label))
+                   (text (if (stringp label) label
+                           (mapconcat (lambda (part) (plist-get part :value)) label "")))
+                   (kind (plist-get hint :kind))
+                   (after (eql kind 1))
+                   (text (concat (if (eq (plist-get hint :paddingLeft) t) " " "")
+                                 text
+                                 (if (eq (plist-get hint :paddingRight) t) " " "")))
+                   (ov (if after (make-overlay pos pos nil t nil) (make-overlay pos pos nil nil t))))
+              (overlay-put ov 'vowls-inlay-hint t)
+              (overlay-put ov 'vowls-inlay-server server)
+              (overlay-put ov 'evaporate nil)
+              (overlay-put ov (if after 'after-string 'before-string)
+                           (propertize text 'face (pcase kind
+                                                    (1 'vowls-type-hint)
+                                                    (2 'vowls-parameter-hint)
+                                                    (_ 'vowls-inlay-hint)))))))))))
 
-(defun vowls--inlay-request-server (server beg end)
-  "Ask SERVER for the inlay hints between BEG and END."
+(defun vowls--inlay-request-server (server ranges)
+  "Ask SERVER for inlay hints in each visible region of RANGES."
   (let ((buffer (current-buffer))
         (version vowls--version)
         (token (vowls-token-create)))
     (vowls-token-cancel (alist-get server vowls--inlay-tokens))
     (setf (alist-get server vowls--inlay-tokens) token)
-    (vowls-ignore-cancelled
-     (vow-finally
-      (vow-then (vowls-request server :textDocument/inlayHint
-                               (list :textDocument (vowls-text-document)
-                                     :range (vowls-region-to-lsp-range beg end server))
-                               :token token)
-                (lambda (hints)
-                  (when (buffer-live-p buffer)
-                    (with-current-buffer buffer
-                      (when (and (= version vowls--version)
-                                 (eq token (alist-get server vowls--inlay-tokens)))
-                        (vowls--inlay-paint hints server beg end)))))
-                (vowls--display-dropped buffer))
-      (lambda ()
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer
-            (when (eq token (alist-get server vowls--inlay-tokens))
-              (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens)))))))
-     #'ignore)))
+    (vow-finally
+     (vow-all-settled
+      (mapcar
+       (pcase-lambda (`(,beg . ,end))
+         (vow-then (vowls-request server :textDocument/inlayHint
+                                  (list :textDocument (vowls-text-document)
+                                        :range (vowls-region-to-lsp-range beg end server))
+                                  :token token)
+                   (lambda (hints)
+                     (when (buffer-live-p buffer)
+                       (with-current-buffer buffer
+                         (when (and (= version vowls--version)
+                                    (eq token (alist-get server vowls--inlay-tokens)))
+                           (vowls--inlay-paint hints server beg end)))))
+                   (vowls--display-dropped buffer)))
+       ranges))
+     (lambda ()
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (when (eq token (alist-get server vowls--inlay-tokens))
+             (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens)))))))))
+
+(defun vowls--visible-ranges ()
+  "Return the merged regions of the current buffer visible in its windows."
+  (let (ranges merged)
+    (save-excursion
+      (dolist (window (get-buffer-window-list (current-buffer) nil 'visible))
+        (goto-char (window-start window))
+        (let ((beg (line-beginning-position)))
+          (goto-char (max beg (or (window-end window t) (point-max))))
+          (push (cons beg (line-end-position)) ranges))))
+    (dolist (range (sort ranges (lambda (a b) (< (car a) (car b)))))
+      (if (and merged (<= (car range) (cdar merged)))
+          (setcdr (car merged) (max (cdar merged) (cdr range)))
+        (push range merged)))
+    (nreverse merged)))
 
 (defun vowls--inlay-request (&optional window)
-  "Ask for the inlay hints of the visible part of WINDOW."
-  (let ((window (or window (selected-window))))
-    (with-current-buffer (window-buffer window)
-      (when-let* ((servers (and vowls-inlay-hints
-                                 (cl-remove-if-not #'vowls-server-ready-p
-                                                   (vowls-servers-for :inlay-hints)))))
-        (let ((beg (save-excursion (goto-char (window-start window)) (line-beginning-position)))
-              (end (save-excursion (goto-char (window-end window t)) (line-end-position))))
-          (dolist (server servers)
-            (vowls--inlay-request-server server beg end)))))))
+  "Ask for hints in every window showing the buffer of WINDOW."
+  (with-current-buffer (window-buffer (or window (selected-window)))
+    (when-let* ((servers (and vowls-inlay-hints
+                               (cl-remove-if-not #'vowls-server-ready-p
+                                                 (vowls-servers-for :inlay-hints))))
+                (ranges (vowls--visible-ranges)))
+      (dolist (server servers)
+        (vowls--inlay-request-server server ranges)))))
 
 (defun vowls--window-scroll (window &optional _start)
-  "Ask for the inlay hints of WINDOW after its visible part changed."
-  (when (buffer-local-value 'vowls--servers (window-buffer window))
-    (with-current-buffer (window-buffer window)
-      (vowls--schedule-display window))))
-
+  "Schedule a hint refresh when WINDOW changes."
+  (with-current-buffer (window-buffer window)
+    (when vowls--servers
+      (vowls--schedule-display))))
 
 ;;; Scheduling
 
-(defun vowls--schedule-display (&optional window &rest _)
-  "Ask for tokens and hints once Emacs is idle.
-The hints are asked for the visible part of WINDOW, or of the window
-showing the buffer."
+(defun vowls--schedule-display ()
+  "Ask for tokens and hints once Emacs is idle."
   (when vowls--display-timer (cancel-timer vowls--display-timer))
   (let ((buffer (current-buffer)))
     (setq vowls--display-timer
@@ -511,8 +525,8 @@ showing the buffer."
                (with-current-buffer buffer
                  (setq vowls--display-timer nil)
                  (vowls--semantic-request)
-                 (let ((w (if (window-live-p window) window (get-buffer-window buffer))))
-                   (when w (vowls--inlay-request w))))))))))
+                 (when-let* ((window (get-buffer-window buffer 'visible)))
+                   (vowls--inlay-request window)))))))))
 
 (defun vowls--display-notification (server method params)
   "Update tokens and hints based on METHOD and PARAMS from SERVER."
@@ -523,6 +537,11 @@ showing the buffer."
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
+           (when (eq server (plist-get vowls--semantic :server))
+             (vowls-token-cancel (plist-get vowls--semantic :token))
+             (setq vowls--semantic nil)
+             (font-lock-flush)
+             (vowls--schedule-display))
            (vowls-token-cancel (alist-get server vowls--inlay-tokens))
            (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens))
            (save-restriction

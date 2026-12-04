@@ -8,6 +8,7 @@ CONFIG is a JSON object:
   encoding          positionEncoding to choose: "utf-8", "utf-16" or "utf-32"
   delays            {method: seconds} to wait before answering
   hold              methods to hold until the fake/release notification
+  ignore_exit       keep running after receiving exit
   initialize_error  true to respond to initialize with an error
   completion        list of completion items
   completion_shape  "array" for CompletionItem[], "null" for no result
@@ -20,6 +21,7 @@ CONFIG is a JSON object:
   prepare_rename_error  true to reject prepareRename
   quickfixes        quick fix objects, with edits taken from their titles
   inlay_label       label of the inlay hint
+  semantic_tokens   data array for semantic tokens
   incomplete        true to mark completion answers incomplete
   references        list of locations
   formatting        list of text edits
@@ -112,7 +114,7 @@ def apply_change(text, change):
 
 
 def capabilities():
-    return {
+    result = {
         "positionEncoding": ENCODING,
         "textDocumentSync": CONFIG.get("sync", {"openClose": True, "change": 2, "save": {"includeText": False}}),
         "completionProvider": CONFIG.get("completion_provider",
@@ -129,6 +131,11 @@ def capabilities():
         "inlayHintProvider": True,
         "documentSymbolProvider": True,
     }
+    if "semantic_tokens" in CONFIG:
+        result["semanticTokensProvider"] = {
+            "full": True, "legend": {"tokenTypes": ["variable"], "tokenModifiers": []}
+        }
+    return result
 
 
 def whole_first_word(uri, text):
@@ -207,6 +214,8 @@ def answer(message):
         send({"jsonrpc": "2.0", "id": "applyEdit-1", "method": "workspace/applyEdit",
               "params": {"edit": {"changes": {uri: [whole_first_word(uri, "applied")]}}}})
         return None
+    if method == "textDocument/semanticTokens/full" and "semantic_tokens" in CONFIG:
+        return {"data": CONFIG["semantic_tokens"]}
     if method == "textDocument/inlayHint":
         return [{"position": {"line": 0, "character": 1}, "label": CONFIG.get("inlay_label", ": hint"), "kind": 1}]
     if method == "workspace/symbol":
@@ -292,7 +301,7 @@ def main():
         elif method == "fake/release":
             for request in HELD.pop(params["method"], []):
                 respond(request, 0)
-        elif method == "exit":
+        elif method == "exit" and not CONFIG.get("ignore_exit"):
             return
         elif method == "initialized" and CONFIG.get("watch"):
             send({"jsonrpc": "2.0", "id": "register-1", "method": "client/registerCapability",

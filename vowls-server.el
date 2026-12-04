@@ -111,6 +111,7 @@ RequestCancelled, ServerCancelled or ContentModified."
    (server-info :initform nil :accessor vowls-server-info)
    (status :initform 'starting :accessor vowls-server-status
            :documentation "One of `starting', `ready', `shutdown' and `exited'.")
+   (shutdown-timer :initform nil :accessor vowls-server--shutdown-timer)
    (queue :initform nil :accessor vowls-server--queue
           :documentation "Callbacks waiting for startup to finish, newest first.")
    (buffers :initform nil :accessor vowls-server-buffers
@@ -124,6 +125,9 @@ RequestCancelled, ServerCancelled or ContentModified."
    (registrations :initform nil :accessor vowls-server-registrations
                   :documentation "Alist of (ID . STATE) of dynamic registrations."))
   :documentation "A connection to one language server.")
+
+(defvar vowls--server-counter 0
+  "Sequence number used to give JSON-RPC connections separate buffers.")
 
 (defvar vowls--server-table (make-hash-table :test #'equal)
   "Map (PROJECT-ROOT . CONTACT) to the `vowls-server' started for them.")
@@ -426,7 +430,10 @@ Call `vowls-forget-partial-result-token' when the request is done."
   "Forget SERVER, whose process has exited."
   (let ((status (vowls-server-status server)))
     (unless (eq status 'exited)
-      (setf (vowls-server-status server) 'exited)
+      (when-let* ((timer (vowls-server--shutdown-timer server)))
+        (cancel-timer timer))
+      (setf (vowls-server-status server) 'exited
+            (vowls-server--shutdown-timer server) nil)
       (let ((key (vowls--server-key (vowls-server-project server)
                                     (vowls-server-contact server))))
         (when (eq (gethash key vowls--server-table) server)
@@ -451,9 +458,10 @@ optional plist with `:initializationOptions', `:vowls-features' and
         server
       (let* ((command (vowls--command contact))
              (plist (vowls--contact-plist contact))
-             (name (format "vowls: %s %s" (file-name-nondirectory (car command))
+             (name (format "vowls: %s %s #%d" (file-name-nondirectory (car command))
                            (file-name-nondirectory
-                            (directory-file-name (vowls--project-root project)))))
+                            (directory-file-name (vowls--project-root project)))
+                           (cl-incf vowls--server-counter)))
              (default-directory (vowls--project-root project)))
         (unless (executable-find (car command) t)
           (user-error "[vowls] Program not found: %s" (car command)))
@@ -478,14 +486,13 @@ optional plist with `:initializationOptions', `:vowls-features' and
 (defun vowls-server-shutdown (server)
   "Ask SERVER to shut down and exit, without waiting."
   (when (vowls-server-live-p server)
-    (setf (vowls-server-status server) 'shutdown)
+    (setf (vowls-server-status server) 'shutdown
+          (vowls-server--shutdown-timer server)
+          (run-at-time 3 nil #'delete-process (jsonrpc--process server)))
     (vowls--drain-server-queue server)
-    (jsonrpc-async-request
-     server :shutdown :jsonrpc-omit
-     :success-fn (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))
-     :error-fn (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))
-     :timeout 3
-     :timeout-fn (lambda () (ignore-errors (delete-process (jsonrpc--process server)))))))
+    (let ((exit (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))))
+      (jsonrpc-async-request server :shutdown :jsonrpc-omit
+                             :success-fn exit :error-fn exit :timeout nil))))
 
 (defun vowls-servers ()
   "Return the list of running servers."
@@ -524,8 +531,10 @@ SERVER is ready.  Nothing waits on the main thread."
                  (finish)
                  (funcall reject reason)))
              (cancel-remote ()
-               (when (and id (jsonrpc-running-p server))
-                 (ignore-errors (jsonrpc-notify server :$/cancelRequest (list :id id)))))
+               (when id
+                 (jsonrpc--remove server id)
+                 (when (jsonrpc-running-p server)
+                   (ignore-errors (jsonrpc-notify server :$/cancelRequest (list :id id))))))
              (expire ()
                (unless done
                  (cancel-remote)
