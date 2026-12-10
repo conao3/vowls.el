@@ -189,6 +189,12 @@ A change before MARKER makes the cache invalid.")
         (setq vowls--uri-cache (cons file (vowls-path-to-uri file))))
       (list :uri (cdr vowls--uri-cache)))))
 
+(defun vowls--opened-text-document ()
+  "Return the TextDocumentIdentifier of the open current buffer."
+  (if vowls--uri-cache
+      (list :uri (cdr vowls--uri-cache))
+    (vowls-text-document)))
+
 (defun vowls-position-params (&optional server pos)
   "Return TextDocumentPositionParams at POS for SERVER."
   (list :textDocument (vowls-text-document)
@@ -279,7 +285,7 @@ END leaves the region before it."
   (when vowls--pending-changes
     (let* ((changes (reverse vowls--pending-changes))
            (version vowls--version)
-           (doc (list :uri (plist-get (vowls-text-document) :uri) :version version))
+           (doc (list :uri (plist-get (vowls--opened-text-document) :uri) :version version))
            full-text)
       (setq vowls--pending-changes nil)
       (dolist (server vowls--opened)
@@ -378,7 +384,7 @@ the next change send the whole document."
   (when (memq server vowls--opened)
     (when (jsonrpc-running-p server)
       (jsonrpc-notify server :textDocument/didClose
-                      (list :textDocument (vowls-text-document))))
+                      (list :textDocument (vowls--opened-text-document))))
     (setf (vowls-server-buffers server)
           (delq (current-buffer) (vowls-server-buffers server)))
     (setq vowls--opened (delq server vowls--opened)
@@ -387,6 +393,15 @@ the next change send the whole document."
 (defun vowls--did-close ()
   "Close the document of the current buffer in its servers."
   (mapc #'vowls--close-document (copy-sequence vowls--opened)))
+
+(defun vowls--visited-file-changed ()
+  "Reopen the document of the current buffer under its new file name."
+  (when (and vowls--uri-cache
+             (not (equal (car vowls--uri-cache) (or buffer-file-name default-directory))))
+    (vowls-send-changes)
+    (vowls--did-close)
+    (setq vowls--uri-cache nil)
+    (dolist (server vowls--servers) (vowls--did-open server))))
 
 
 ;;; Text edits

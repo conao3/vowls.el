@@ -785,6 +785,59 @@ When STARTING is non-nil, revert before didOpen."
               (mapcar #'substring-no-properties
                       (vowls-tests--wait-until (lambda () (funcall table "fr" nil t)) 1)))))))
 
+;; VOWLS-02
+(defun vowls-tests--workspace-symbol-choice (nth)
+  "Return the candidates and the line of the xref after choosing the NTH workspace symbol."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :workspace_symbols [(:name "new" :containerName "A" :line 0)
+                                                      (:name "new" :containerName "B" :line 1)]))
+      "new\nnew\n"
+    (let (candidates xrefs)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt table &rest _)
+                   (setq candidates
+                         (mapcar #'substring-no-properties
+                                 (vowls-tests--wait-until (lambda () (funcall table "new" nil t)) 1)))
+                   (nth nth candidates)))
+                ((symbol-function 'xref-show-xrefs)
+                 (lambda (fetcher _) (setq xrefs (funcall fetcher)))))
+        (vowls-workspace-symbol)
+        (vowls-tests--wait-until (lambda () xrefs) 1)
+        (list candidates
+              (mapcar (lambda (xref) (xref-location-line (xref-item-location xref))) xrefs))))))
+
+(cort-deftest vowls/workspace-symbol
+  '((:equal (vowls-tests--workspace-symbol-choice 1)
+            '(("new  A  test.txt:1" "new  B  test.txt:2") (2)))
+    (:equal (vowls-tests--workspace-symbol-choice 0)
+            '(("new  A  test.txt:1" "new  B  test.txt:2") (1)))))
+
+;; VOWLS-01
+(defun vowls-tests--set-visited-file-name ()
+  "Return the document notifications around a change of the visited file of a buffer."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
+    (let* ((server (car vowls--servers))
+           (old (plist-get (vowls-text-document) :uri)))
+      (goto-char (point-max))
+      (insert "b")
+      (set-visited-file-name (expand-file-name "b.txt" dir))
+      (insert "c")
+      (vowls-send-changes)
+      (let ((new (plist-get (vowls-text-document) :uri)))
+        (list (and (memq server vowls--opened) t)
+              (mapcar (pcase-lambda (`[,method ,uri])
+                        (list method (cond ((equal uri old) 'old) ((equal uri new) 'new) (t uri))))
+                      (plist-get (vowls-tests--log server) :documents))
+              (vowls-tests--wait (vowls-request server 'fake/text (list :uri old)))
+              (vowls-tests--server-text server))))))
+
+(cort-deftest vowls/set-visited-file-name
+  '((:equal (vowls-tests--set-visited-file-name)
+            '(t (("textDocument/didOpen" old) ("textDocument/didChange" old)
+                   ("textDocument/didClose" old) ("textDocument/didOpen" new)
+                   ("textDocument/didChange" new))
+              nil "a\nbc"))))
+
 (defun vowls-tests--retry-after-kill ()
   "Return the answers and request count when a retry loses its source buffer."
   (vowls-tests--with-buffer
@@ -800,7 +853,7 @@ When STARTING is non-nil, revert before didOpen."
                       :test #'equal)))))
 
 (cort-deftest vowls/request-origin
-  '((:equal (vowls-tests--other-buffer) '(t ("fred")))
+  '((:equal (vowls-tests--other-buffer) '(t ("fred  test.txt:2")))
     (:equal (vowls-tests--retry-after-kill) '(nil 1))))
 
 (defun vowls-tests--startup-failure (exit)
@@ -995,6 +1048,24 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
           (cl-assert (vowls-tests--wait-until (lambda () (= (length shown) 2)) 1))
           (list eldoc-documentation-strategy (seq-take eldoc-documentation-functions 2)
                 calls (sort shown #'string<)))))))
+
+;; VOWLS-03
+(defun vowls-tests--eldoc-restore (eldoc)
+  "Return the ElDoc state after `vowls-mode' turns on and off with `eldoc-mode' ELDOC."
+  (let ((eldoc-documentation-strategy #'eldoc-documentation-default))
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
+      (vowls-mode -1)
+      (kill-local-variable 'eldoc-documentation-strategy)
+      (eldoc-mode (if eldoc 1 -1))
+      (vowls-mode 1)
+      (let ((during (list (local-variable-p 'eldoc-documentation-strategy) (and eldoc-mode t))))
+        (vowls-mode -1)
+        (list during
+              (list (local-variable-p 'eldoc-documentation-strategy) (and eldoc-mode t)))))))
+
+(cort-deftest vowls/eldoc-restore
+  '((:equal (vowls-tests--eldoc-restore nil) '((t t) (nil nil)))
+    (:equal (vowls-tests--eldoc-restore t) '((t t) (nil t)))))
 
 (defun vowls-tests--eldoc-empty (stale)
   "Return the callbacks of a hover request with an empty or STALE response."
