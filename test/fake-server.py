@@ -29,11 +29,14 @@ CONFIG is a JSON object:
   content_modified  list of methods whose first request fails with ContentModified
   partial           true to send references as partial results
   watch             true to register a watcher of **/*.txt after initialization
+  workspace_symbols  symbols answered to workspace/symbol, {name, containerName, line},
+                    located in the first opened document
 
 Besides LSP, it answers these requests:
 
   fake/text       the text of a document as the server sees it ({"uri": ...})
-  fake/log        received methods, request params of interest, and cancelled ids
+  fake/log        received methods, document notifications, request params of interest,
+                  and cancelled ids
   fake/publish    send one publishDiagnostics notification using the given params
   fake/request    send a request to the client with the given id, method and params
   fake/release    release pending and future requests for {"method": ...}
@@ -48,6 +51,7 @@ LOCK = threading.Lock()
 DOCS = {}
 LOG = []
 OPENED = []
+DOCUMENT_EVENTS = []
 SAVES = []
 WATCH_CHANGES = []
 ACTION_CONTEXTS = []
@@ -218,6 +222,12 @@ def answer(message):
         return {"data": CONFIG["semantic_tokens"]}
     if method == "textDocument/inlayHint":
         return [{"position": {"line": 0, "character": 1}, "label": CONFIG.get("inlay_label", ": hint"), "kind": 1}]
+    if method == "workspace/symbol" and "workspace_symbols" in CONFIG:
+        uri = first_uri()
+        return [{"name": sym["name"], "kind": 12, "containerName": sym.get("containerName", ""),
+                 "location": {"uri": uri, "range": {"start": {"line": sym["line"], "character": 0},
+                                                    "end": {"line": sym["line"], "character": 1}}}}
+                for sym in CONFIG["workspace_symbols"]]
     if method == "workspace/symbol":
         uri = first_uri()
         return [{"name": "fred", "kind": 12,
@@ -229,7 +239,8 @@ def answer(message):
     if method == "fake/text":
         return DOCS.get(params["uri"])
     if method == "fake/log":
-        return {"methods": list(LOG), "opened": list(OPENED), "cancelled": sorted(CANCELLED),
+        return {"methods": list(LOG), "opened": list(OPENED), "documents": list(DOCUMENT_EVENTS),
+                "cancelled": sorted(CANCELLED),
                 "saves": list(SAVES), "watched": list(WATCH_CHANGES), "actions": list(ACTION_CONTEXTS),
                 "commands": list(COMMAND_PARAMS), "responses": list(RESPONSES)}
     if method == "fake/publish":
@@ -293,6 +304,8 @@ def main():
             continue
         LOG.append(method)
         params = message.get("params") or {}
+        if method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
+            DOCUMENT_EVENTS.append([method, params["textDocument"]["uri"]])
         if "id" in message:
             if method in HELD:
                 HELD[method].append(message)

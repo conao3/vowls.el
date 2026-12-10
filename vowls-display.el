@@ -775,10 +775,18 @@ Directories are added a few at a time from timers."
 
 ;;; Setup
 
+(defvar-local vowls--eldoc-changes nil
+  "ElDoc settings that `vowls--display-setup' changed.
+`strategy' and `local-strategy' mean it set the strategy over the
+global or a local default, and `mode' that it enabled `eldoc-mode'.")
+
 (defun vowls--display-setup ()
   "Set up eldoc, semantic tokens, inlay hints and imenu in the current buffer."
   (when (eq eldoc-documentation-strategy #'eldoc-documentation-default)
+    (cl-pushnew (if (local-variable-p 'eldoc-documentation-strategy) 'local-strategy 'strategy)
+                vowls--eldoc-changes)
     (setq-local eldoc-documentation-strategy #'eldoc-documentation-compose-eagerly))
+  (unless eldoc-mode (cl-pushnew 'mode vowls--eldoc-changes))
   (add-hook 'eldoc-documentation-functions #'vowls-eldoc-hover nil t)
   (add-hook 'eldoc-documentation-functions #'vowls-eldoc-signature nil t)
   (add-hook 'pre-command-hook #'vowls--eldoc-cancel nil t)
@@ -802,6 +810,13 @@ Directories are added a few at a time from timers."
   (remove-hook 'window-size-change-functions #'vowls--window-scroll t)
   (remove-hook 'window-buffer-change-functions #'vowls--window-scroll t)
   (kill-local-variable 'imenu-create-index-function)
+  (when (eq eldoc-documentation-strategy #'eldoc-documentation-compose-eagerly)
+    (cond ((memq 'strategy vowls--eldoc-changes)
+           (kill-local-variable 'eldoc-documentation-strategy))
+          ((memq 'local-strategy vowls--eldoc-changes)
+           (setq-local eldoc-documentation-strategy #'eldoc-documentation-default))))
+  (when (memq 'mode vowls--eldoc-changes) (eldoc-mode -1))
+  (setq vowls--eldoc-changes nil)
   (vowls--eldoc-cancel)
   (vowls-token-cancel (plist-get vowls--semantic :token))
   (when vowls--display-timer (cancel-timer vowls--display-timer))

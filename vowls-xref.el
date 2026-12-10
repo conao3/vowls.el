@@ -419,12 +419,31 @@ results add them to the list as they come."
 (defvar vowls--workspace-symbol-state nil
   "(QUERY TOKEN . CANDIDATES) of the workspace symbol search in the minibuffer.")
 
+(defun vowls--workspace-symbol-label (sym server)
+  "Return NAME  CONTAINER  FILE:LINE of the workspace symbol SYM of SERVER."
+  (let* ((location (plist-get sym :location))
+         (uri (plist-get location :uri))
+         (line (plist-get (plist-get (plist-get location :range) :start) :line))
+         (container (plist-get sym :containerName)))
+    (string-join
+     (delq nil (list (plist-get sym :name)
+                     (and (stringp container) (not (string-empty-p container)) container)
+                     (and uri
+                          (concat (file-relative-name
+                                   (vowls-uri-to-path uri server)
+                                   (project-root (vowls-server-project server)))
+                                  (and line (format ":%d" (1+ line)))))))
+     "  ")))
+
 (defun vowls--workspace-symbol-candidates (results)
-  "Return the candidates of the workspace symbol RESULTS."
-  (cl-loop for (server . symbols) in results
-           nconc (cl-loop for sym across (or symbols [])
-                          collect (propertize (plist-get sym :name)
-                                              'vowls-symbol sym 'vowls-server server))))
+  "Return the candidates of the workspace symbol RESULTS, one distinct string each."
+  (let ((seen (make-hash-table :test #'equal)))
+    (cl-loop for (server . symbols) in results
+             nconc (cl-loop for sym across (or symbols [])
+                            collect (let* ((label (vowls--workspace-symbol-label sym server))
+                                           (count (puthash label (1+ (gethash label seen 0)) seen)))
+                                      (propertize (if (> count 1) (format "%s <%d>" label count) label)
+                                                  'vowls-symbol sym 'vowls-server server))))))
 
 (defun vowls--workspace-symbol-table (buffer)
   "Return a completion table of the workspace symbols of the servers of BUFFER."
@@ -461,15 +480,13 @@ results add them to the list as they come."
   (interactive)
   (let* ((vowls--workspace-symbol-state nil)
          (choice (completing-read "Symbol: " (vowls--workspace-symbol-table (current-buffer))))
-         (sym (get-text-property 0 'vowls-symbol
-                                 (or (car (member choice (cddr vowls--workspace-symbol-state)))
-                                     choice)))
-         (server (get-text-property 0 'vowls-server
-                                    (or (car (member choice (cddr vowls--workspace-symbol-state)))
-                                        choice))))
+         (candidate (or (car (member choice (cddr vowls--workspace-symbol-state))) choice))
+         (sym (get-text-property 0 'vowls-symbol candidate))
+         (server (get-text-property 0 'vowls-server candidate)))
     (unless sym (user-error "[vowls] No such symbol: %s" choice))
     (vowls-ignore-cancelled
-     (vow-then (vowls--xrefs-soon (list (cons server (list (plist-get sym :location)))) choice)
+     (vow-then (vowls--xrefs-soon (list (cons server (list (plist-get sym :location))))
+                                  (plist-get sym :name))
                (lambda (xrefs) (xref-show-xrefs (lambda () xrefs) nil))))))
 
 (defun vowls--xref-setup ()
