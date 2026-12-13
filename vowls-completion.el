@@ -509,7 +509,7 @@ FIELD-END defaults to point.  ANSWER records the original request line."
     (goto-char beg)
     (delete-region beg end)
     (if (and snippet (fboundp 'yas-expand-snippet))
-        (funcall 'yas-expand-snippet text)
+        (funcall #'yas-expand-snippet text)
       (insert (if snippet (vowls--snippet-to-text text) text)))))
 
 (defun vowls--completion-exit (session &optional field-end)
@@ -610,6 +610,7 @@ arrive."
 (defvar completion-in-region-mode)
 (declare-function corfu--exhibit "corfu")
 (declare-function corfu-auto--complete-deferred "corfu-auto")
+(declare-function yas-expand-snippet "yasnippet")
 
 (defun vowls-completion-refresh-corfu ()
   "Show the candidates that arrived in corfu.
