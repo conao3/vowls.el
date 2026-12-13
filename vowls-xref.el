@@ -466,14 +466,17 @@ results add them to the list as they come."
                              (vowls--refresh-minibuffer))))))))
         (complete-with-action action (cddr vowls--workspace-symbol-state) "" pred)))))
 
+(declare-function vertico--exhibit "vertico")
+(declare-function icomplete-exhibit "icomplete")
+
 (defun vowls--refresh-minibuffer ()
   "Redraw the completions of the active minibuffer."
   (when-let* ((window (active-minibuffer-window)))
     (with-selected-window window
       (cond ((and (bound-and-true-p vertico-mode) (fboundp 'vertico--exhibit))
-             (funcall 'vertico--exhibit))
+             (funcall #'vertico--exhibit))
             ((and (bound-and-true-p icomplete-mode) (fboundp 'icomplete-exhibit))
-             (funcall 'icomplete-exhibit))))))
+             (funcall #'icomplete-exhibit))))))
 
 (defun vowls-workspace-symbol ()
   "Jump to a symbol of the workspace, asking the servers as the input changes."
