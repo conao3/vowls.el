@@ -255,6 +255,7 @@ An empty options object counts as present."
     :implementation '(:dynamicRegistration :json-false :linkSupport t)
     :typeDefinition '(:dynamicRegistration :json-false :linkSupport t)
     :documentSymbol '(:dynamicRegistration :json-false :hierarchicalDocumentSymbolSupport t)
+    :documentHighlight '(:dynamicRegistration :json-false)
     :codeAction '(:dynamicRegistration :json-false
                   :resolveSupport (:properties ["edit" "command"])
                   :dataSupport t
@@ -270,7 +271,7 @@ An empty options object counts as present."
     :semanticTokens (list :dynamicRegistration :json-false
                           :requests '(:full (:delta t))
                           :overlappingTokenSupport t
-                          :multilineTokenSupport t
+                          :multilineTokenSupport :json-false
                           :tokenTypes (vconcat (mapcar #'car vowls-semantic-token-faces))
                           :tokenModifiers (vconcat (mapcar #'car vowls-semantic-token-modifier-faces))
                           :formats ["relative"])

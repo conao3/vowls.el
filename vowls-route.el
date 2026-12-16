@@ -50,6 +50,7 @@
     (:semantic-tokens . :semanticTokensProvider)
     (:inlay-hints . :inlayHintProvider)
     (:document-symbol . :documentSymbolProvider)
+    (:document-highlight . :documentHighlightProvider)
     (:workspace-symbol . :workspaceSymbolProvider))
   "Alist of (FEATURE . CAPABILITY): the server capability each feature needs.
 A capability of t means every server may provide the feature.")

@@ -525,6 +525,62 @@ Return the number of references and whether the source window stayed selected."
     (list (length (xref-backend-apropos 'vowls "fr"))
           (mapcar #'car (vowls-imenu-create-index)))))
 
+(defconst vowls-tests--highlights
+  [(:range (:start (:line 0 :character 2) :end (:line 0 :character 3)) :kind 3)
+   (:range (:start (:line 0 :character 4) :end (:line 0 :character 5)) :kind 2)]
+  "Document highlight ranges for a UTF-16 test document.")
+
+(defun vowls-tests--document-highlights ()
+  "Return the highlight ranges, faces, routing and cleanup after point moves."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :encoding "utf-8" :document_highlights [])
+            (append (vowls-tests--contact :encoding "utf-16" :document_highlights
+                                          vowls-tests--highlights
+                                          :hold ["textDocument/documentHighlight"])
+                    '(:vowls-priority 1)))
+      "😀x x\n"
+    (let* ((primary (car vowls--servers))
+           (secondary (cadr vowls--servers))
+           (request (vowls-highlight-symbol))
+           (pending (vow-state request)))
+      (vowls-tests--release primary "textDocument/documentHighlight")
+      (vowls-tests--wait request)
+      (let ((highlights (mapcar (lambda (overlay)
+                                  (list (overlay-start overlay) (overlay-end overlay)
+                                        (overlay-get overlay 'face)))
+                                (reverse vowls--symbol-highlight-overlays)))
+            (other (plist-get (vowls-tests--log secondary) :methods)))
+        (forward-char)
+        (vowls--clear-symbol-highlights-on-move)
+        (list pending highlights
+              (seq-contains-p other "textDocument/documentHighlight")
+              vowls--symbol-highlight-overlays)))))
+
+(defun vowls-tests--cancel-document-highlights (action)
+  "Return whether ACTION cancels pending highlights without painting them."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :document_highlights vowls-tests--highlights
+                                 :hold ["textDocument/documentHighlight"]))
+      "😀x x\n"
+    (let* ((server (car vowls--servers))
+           (request (vowls-highlight-symbol))
+           (token (nth 2 vowls--symbol-highlight)))
+      (pcase action
+        ('edit (insert "prefix "))
+        ('rename (set-visited-file-name (expand-file-name "renamed.txt" dir) t)))
+      (vowls-tests--release server "textDocument/documentHighlight")
+      (vowls-tests--wait request)
+      (list (vowls-token-cancelled token) vowls--symbol-highlight
+            vowls--symbol-highlight-overlays))))
+
+(cort-deftest vowls/document-highlights
+  '((:equal (vowls-tests--document-highlights)
+            '(pending ((2 3 vowls-document-highlight-write) (4 5 vowls-document-highlight))
+                      nil nil))
+    (:equal (vowls-tests--cancel-document-highlights 'edit) '(t nil nil))
+    (:equal (vowls-tests--cancel-document-highlights 'rename) '(t nil nil))
+    (:eq (lookup-key vowls-mode-map (kbd "C-c C-l h")) #'vowls-highlight-symbol)))
+
 (defun vowls-tests--eldoc ()
   "Return the hover and the signature eldoc shows at point."
   (vowls-tests--with-buffer (list (vowls-tests--contact)) "f(a, b)\n"
@@ -1593,6 +1649,45 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 (cort-deftest vowls/multi-inlay
   '((:equal (vowls-tests--multi-inlay) '(2 ("A" "B") ("B")))))
 
+(defun vowls-tests--semantic-refresh ()
+  "Return clipped token faces, fallback routing and the state after a null reply."
+  (vowls-tests--with-buffer
+      (list (append (vowls-tests--contact :semantic_tokens [] :semantic_range_only t)
+                    '(:vowls-priority 1))
+            (vowls-tests--contact :semantic_tokens [0 2 2 0 0 0 4 2 0 0]))
+      "a bcde gh"
+    (setq-local vowls-semantic-tokens t)
+    (let ((range-only (car vowls--servers)) (full (cadr vowls--servers)))
+      (vowls-tests--wait (vowls--semantic-request))
+      (vowls--semantic-paint 1 4)
+      (let ((faces (mapcar (lambda (pos) (get-text-property pos 'face)) '(3 4 7)))
+            (received (eq full (plist-get vowls--semantic :server)))
+            (unsupported (seq-contains-p (plist-get (vowls-tests--log range-only) :methods)
+                                         "textDocument/semanticTokens/full")))
+        (cl-letf (((symbol-function 'vowls-request) (lambda (&rest _) (vow-resolved nil))))
+          (vowls-tests--wait (vowls--semantic-request)))
+        (list faces received unsupported vowls--semantic vowls--semantic-pending)))))
+
+(defun vowls-tests--semantic-rename ()
+  "Return whether reopening the document cancels a pending semantic request."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :semantic_tokens [0 0 1 0 0]
+                                 :hold ["textDocument/semanticTokens/full"]))
+      "abc"
+    (setq-local vowls-semantic-tokens t)
+    (let* ((server (car vowls--servers))
+           (request (vowls--semantic-request))
+           (token (cdr vowls--semantic-pending)))
+      (set-visited-file-name (expand-file-name "renamed.txt" dir) t)
+      (vowls-tests--release server "textDocument/semanticTokens/full")
+      (vowls-tests--wait request)
+      (list (vowls-token-cancelled token) vowls--semantic vowls--semantic-pending))))
+
+(cort-deftest vowls/semantic-refresh
+  '((:equal (vowls-tests--semantic-refresh)
+            '((vowls-semantic-variable nil nil) t nil nil nil))
+    (:equal (vowls-tests--semantic-rename) '(t nil nil))))
+
 (defun vowls-tests--semantic-crash ()
   "Return the semantic tokens that remain after their server has crashed."
   (let ((vowls-autoreconnect nil))
@@ -1841,8 +1936,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
     (:equal (vowls-tests--quickfix [(:title "One") (:title "Two")]) '("One\n" 1 ["quickfix"]))
     (:eq (lookup-key vowls-mode-map (kbd "C-c C-l .")) #'vowls-code-action-quickfix)
     (:eq (plist-get (plist-get (plist-get (vowls--client-capabilities) :textDocument) :rename)
-                    :prepareSupport) t)
-    (:eq (assq :document-highlight vowls-feature-capabilities) nil)))
+                    :prepareSupport) t)))
 
 (defun vowls-tests--execute-command-arguments ()
   "Return wire params for commands from code actions and completion."

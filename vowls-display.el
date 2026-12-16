@@ -253,13 +253,80 @@ CALLBACK receives the ElDoc text."
   (setq vowls--eldoc-tokens nil))
 
 
+;;; Document highlights
+
+(defface vowls-document-highlight '((t :inherit highlight))
+  "Face for text and read occurrences of the symbol at point."
+  :group 'vowls)
+
+(defface vowls-document-highlight-write '((t :inherit vowls-document-highlight :weight bold))
+  "Face for write occurrences of the symbol at point."
+  :group 'vowls)
+
+(defvar-local vowls--symbol-highlight nil
+  "List (SERVER POINT TOKEN) of the active document highlight.")
+
+(defvar-local vowls--symbol-highlight-overlays nil
+  "Overlays of the active document highlight.")
+
+(defun vowls--clear-symbol-highlights (&rest _)
+  "Cancel the current document highlight and remove its overlays."
+  (let ((request vowls--symbol-highlight))
+    (setq vowls--symbol-highlight nil)
+    (vowls-token-cancel (nth 2 request)))
+  (mapc #'delete-overlay vowls--symbol-highlight-overlays)
+  (setq vowls--symbol-highlight-overlays nil))
+
+(defun vowls--clear-symbol-highlights-on-move ()
+  "Clear document highlights when point moves."
+  (when (and vowls--symbol-highlight (/= (point) (cadr vowls--symbol-highlight)))
+    (vowls--clear-symbol-highlights)))
+
+(defun vowls-highlight-symbol ()
+  "Highlight occurrences of the symbol at point in this document.
+Ask the highest-priority server that supports document highlights.
+Highlights are removed when point moves or the document changes."
+  (interactive)
+  (let ((server (or (vowls-server-for :document-highlight)
+                    (user-error "[vowls] No server supports document highlights")))
+        (buffer (current-buffer))
+        (tick (buffer-chars-modified-tick))
+        (position (point))
+        (token (vowls-token-create)))
+    (vowls--clear-symbol-highlights)
+    (let ((request (list server position token)))
+      (setq vowls--symbol-highlight request)
+      (vowls-ignore-cancelled
+       (vow-then
+        (vowls-request server :textDocument/documentHighlight
+                       (vowls-position-params server position) :token token)
+        (lambda (highlights)
+          (when (buffer-live-p buffer)
+            (with-current-buffer buffer
+              (when (and (eq request vowls--symbol-highlight)
+                         (= tick (buffer-chars-modified-tick)) (= position (point))
+                         (memq server vowls--opened) (vowls-server-ready-p server))
+                (save-restriction
+                  (widen)
+                  (seq-doseq (highlight highlights)
+                    (let ((region (vowls-lsp-range-to-region (plist-get highlight :range) server)))
+                      (when (< (car region) (cdr region))
+                        (let ((overlay (make-overlay (car region) (cdr region))))
+                          (overlay-put overlay 'face (if (eql (plist-get highlight :kind) 3)
+                                                        'vowls-document-highlight-write
+                                                      'vowls-document-highlight))
+                          (push overlay vowls--symbol-highlight-overlays)))))))))))))))
+
+
 ;;; Semantic tokens
 
 (defvar-local vowls--semantic nil
   "Plist of the semantic tokens of the current buffer.
 :server, :version and :data of the latest answer, :lines the index
-of the first token of each line, :result-id, and :token of the
-request in flight.")
+of the first token of each line, :result-id.")
+
+(defvar-local vowls--semantic-pending nil
+  "Cons (SERVER . TOKEN) of the semantic token request in flight.")
 
 (defvar-local vowls--display-timer nil)
 
@@ -329,15 +396,16 @@ Painting starts at the first token of the line of BEG."
                   (when (<= bol end)
                     (goto-char bol)
                     (vowls--move-to-column column encoding)
-                    (let ((tbeg (point)))
+                    (let ((from (max (point) beg)))
                       (vowls--move-to-column (aref data (+ j 2)) encoding)
-                      (when (and (< tbeg (point)) (> (point) beg))
-                        (let* ((key (cons (aref data (+ j 3)) (aref data (+ j 4))))
-                               (faces (or (gethash key cache)
-                                          (puthash key (vowls--semantic-faces server (car key) (cdr key))
-                                                   cache))))
-                          (dolist (f faces)
-                            (add-face-text-property (max tbeg beg) (min (point) end) f))))))
+                      (let ((to (min (point) end)))
+                        (when (< from to)
+                          (let* ((key (cons (aref data (+ j 3)) (aref data (+ j 4))))
+                                 (faces (or (gethash key cache)
+                                            (puthash key (vowls--semantic-faces server (car key) (cdr key))
+                                                     cache))))
+                            (dolist (f faces)
+                              (add-face-text-property from to f)))))))
                   (setq i (1+ i)))))))))))
 
 (defun vowls--semantic-font-lock (limit)
@@ -357,45 +425,70 @@ Painting starts at the first token of the line of BEG."
     (push (substring data pos) parts)
     (apply #'vconcat (nreverse parts))))
 
+(defun vowls--semantic-flush ()
+  "Invalidate font-lock for the full document."
+  (save-restriction
+    (widen)
+    (font-lock-flush)))
+
+(defun vowls--semantic-cancel ()
+  "Cancel the current semantic token request."
+  (let ((pending vowls--semantic-pending))
+    (setq vowls--semantic-pending nil)
+    (vowls-token-cancel (cdr pending))))
+
 (defun vowls--semantic-request ()
   "Ask for the semantic tokens of the current version and repaint when they arrive."
-  (when-let* ((server (and vowls-semantic-tokens (vowls-server-for :semantic-tokens))))
+  (when-let* ((server
+               (and vowls-semantic-tokens
+                    (cl-find-if (lambda (s)
+                                  (and (vowls-server-ready-p s)
+                                       (vowls-server-capable-p s :semanticTokensProvider :full)))
+                                (vowls-servers-for :semantic-tokens)))))
     (let* ((buffer (current-buffer))
            (version vowls--version)
            (old vowls--semantic)
            (delta (and (eq (plist-get old :server) server)
                        (plist-get old :result-id)
                        (vowls-server-capable-p server :semanticTokensProvider :full :delta)))
-           (token (vowls-token-create)))
-      (vowls-token-cancel (plist-get old :token))
-      (setq vowls--semantic (plist-put vowls--semantic :token token))
+           (token (vowls-token-create))
+           (pending (cons server token)))
+      (vowls--semantic-cancel)
+      (setq vowls--semantic-pending pending)
       (vowls-ignore-cancelled
-       (vow-then
-        (vowls-request server (if delta :textDocument/semanticTokens/full/delta
-                                :textDocument/semanticTokens/full)
-                       (append (list :textDocument (vowls-text-document))
-                               (when delta (list :previousResultId (plist-get old :result-id))))
-                       :token token)
-        (lambda (answer)
-          (when (and answer (buffer-live-p buffer))
+       (vow-finally
+        (vow-then
+         (vowls-request server (if delta :textDocument/semanticTokens/full/delta
+                                 :textDocument/semanticTokens/full)
+                        (append (list :textDocument (vowls-text-document))
+                                (when delta (list :previousResultId (plist-get old :result-id))))
+                        :token token)
+         (lambda (answer)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (when (and (= version vowls--version)
+                          (vowls-server-ready-p server)
+                          (memq server vowls--servers)
+                          (eq pending vowls--semantic-pending))
+                 (setq vowls--semantic
+                       (when answer
+                         (let ((data (if (plist-member answer :edits)
+                                         (vowls--semantic-apply-delta (plist-get old :data)
+                                                                      (plist-get answer :edits))
+                                       (plist-get answer :data))))
+                           (list :server server :version version :data data
+                                 :index (vowls--semantic-index data)
+                                 :faces (or (and (eq (plist-get old :server) server)
+                                                 (plist-get old :faces))
+                                            (make-hash-table :test #'equal))
+                                 :result-id (plist-get answer :resultId)))))
+                 (vowls--semantic-flush)))))
+         (vowls--display-dropped buffer))
+        (lambda ()
+          (when (buffer-live-p buffer)
             (with-current-buffer buffer
-              (when (and (= version vowls--version)
-                         (vowls-server-ready-p server)
-                         (memq server vowls--servers)
-                         (eq token (plist-get vowls--semantic :token)))
-                (let ((data (if (plist-member answer :edits)
-                                (vowls--semantic-apply-delta (plist-get old :data)
-                                                             (plist-get answer :edits))
-                              (plist-get answer :data))))
-                  (setq vowls--semantic
-                        (list :server server :version version :data data
-                              :index (vowls--semantic-index data)
-                              :faces (or (and (eq (plist-get old :server) server)
-                                              (plist-get old :faces))
-                                         (make-hash-table :test #'equal))
-                              :result-id (plist-get answer :resultId)))
-                  (font-lock-flush))))))
-        (vowls--display-dropped buffer))
+              (when (eq pending vowls--semantic-pending)
+                (setq vowls--semantic-pending nil))))))
        #'ignore))))
 
 
@@ -530,17 +623,26 @@ changed, is sent again once Emacs is idle."
                    (vowls--inlay-request window)))))))))
 
 (defun vowls--remove-server-display (server)
-  "Remove hints and semantic tokens from SERVER in the current buffer."
+  "Remove highlights, hints and tokens from SERVER in the current buffer."
+  (when (eq server (car vowls--symbol-highlight))
+    (vowls--clear-symbol-highlights))
   (vowls-token-cancel (alist-get server vowls--inlay-tokens))
   (setq vowls--inlay-tokens (assq-delete-all server vowls--inlay-tokens))
   (save-restriction
     (widen)
-    (vowls--delete-inlay-hints (point-min) (point-max) server)
-    (when (eq server (plist-get vowls--semantic :server))
-      (vowls-token-cancel (plist-get vowls--semantic :token))
+    (vowls--delete-inlay-hints (point-min) (point-max) server))
+  (let ((pending (eq server (car vowls--semantic-pending)))
+        (painted (eq server (plist-get vowls--semantic :server))))
+    (when pending (vowls--semantic-cancel))
+    (when painted
       (setq vowls--semantic nil)
-      (font-lock-flush)
-      (vowls--schedule-display))))
+      (vowls--semantic-flush))
+    (when (or pending painted) (vowls--schedule-display))))
+
+(defun vowls--display-file-changed ()
+  "Discard display state for the old name of the current buffer."
+  (dolist (server vowls--servers)
+    (vowls--remove-server-display server)))
 
 (defun vowls--display-notification (server method params)
   "Update tokens and hints based on METHOD and PARAMS from SERVER."
@@ -790,6 +892,9 @@ global or a local default, and `mode' that it enabled `eldoc-mode'.")
   (add-hook 'eldoc-documentation-functions #'vowls-eldoc-hover nil t)
   (add-hook 'eldoc-documentation-functions #'vowls-eldoc-signature nil t)
   (add-hook 'pre-command-hook #'vowls--eldoc-cancel nil t)
+  (add-hook 'post-command-hook #'vowls--clear-symbol-highlights-on-move nil t)
+  (add-hook 'vowls-document-change-functions #'vowls--clear-symbol-highlights nil t)
+  (add-hook 'after-set-visited-file-name-hook #'vowls--display-file-changed nil t)
   (eldoc-mode 1)
   (font-lock-add-keywords nil '((vowls--semantic-font-lock)) 'append)
   (add-hook 'vowls-document-send-functions #'vowls--schedule-display nil t)
@@ -804,6 +909,9 @@ global or a local default, and `mode' that it enabled `eldoc-mode'.")
   (remove-hook 'eldoc-documentation-functions #'vowls-eldoc-signature t)
   (remove-hook 'eldoc-documentation-functions #'vowls-eldoc-hover t)
   (remove-hook 'pre-command-hook #'vowls--eldoc-cancel t)
+  (remove-hook 'post-command-hook #'vowls--clear-symbol-highlights-on-move t)
+  (remove-hook 'vowls-document-change-functions #'vowls--clear-symbol-highlights t)
+  (remove-hook 'after-set-visited-file-name-hook #'vowls--display-file-changed t)
   (font-lock-remove-keywords nil '((vowls--semantic-font-lock)))
   (remove-hook 'vowls-document-send-functions #'vowls--schedule-display t)
   (remove-hook 'window-scroll-functions #'vowls--window-scroll t)
@@ -818,7 +926,8 @@ global or a local default, and `mode' that it enabled `eldoc-mode'.")
   (when (memq 'mode vowls--eldoc-changes) (eldoc-mode -1))
   (setq vowls--eldoc-changes nil)
   (vowls--eldoc-cancel)
-  (vowls-token-cancel (plist-get vowls--semantic :token))
+  (vowls--clear-symbol-highlights)
+  (vowls--semantic-cancel)
   (when vowls--display-timer (cancel-timer vowls--display-timer))
   (vowls-token-cancel vowls--imenu-token)
   (dolist (entry vowls--inlay-tokens) (vowls-token-cancel (cdr entry)))
@@ -828,7 +937,7 @@ global or a local default, and `mode' that it enabled `eldoc-mode'.")
   (setq vowls--semantic nil vowls--display-timer nil
         vowls--imenu-token nil vowls--inlay-tokens nil
         vowls--imenu-index nil)
-  (font-lock-flush))
+  (vowls--semantic-flush))
 
 (provide 'vowls-display)
 

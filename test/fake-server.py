@@ -21,6 +21,8 @@ CONFIG is a JSON object:
   prepare_rename_error  true to reject prepareRename
   quickfixes        quick fix objects, with edits taken from their titles
   inlay_label       label of the inlay hint
+  document_highlights  highlights returned by documentHighlight, or null
+  semantic_range_only  advertise only range support for semantic tokens
   semantic_tokens   data array for semantic tokens
   incomplete        true to mark completion answers incomplete
   references        list of locations
@@ -135,9 +137,12 @@ def capabilities():
         "inlayHintProvider": True,
         "documentSymbolProvider": True,
     }
+    if "document_highlights" in CONFIG:
+        result["documentHighlightProvider"] = True
     if "semantic_tokens" in CONFIG:
         result["semanticTokensProvider"] = {
-            "full": True, "legend": {"tokenTypes": ["variable"], "tokenModifiers": []}
+            "legend": {"tokenTypes": ["variable"], "tokenModifiers": []},
+            "range" if CONFIG.get("semantic_range_only") else "full": True,
         }
     return result
 
@@ -233,6 +238,8 @@ def answer(message):
         return [{"name": "fred", "kind": 12,
                  "location": {"uri": uri, "range": {"start": {"line": 1, "character": 0},
                                                     "end": {"line": 1, "character": 4}}}}]
+    if method == "textDocument/documentHighlight":
+        return CONFIG["document_highlights"]
     if method == "textDocument/documentSymbol":
         rng = {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}
         return [{"name": "fred", "kind": 12, "range": rng, "selectionRange": rng}]

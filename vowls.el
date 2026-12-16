@@ -92,6 +92,7 @@ Nil disables automatic reconnection after an unexpected exit."
   "C-c C-l ." #'vowls-code-action-quickfix
   "C-c C-l f" #'vowls-format
   "C-c C-l s" #'vowls-workspace-symbol
+  "C-c C-l h" #'vowls-highlight-symbol
   "C-c C-l q" #'vowls-shutdown)
 
 

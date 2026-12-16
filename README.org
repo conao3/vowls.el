@@ -91,10 +91,14 @@ background.  In =rust-mode=, rust-analyzer comes from
 | =C-c C-l a=     | =vowls-code-actions=       | Offer the code actions of every server                     |
 | =C-c C-l .=     | =vowls-code-action-quickfix= | Apply the sole or sole preferred quick fix, or offer a choice |
 | =C-c C-l s=     | =vowls-workspace-symbol=   | Search the symbols of the workspace                        |
+| =C-c C-l h=     | =vowls-highlight-symbol=   | Highlight occurrences of the symbol in this document       |
 | =C-c C-l q=     | =vowls-shutdown=           | Shut the servers of the buffer down                        |
 
 Rename uses =textDocument/prepareRename= when the server supports it.
 The server can refuse the rename or supply the initial name in the prompt.
+Document highlights use the highest-priority supporting server and clear
+when you move point or edit the buffer.  Write occurrences are shown in
+bold when the server identifies them.
 
 Completion, diagnostics (Flymake), hover and signature help (eldoc),
 semantic tokens, inlay hints and imenu work without commands.  The mode
