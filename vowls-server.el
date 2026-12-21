@@ -106,6 +106,9 @@ RequestCancelled, ServerCancelled or ContentModified."
              :documentation "Order of the servers for features one server answers.")
    (initialization-options :initarg :initialization-options :initform nil
                            :accessor vowls-server-initialization-options)
+   (client-capabilities :initarg :client-capabilities :initform nil
+                        :accessor vowls-server-client-capabilities
+                        :documentation "Client capability overrides from the contact.")
    (capabilities :initform nil :accessor vowls-server-capabilities
                  :documentation "Server capabilities from the initialize response.")
    (server-info :initform nil :accessor vowls-server-info)
@@ -283,6 +286,20 @@ An empty options object counts as present."
    :general '(:positionEncodings ["utf-32" "utf-8" "utf-16"])
    :experimental '(:serverStatusNotification t)))
 
+(defun vowls--merge-capabilities (defaults overrides)
+  "Merge capability plists DEFAULTS and OVERRIDES without changing either.
+Merge nested plists recursively and replace other values, including arrays."
+  (let ((result (copy-sequence defaults)))
+    (while overrides
+      (let* ((key (pop overrides))
+             (value (pop overrides))
+             (old (plist-get result key)))
+        (setf (plist-get result key)
+              (if (and (keywordp (car-safe old)) (keywordp (car-safe value)))
+                  (vowls--merge-capabilities old value)
+                value))))
+    result))
+
 (defun vowls--workspace-configuration (server)
   "Return the workspace configuration plist for SERVER."
   (let ((config (or vowls-workspace-configuration
@@ -400,7 +417,9 @@ Call `vowls-forget-partial-result-token' when the request is done."
            :rootUri (vowls-path-to-uri root)
            :initializationOptions (or (vowls-server-initialization-options server)
                                       (make-hash-table))
-           :capabilities (vowls--client-capabilities)
+           :capabilities (vowls--merge-capabilities
+                          (vowls--client-capabilities)
+                          (vowls-server-client-capabilities server))
            :workspaceFolders (vector (list :uri (vowls-path-to-uri root)
                                            :name (file-local-name root))))
      :success-fn
@@ -451,8 +470,9 @@ Call `vowls-forget-partial-result-token' when the request is done."
 (defun vowls-server-start (project contact &optional language-id)
   "Return the server for PROJECT and CONTACT, starting it if needed.
 CONTACT is a list of the program and its arguments, followed by an
-optional plist with `:initializationOptions', `:vowls-features' and
-`:vowls-priority'.  LANGUAGE-ID is the LSP language of the documents."
+optional plist as in `vowls-server-programs'.  Its `:clientCapabilities'
+plist overrides individual fields of the default client capabilities.
+LANGUAGE-ID is the LSP language of the documents."
   (let* ((key (vowls--server-key project contact))
          (server (gethash key vowls--server-table)))
     (if (vowls-server-live-p server)
@@ -479,6 +499,7 @@ optional plist with `:initializationOptions', `:vowls-features' and
                :language-id language-id
                :features (plist-get plist :vowls-features)
                :priority (or (plist-get plist :vowls-priority) 0)
+               :client-capabilities (plist-get plist :clientCapabilities)
                :initialization-options (plist-get plist :initializationOptions)))
         (puthash key server vowls--server-table)
         (vowls--initialize server)

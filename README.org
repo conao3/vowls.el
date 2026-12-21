@@ -120,14 +120,35 @@ Run =M-x vowls-inspector-record-mode= again to stop recording.  The last
 Payloads can contain source code and paths.  Press =C= in the inspector
 to discard the captured messages.
 
+** Language-specific extensions
+Use =(vowls-buffer-servers)= to find the servers attached to the current
+buffer.  Get its URI with =(plist-get (vowls-text-document) :uri)=.
+Call =vowls-request= in that buffer to send a custom request.  It flushes
+pending edits before sending and returns a vow.  For notifications that
+depend on the latest edits, call =(vowls-send-changes)= before
+=vowls-notify=.  To receive notifications, add a function taking
+=(server method params)= to =vowls-server-notification-functions=.
+
 * Customize
 - =vowls-server-programs=: servers for each major mode, in the format of
   =eglot-server-programs=, where a mode can list several contacts.  It
   defaults to =elsmith= for =emacs-lisp-mode=; major modes missing here
   fall back to =eglot-server-programs=.  A contact can end with
+  =:initializationOptions= (sent to the server as given),
+  =:clientCapabilities= (a plist merged recursively into the default
+  capabilities, replacing individual values and whole arrays),
   =:vowls-features= (the features to ask that server for) and
   =:vowls-priority= (larger is asked first for features one server
   answers, such as formatting and rename).
+  For example, specify the language ID on the mode and the capabilities
+  on the contact.
+
+  #+begin_src emacs-lisp
+  (add-to-list 'vowls-server-programs
+               '((leaner-ts-mode :language-id "lean4")
+                 . ("lake" "serve" :initializationOptions (:hasWidgets t)
+                    :clientCapabilities (:lean (:rpcWireFormat "v1")))))
+  #+end_src
 - =vowls-autoreconnect=: maximum automatic reconnect attempts per server
   within 60 seconds (default 3).  Set it to nil to disable automatic
   reconnection.  =M-x vowls-reconnect= restarts the buffer's servers.

@@ -500,6 +500,48 @@ Return the number of references and whether the source window stayed selected."
               (vowls--lookup 'foo-mode nil))
             '("foolang" ("x")))))
 
+(defun vowls-tests--client-capabilities ()
+  "Return the contact overrides and selected fields received by the server."
+  (vowls-tests--with-buffer
+      (append (vowls-tests--contact)
+              '(:initializationOptions (:hasWidgets t)
+                :clientCapabilities (:lean (:rpcWireFormat "v1")
+                                     :textDocument (:hover (:contentFormat ["plaintext"])))))
+      ""
+    (let* ((server (car (vowls-buffer-servers)))
+           (params (vowls-tests--wait (vowls-request server 'fake/initialize nil)))
+           (caps (plist-get params :capabilities))
+           (hover (plist-get (plist-get caps :textDocument) :hover)))
+      (list (vowls-server-client-capabilities server)
+            (plist-get params :initializationOptions)
+            (plist-get caps :lean)
+            (plist-get hover :contentFormat)
+            (plist-get hover :dynamicRegistration)
+            (plist-get (plist-get caps :workspace) :applyEdit)))))
+
+(cort-deftest vowls/client-capabilities
+  '((:equal (let* ((defaults '(:a (:b (:c t :d [1 2]))))
+                   (overrides '(:a (:b (:d [3] :e t)) :f t))
+                   (merged (vowls--merge-capabilities defaults overrides))
+                   (nested (plist-get (plist-get merged :a) :b)))
+              (list (plist-get merged :f) (plist-get nested :c)
+                    (plist-get nested :d) (plist-get nested :e)
+                    defaults overrides))
+            '(t t [3] t
+              (:a (:b (:c t :d [1 2])))
+              (:a (:b (:d [3] :e t)) :f t)))
+    (:equal (vowls-tests--client-capabilities)
+            '((:lean (:rpcWireFormat "v1") :textDocument (:hover (:contentFormat ["plaintext"])))
+              (:hasWidgets t) (:rpcWireFormat "v1") ["plaintext"] :json-false t))))
+
+(cort-deftest vowls/buffer-servers
+  '((:equal (with-temp-buffer (vowls-buffer-servers)) nil)
+    (:equal (let ((vowls--servers (list 'first 'second)))
+              (let ((servers (vowls-buffer-servers)))
+                (setcar servers 'changed)
+                (list servers (vowls-buffer-servers))))
+            '((changed second) (first second)))))
+
 ;;; Commands and features
 
 (defun vowls-tests--rename ()

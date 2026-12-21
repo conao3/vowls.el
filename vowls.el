@@ -63,7 +63,9 @@ Each element is (MODES . CONTACTS).  MODES is a major mode, a list of
 them, or (MODE :language-id ID).  CONTACTS is one contact, a list of
 contacts, or a function returning either.  A contact is a list of the
 program and its arguments, optionally followed by a plist with
-`:initializationOptions', `:vowls-features' (the features to ask the
+`:initializationOptions', `:clientCapabilities' (a plist merged
+recursively into the default client capabilities, with contact values
+taking precedence), `:vowls-features' (the features to ask the
 server for) and `:vowls-priority' (larger is asked first for features
 one server answers).  Major modes missing here use
 `eglot-server-programs'."
@@ -141,6 +143,11 @@ Return t when KEY matches without giving a language id, nil otherwise."
 
 
 ;;; The minor mode
+
+(defun vowls-buffer-servers ()
+  "Return a fresh list of servers attached to the current buffer.
+Servers are in priority order and may still be starting."
+  (copy-sequence vowls--servers))
 
 (defun vowls--mode-line ()
   "Return the mode line text of the servers of the current buffer."

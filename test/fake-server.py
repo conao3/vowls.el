@@ -36,6 +36,7 @@ CONFIG is a JSON object:
 
 Besides LSP, it answers these requests:
 
+  fake/initialize the parameters received in the initialize request
   fake/text       the text of a document as the server sees it ({"uri": ...})
   fake/log        received methods, document notifications, request params of interest,
                   and cancelled ids
@@ -52,6 +53,7 @@ CONFIG = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
 LOCK = threading.Lock()
 DOCS = {}
 LOG = []
+INITIALIZE_PARAMS = {}
 OPENED = []
 DOCUMENT_EVENTS = []
 SAVES = []
@@ -163,6 +165,7 @@ def answer(message):
     method = message["method"]
     params = message.get("params") or {}
     if method == "initialize":
+        INITIALIZE_PARAMS.update(params)
         return {"capabilities": capabilities(), "serverInfo": {"name": CONFIG.get("name", "fake")}}
     if method == "shutdown":
         return None
@@ -243,6 +246,8 @@ def answer(message):
     if method == "textDocument/documentSymbol":
         rng = {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}
         return [{"name": "fred", "kind": 12, "range": rng, "selectionRange": rng}]
+    if method == "fake/initialize":
+        return INITIALIZE_PARAMS
     if method == "fake/text":
         return DOCS.get(params["uri"])
     if method == "fake/log":
