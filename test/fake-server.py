@@ -141,6 +141,11 @@ def capabilities():
     }
     if "document_highlights" in CONFIG:
         result["documentHighlightProvider"] = True
+    if "on_type_formatting" in CONFIG:
+        result["documentOnTypeFormattingProvider"] = {
+            "firstTriggerCharacter": "\n",
+            "moreTriggerCharacter": [";"],
+        }
     if "semantic_tokens" in CONFIG:
         result["semanticTokensProvider"] = {
             "legend": {"tokenTypes": ["variable"], "tokenModifiers": []},
@@ -155,6 +160,20 @@ def whole_first_word(uri, text):
     word = len(doc) - len(doc.lstrip("abcdefghijklmnopqrstuvwxyz"))
     return {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": word}},
             "newText": text}
+
+
+def replace_symbol(uri, symbol, text):
+    """Return text edits replacing occurrences of SYMBOL in document URI with TEXT."""
+    edits = []
+    for line_no, line in enumerate(DOCS.get(uri, "").split("\n")):
+        col = line.find(symbol)
+        if col >= 0:
+            beg = units(line[:col])
+            end = units(line[:col + len(symbol)])
+            edits.append({"range": {"start": {"line": line_no, "character": beg},
+                                    "end": {"line": line_no, "character": end}},
+                          "newText": text})
+    return edits
 
 
 def first_uri():
@@ -198,6 +217,8 @@ def answer(message):
         })}
     if method == "textDocument/formatting":
         return CONFIG.get("formatting", [])
+    if method == "textDocument/onTypeFormatting":
+        return CONFIG.get("on_type_formatting", [])
     if method == "textDocument/signatureHelp":
         return {"signatures": [{"label": "f(a, b)", "parameters": [{"label": "a"}, {"label": "b"}]}],
                 "activeSignature": 0, "activeParameter": 1}
@@ -205,6 +226,8 @@ def answer(message):
         return CONFIG["prepare_rename"]
     if method == "textDocument/rename":
         uri = params["textDocument"]["uri"]
+        if CONFIG.get("rename_all"):
+            return {"changes": {u: replace_symbol(u, "fred", params["newName"]) for u in DOCS}}
         return {"changes": {uri: [whole_first_word(uri, params["newName"])]}}
     if method == "textDocument/codeAction":
         uri = params["textDocument"]["uri"]

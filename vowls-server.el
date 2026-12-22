@@ -202,10 +202,16 @@ An empty options object counts as present."
   "Return the remote prefix of the files of SERVER, or nil when they are local."
   (file-remote-p (project-root (vowls-server-project server))))
 
-(defun vowls-uri-to-path (uri server)
-  "Return the file name of the file URI sent by SERVER."
-  (let ((path (url-unhex-string (string-remove-prefix "file://" uri))))
-    (concat (vowls-server-remote server) (decode-coding-string path 'utf-8))))
+(defun vowls-uri-to-path (uri &optional server)
+  "Return the file name of the file URI sent by SERVER, or nil for non-file URIs."
+  (when (and (stringp uri) (string-prefix-p "file://" uri))
+    (let ((rest (substring uri 7)))
+      (when (string-prefix-p "localhost/" rest)
+        (setq rest (substring rest 9)))
+      (when (string-prefix-p "/" rest)
+        (let ((path (url-unhex-string rest)))
+          (concat (and server (vowls-server-remote server))
+                  (decode-coding-string path 'utf-8)))))))
 
 (defun vowls--command (contact)
   "Return the command list of CONTACT, a list of strings and a plist."

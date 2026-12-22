@@ -33,6 +33,11 @@
 (require 'subr-x)
 (require 'vowls-server)
 
+(declare-function vowls-mode "vowls" (&optional arg))
+(declare-function vowls--diagnostics-setup "vowls-diagnostics" ())
+(declare-function vowls--diagnostics-start "vowls-diagnostics" (server))
+(declare-function vowls--diagnostics-teardown "vowls-diagnostics" ())
+
 (defcustom vowls-send-changes-idle-time 0.2
   "Seconds of idle time after which changes are sent to the servers.
 Changes are also sent before every request."
@@ -56,6 +61,12 @@ prefix of `full' means the whole document must be sent.")
 
 (defvar-local vowls--before-change nil
   "(BEG END START-LINE START-PREFIX END-LINE END-PREFIX) of the change in progress.")
+
+(defvar-local vowls--last-tick nil
+  "Value of `buffer-chars-modified-tick' after the latest tracked change.")
+
+(defvar-local vowls--sent-snapshot nil
+  "(VERSION . TEXT) of the last version sent before pending changes began.")
 
 (defvar-local vowls--change-log nil
   "Changes since recent versions, newest first.
@@ -98,10 +109,16 @@ VERSION replaced OLD-LENGTH characters at BEG with NEW-LENGTH ones.")
             (cl-loop for c across string count (> c #xFFFF)))))))
 
 (defvar-local vowls--line-cache nil
-  "(MARKER . LINE): the zero-based line of a recent position.
+  "(MARKER LINE TICK): the zero-based line of a recent position at TICK.
 Counting lines from the start of the buffer at every change is slow in
 long files, so the line of a change is counted from the previous one.
-A change before MARKER makes the cache invalid.")
+A change before MARKER or an unhooked tick advance invalidates the cache.")
+
+(defun vowls--invalidate-line-cache ()
+  "Release and clear `vowls--line-cache' in the current buffer."
+  (when (markerp (car-safe vowls--line-cache))
+    (set-marker (car vowls--line-cache) nil))
+  (setq vowls--line-cache nil))
 
 (defun vowls--count-newlines (beg end)
   "Return the number of newlines between BEG and END, BEG <= END."
@@ -113,16 +130,25 @@ A change before MARKER makes the cache invalid.")
 
 (defun vowls--line-number (pos)
   "Return the zero-based line of POS in the widened buffer."
-  (let* ((cache vowls--line-cache)
+  (let* ((tick (buffer-chars-modified-tick))
+         (cache (if (and vowls--line-cache
+                         (consp (cdr vowls--line-cache))
+                         (eql (nth 2 vowls--line-cache) tick))
+                    vowls--line-cache
+                  (vowls--invalidate-line-cache)))
          (mark (and cache (marker-position (car cache))))
+         (cached (and cache (cadr cache)))
          (line (cond ((and mark (<= mark pos) (< (- pos mark) 20000))
-                      (+ (cdr cache) (vowls--count-newlines mark pos)))
+                      (+ cached (vowls--count-newlines mark pos)))
                      ((and mark (> mark pos) (< (- mark pos) 20000))
-                      (- (cdr cache) (vowls--count-newlines pos mark)))
+                      (- cached (vowls--count-newlines pos mark)))
                      (t (1- (line-number-at-pos pos t))))))
     (if cache
-        (progn (set-marker (car cache) pos) (setcdr cache line))
-      (setq vowls--line-cache (cons (copy-marker pos) line)))
+        (progn
+          (set-marker (car cache) pos)
+          (setcar (cdr cache) line)
+          (setcar (cddr cache) tick))
+      (setq vowls--line-cache (list (copy-marker pos) line tick)))
     line))
 
 (defun vowls--line-prefix (pos)
@@ -264,7 +290,9 @@ END leaves the region before it."
                                     (buffer-substring-no-properties (point-min) (point-max))))))
                (push server vowls--opened)
                (cl-pushnew buffer (vowls-server-buffers server))
-               (setf (alist-get server vowls--server-versions) version)))
+               (setf (alist-get server vowls--server-versions) version)
+               (unless vowls--pending-changes
+                 (setq vowls--last-tick (buffer-chars-modified-tick)))))
            ;; What depends on the server's view of the document, such as
            ;; semantic tokens, can be asked for now.
            (run-hooks 'vowls-document-send-functions)))))))
@@ -287,7 +315,9 @@ END leaves the region before it."
            (version vowls--version)
            (doc (list :uri (plist-get (vowls--opened-text-document) :uri) :version version))
            full-text)
-      (setq vowls--pending-changes nil)
+      (setq vowls--pending-changes nil
+            vowls--sent-snapshot nil
+            vowls--last-tick (buffer-chars-modified-tick))
       (dolist (server vowls--opened)
         (when (jsonrpc-running-p server)
           (let* ((kind (vowls--server-sync-kind server))
@@ -315,23 +345,39 @@ An error here would make Emacs drop the hook, so an error only makes
 the next change send the whole document."
   (when vowls--servers
     (condition-case err
-        (save-restriction
-          (widen)
-          ;; END first, so the line cache is left at BEG, before the change.
-          (let* ((e (vowls--line-prefix end))
-                 (s (vowls--line-prefix beg)))
-            (setq vowls--before-change (list beg end (car s) (cdr s) (car e) (cdr e)))))
+        (let ((tick (buffer-chars-modified-tick)))
+          (if (and vowls--last-tick (/= vowls--last-tick tick))
+              (progn
+                (vowls--invalidate-line-cache)
+                (setq vowls--before-change nil
+                      vowls--sent-snapshot nil))
+            (save-restriction
+              (widen)
+              (when (and (null vowls--pending-changes) vowls--opened)
+                (setq vowls--sent-snapshot
+                      (cons vowls--version
+                            (buffer-substring-no-properties (point-min) (point-max)))))
+              ;; END first, so the line cache is left at BEG, before the change.
+              (let* ((e (vowls--line-prefix end))
+                     (s (vowls--line-prefix beg)))
+                (setq vowls--before-change (list beg end (car s) (cdr s) (car e) (cdr e)))))))
       (error
-       (setq vowls--before-change nil vowls--line-cache nil)
+       (vowls--invalidate-line-cache)
+       (setq vowls--before-change nil)
        (message "[vowls] %s" (error-message-string err))))))
 
 (defun vowls--after-change (beg end old-len)
   "Record the change of OLD-LEN characters at BEG to END."
   (when vowls--servers
     (cl-incf vowls--version)
-    (when (and vowls--line-cache (< beg (car vowls--line-cache)))
-      (set-marker (car vowls--line-cache) nil)
-      (setq vowls--line-cache nil))
+    (let ((tick (buffer-chars-modified-tick)))
+      (setq vowls--last-tick tick)
+      (when vowls--line-cache
+        (if (or (< beg (car vowls--line-cache))
+                (null vowls--before-change)
+                (not (consp (cdr vowls--line-cache))))
+            (vowls--invalidate-line-cache)
+          (setcar (cddr vowls--line-cache) tick))))
     (push (list vowls--version beg old-len (- end beg)) vowls--change-log)
     (when (> (cl-incf vowls--change-log-length) (* 2 vowls--change-log-limit))
       (setq vowls--change-log (seq-take vowls--change-log vowls--change-log-limit)
@@ -395,13 +441,21 @@ the next change send the whole document."
   (mapc #'vowls--close-document (copy-sequence vowls--opened)))
 
 (defun vowls--visited-file-changed ()
-  "Reopen the document of the current buffer under its new file name."
-  (when (and vowls--uri-cache
-             (not (equal (car vowls--uri-cache) (or buffer-file-name default-directory))))
+  "Detach or reopen the document when the buffer's visited file changes."
+  (cond
+   ((null buffer-file-name)
+    (when vowls-mode
+      (vowls-mode -1)))
+   ((and vowls--uri-cache
+         (not (equal (car vowls--uri-cache) buffer-file-name)))
     (vowls-send-changes)
     (vowls--did-close)
+    (vowls--diagnostics-teardown)
     (setq vowls--uri-cache nil)
-    (dolist (server vowls--servers) (vowls--did-open server))))
+    (vowls--diagnostics-setup)
+    (dolist (server vowls--servers)
+      (vowls--did-open server)
+      (vowls--diagnostics-start server)))))
 
 
 ;;; Text edits
@@ -430,22 +484,34 @@ change made since VERSION, or when the text at VERSION is not kept."
                       (list (car mapped) (cdr mapped) (nth 2 r))))
                   old))))))
 
+(defconst vowls--replace-region-limit 200000
+  "Maximum combined character count replaced via `replace-region-contents'.")
+
 (defun vowls-apply-regions (regions)
   "Replace each (BEG END TEXT) of REGIONS, which must not overlap.
-Regions with the same start are applied in their order, as LSP says."
+Non-empty replacements at a start position run before insertions there,
+and insertions at the same start preserve their original order."
   (let ((i 0))
     (save-restriction
       (widen)
       (atomic-change-group
         (dolist (r (sort (mapcar (lambda (r) (cons (cl-incf i) r)) regions)
-                         (lambda (a b) (or (> (nth 1 a) (nth 1 b))
-                                           (and (= (nth 1 a) (nth 1 b)) (> (car a) (car b)))))))
+                         (lambda (a b)
+                           (or (> (nth 1 a) (nth 1 b))
+                               (and (= (nth 1 a) (nth 1 b))
+                                    (or (> (nth 2 a) (nth 2 b))
+                                        (and (= (nth 2 a) (nth 2 b))
+                                             (> (car a) (car b)))))))))
           (pcase-let ((`(,_ ,beg ,end ,text) r))
             (unless (string= text (buffer-substring-no-properties beg end))
-              (save-excursion
-                (goto-char beg)
-                (delete-region beg end)
-                (insert text)))))))))
+              (if (and (< beg end)
+                       (not (string-empty-p text))
+                       (<= (+ (- end beg) (length text)) vowls--replace-region-limit))
+                  (replace-region-contents beg end text 0.05)
+                (save-excursion
+                  (goto-char beg)
+                  (delete-region beg end)
+                  (insert text))))))))))
 
 (defvar-local vowls--propertize-timer nil
   "Timer that renews the syntax properties after edits.")
@@ -481,11 +547,11 @@ waits, and go on when it was handled."
 
 (defun vowls--propertize-after-edits (beg)
   "Renew the syntax properties from BEG to what is shown of the buffer."
-  (when-let* ((window (get-buffer-window)))
-    (let ((end (window-end window)))
-      (when (and parse-sexp-lookup-properties
-                 (> (- end beg) vowls--propertize-step))
-        (vowls--propertize-ahead beg end)))))
+  (when-let* ((window (get-buffer-window))
+              (end (window-end window)))
+    (when (and parse-sexp-lookup-properties
+               (> (- end beg) vowls--propertize-step))
+      (vowls--propertize-ahead beg end))))
 
 (defun vowls-apply-text-edits (edits server &optional version)
   "Apply the LSP text EDITS from SERVER to the current buffer.
@@ -518,16 +584,18 @@ answer can be applied after later changes."
 
 (defun vowls--text-at-version (version)
   "Return the text of the document at VERSION, or nil if it is not kept."
-  (cdr (assq version vowls--snapshots)))
+  (or (cdr (assq version vowls--snapshots))
+      (and (eql (car vowls--sent-snapshot) version)
+           (cdr vowls--sent-snapshot))))
 
 (defun vowls--document-teardown ()
   "Release the timers and document sync state of the current buffer."
   (when vowls--send-timer (cancel-timer vowls--send-timer))
   (when vowls--propertize-timer (cancel-timer vowls--propertize-timer))
-  (when vowls--line-cache (set-marker (car vowls--line-cache) nil))
-  (setq vowls--send-timer nil vowls--propertize-timer nil vowls--line-cache nil
+  (vowls--invalidate-line-cache)
+  (setq vowls--send-timer nil vowls--propertize-timer nil
         vowls--server-versions nil vowls--snapshots nil vowls--pending-changes nil
-        vowls--before-change nil))
+        vowls--before-change nil vowls--sent-snapshot nil vowls--last-tick nil))
 
 (provide 'vowls-document)
 

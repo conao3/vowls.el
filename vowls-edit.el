@@ -273,83 +273,144 @@ The edits are applied when they arrive; typing goes on meanwhile."
 
 ;;; Workspace edits
 
-(defun vowls--workspace-edit-regions (edit server versions)
+(defun vowls--cleanup-opened-buffers (buffers)
+  "Kill BUFFERS that were newly visited for a failed workspace edit."
+  (dolist (buffer buffers)
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (set-buffer-modified-p nil))
+      (kill-buffer buffer))))
+
+(defun vowls--workspace-edit-regions (edit server versions &optional opened-out)
   "Return the mapped regions of EDIT from SERVER by buffer.
-VERSIONS holds the versions at request time for unversioned edits."
-  (let (changes buffers)
-    (dolist (change (append (plist-get edit :documentChanges) nil))
-      (let ((doc (plist-get change :textDocument)))
-        (unless doc (error "Unsupported workspace resource operation"))
-        (push (list (plist-get doc :uri) (plist-get doc :version)
-                    (plist-get change :edits))
-              changes)))
-    (cl-loop for (key value) on (plist-get edit :changes) by #'cddr
-             do (push (list (substring (symbol-name key) 1) nil value) changes))
+VERSIONS holds the versions at request time for unversioned edits.
+When OPENED-OUT is a cons cell, store newly visited buffers in its car."
+  (let (changes validated buffers opened ok)
+    (if-let* ((doc-changes (plist-get edit :documentChanges)))
+        (dolist (change (append doc-changes nil))
+          (let ((doc (plist-get change :textDocument)))
+            (unless doc (error "Unsupported workspace resource operation"))
+            (push (list (plist-get doc :uri) (plist-get doc :version)
+                        (plist-get change :edits))
+                  changes)))
+      (cl-loop for (key value) on (plist-get edit :changes) by #'cddr
+               do (push (list (substring (symbol-name key) 1) nil value) changes)))
     (pcase-dolist (`(,uri ,version ,edits) (nreverse changes))
       (let* ((file (vowls-uri-to-path uri server))
-             (open (vowls--file-buffer file)))
+             (open (and file (vowls--file-buffer file))))
+        (unless file
+          (error "Unsupported document URI: %s" uri))
         (when (and (integerp version)
                    (not (and open (= version (buffer-local-value 'vowls--version open)))))
           (error "The document version changed for %s" file))
+        (seq-doseq (item edits)
+          (unless (and (listp (plist-get item :range))
+                       (stringp (plist-get item :newText)))
+            (error "Invalid text edit in %s" file)))
         (unless (seq-empty-p edits)
-          (with-current-buffer (or open (find-file-noselect file))
-            (let* ((base (if (integerp version)
-                             version
-                           (or (alist-get file versions nil nil #'equal) vowls--version)))
-                   (regions (vowls-edit-regions-at-version edits server base)))
-              (unless regions (error "The text changed in %s" file))
-              (let ((entry (assq (current-buffer) buffers)))
-                (if entry
-                    (nconc entry regions)
-                  (push (cl-list* (current-buffer) (buffer-chars-modified-tick) regions) buffers))))))))
-    (pcase-dolist (`(,buffer ,tick . ,regions) buffers)
-      (with-current-buffer buffer
-        (unless (= tick (buffer-chars-modified-tick))
-          (error "The text changed in %s" buffer-file-name))
-        (save-restriction
-          (widen)
-          (let ((previous-end (point-min)))
-            (pcase-dolist (`(,beg ,end ,text) (sort (copy-sequence regions) :key #'car))
-              (unless (and (<= previous-end beg end (point-max)) (stringp text))
-                (error "Invalid or overlapping edits in %s" buffer-file-name))
-              (setq previous-end end))))))
-    buffers))
+          (push (list file version edits) validated))))
+    (unwind-protect
+        (progn
+          (pcase-dolist (`(,file ,version ,edits) (nreverse validated))
+            (let ((open (vowls--file-buffer file)))
+              (unless open
+                (setq open (let ((large-file-warning-threshold nil))
+                             (find-file-noselect file t)))
+                (push open opened)
+                (when opened-out (setcar opened-out opened)))
+              (with-current-buffer open
+                (let* ((base (cond ((integerp version) version)
+                                   ((and versions (alist-get file versions nil nil #'equal)))
+                                   ((alist-get server vowls--server-versions))
+                                   (t vowls--version)))
+                       (regions (vowls-edit-regions-at-version edits server base)))
+                  (unless regions (error "The text changed in %s" file))
+                  (let ((entry (assq (current-buffer) buffers)))
+                    (if entry
+                        (nconc entry regions)
+                      (push (cl-list* (current-buffer) (buffer-chars-modified-tick) regions)
+                            buffers)))))))
+          (pcase-dolist (`(,buffer ,tick . ,regions) buffers)
+            (with-current-buffer buffer
+              (unless (= tick (buffer-chars-modified-tick))
+                (error "The text changed in %s" buffer-file-name))
+              (save-restriction
+                (widen)
+                (let ((previous-end (point-min)))
+                  (pcase-dolist (`(,beg ,end ,text)
+                                 (sort (copy-sequence regions)
+                                       (lambda (a b)
+                                         (or (< (car a) (car b))
+                                             (and (= (car a) (car b))
+                                                  (< (cadr a) (cadr b)))))))
+                    (unless (and (<= previous-end beg end (point-max)) (stringp text))
+                      (error "Invalid or overlapping edits in %s" buffer-file-name))
+                    (setq previous-end end))))))
+          (setq ok t)
+          buffers)
+      (unless ok
+        (vowls--cleanup-opened-buffers opened)
+        (when opened-out (setcar opened-out nil))))))
+
+(defun vowls--apply-workspace-edit-1 (edit server versions)
+  "Apply EDIT from SERVER using VERSIONS; return (t) or (nil . REASON)."
+  (let ((opened-cell (list nil)))
+    (condition-case err
+        (let* ((buffers (vowls--workspace-edit-regions edit server versions opened-cell))
+               (group (cl-loop for (buffer . _) in buffers
+                               nconc (prepare-change-group buffer)))
+               (applied nil))
+          (unwind-protect
+              (progn
+                (activate-change-group group)
+                (pcase-dolist (`(,buffer ,_ . ,regions) buffers)
+                  (with-current-buffer buffer
+                    (vowls-apply-regions regions)
+                    (vowls--propertize-after-edits (apply #'min (mapcar #'car regions)))))
+                (setq applied t))
+            (if applied
+                (accept-change-group group)
+              (cancel-change-group group)
+              (vowls--cleanup-opened-buffers (car opened-cell))))
+          (list t))
+      (error
+       (vowls--cleanup-opened-buffers (car opened-cell))
+       (let ((reason (error-message-string err)))
+         (message "[vowls] Workspace edit failed: %s" reason)
+         (cons nil reason))))))
 
 (defun vowls-apply-workspace-edit (edit server versions)
   "Apply the LSP WorkspaceEdit EDIT from SERVER.
 VERSIONS is an alist of (FILE . VERSION) of the documents when the
 request was sent.  Return non-nil if all edits were applied."
-  (condition-case err
-      (let* ((buffers (vowls--workspace-edit-regions edit server versions))
-             (group (cl-loop for (buffer . _) in buffers
-                             nconc (prepare-change-group buffer)))
-             (applied nil))
-        (unwind-protect
-            (progn
-              (activate-change-group group)
-              (pcase-dolist (`(,buffer ,_ . ,regions) buffers)
-                (with-current-buffer buffer
-                  (vowls-apply-regions regions)
-                  (vowls--propertize-after-edits (apply #'min (mapcar #'car regions)))))
-              (setq applied t))
-          (if applied
-              (accept-change-group group)
-            (cancel-change-group group)))
-        t)
-    (error (message "[vowls] Workspace edit failed: %s" (error-message-string err)) nil)))
+  (car (vowls--apply-workspace-edit-1 edit server versions)))
 
-(defun vowls--workspace-versions ()
-  "Return an alist of (FILE . VERSION) of every buffer with servers."
-  (cl-loop for buffer in (buffer-list)
-           when (buffer-local-value 'vowls--servers buffer)
-           collect (with-current-buffer buffer
-                     (vowls-snapshot)
-                     (cons buffer-file-name vowls--version))))
+(defun vowls--workspace-versions (&optional servers)
+  "Flush and snapshot live buffers of SERVERS, returning ((FILE . VERSION) ...)."
+  (let* ((target (cond ((null servers) vowls--servers)
+                       ((listp servers) servers)
+                       (t (list servers))))
+         (current (and buffer-file-name
+                       (cl-some (lambda (s) (memq s vowls--servers)) target)
+                       (list (current-buffer))))
+         (buffers (delete-dups
+                   (append current
+                           (cl-loop for server in target
+                                    append (copy-sequence (vowls-server-buffers server)))))))
+    (cl-loop for buffer in buffers
+             when (and (buffer-live-p buffer)
+                       (buffer-local-value 'buffer-file-name buffer))
+             collect (with-current-buffer buffer
+                       (vowls-send-changes)
+                       (vowls-snapshot)
+                       (cons buffer-file-name vowls--version)))))
 
 (defun vowls--handle-apply-edit (server params)
   "Apply the workspace edit SERVER asked for in PARAMS."
-  (list :applied (if (vowls-apply-workspace-edit (plist-get params :edit) server nil)
-                     t :json-false)))
+  (let ((res (vowls--apply-workspace-edit-1 (plist-get params :edit) server nil)))
+    (if (car res)
+        '(:applied t)
+      (list :applied :json-false :failureReason (cdr res)))))
 
 (add-to-list 'vowls-server-request-handlers
              (cons 'workspace/applyEdit #'vowls--handle-apply-edit))
@@ -392,9 +453,9 @@ request was sent.  Return non-nil if all edits were applied."
   "Rename the symbol at point to NEW-NAME.
 Interactively, ask for a placeholder when the server supports it."
   (interactive (list (vowls--rename-read)))
-  (let ((server (or (vowls-server-for :rename)
-                    (user-error "[vowls] No server renames here")))
-        (versions (vowls--workspace-versions)))
+  (let* ((server (or (vowls-server-for :rename)
+                     (user-error "[vowls] No server renames here")))
+         (versions (vowls--workspace-versions server)))
     (vowls-ignore-cancelled
      (vow-then (vowls-request server :textDocument/rename
                               (append (vowls-position-params server) (list :newName new-name)))
@@ -452,26 +513,34 @@ Interactively, ask for a placeholder when the server supports it."
                      (vowls--execute-command server (plist-get command :command)
                                              (plist-get command :arguments)))))))))
 
-(defun vowls--choose-code-action (choices quickfix)
-  "Choose a code action from CHOICES, applying a unique QUICKFIX automatically."
+(defun vowls--auto-code-action (choices quickfix)
+  "Return (automatic . ENTRY) when CHOICES for QUICKFIX needs no prompt."
   (let ((preferred (and quickfix
                         (cl-remove-if-not (lambda (choice)
                                             (eq (plist-get (cddr choice) :isPreferred) t))
                                           choices))))
     (cond
-     ((null choices) (message "[vowls] %s" (if quickfix "No quick fixes here" "No code actions here")) nil)
-     ((and quickfix (null (cdr choices))) (cdar choices))
-     ((and preferred (null (cdr preferred))) (cdar preferred))
-     (t
-      (let ((counts (make-hash-table :test #'equal)))
-        (dolist (choice choices)
-          (cl-incf (gethash (car choice) counts 0)))
-        (setq choices
-              (cl-loop for choice in choices for i from 1
-                       collect (if (> (gethash (car choice) counts) 1)
-                                   (cons (format "%s [%d]" (car choice) i) (cdr choice))
-                                 choice)))
-        (cdr (assoc (completing-read "Code action: " choices nil t) choices)))))))
+     ((null choices)
+      (message "[vowls] %s" (if quickfix "No quick fixes here" "No code actions here"))
+      '(automatic . nil))
+     ((and quickfix (null (cdr choices)))
+      (cons 'automatic (cdar choices)))
+     ((and preferred (null (cdr preferred)))
+      (cons 'automatic (cdar preferred))))))
+
+(defun vowls--choose-code-action (choices quickfix)
+  "Choose a code action from CHOICES, applying a unique QUICKFIX automatically."
+  (if-let* ((auto (vowls--auto-code-action choices quickfix)))
+      (cdr auto)
+    (let ((counts (make-hash-table :test #'equal)))
+      (dolist (choice choices)
+        (cl-incf (gethash (car choice) counts 0)))
+      (setq choices
+            (cl-loop for choice in choices for i from 1
+                     collect (if (> (gethash (car choice) counts) 1)
+                                 (cons (format "%s [%d]" (car choice) i) (cdr choice))
+                               choice)))
+      (cdr (assoc (completing-read "Code action: " choices nil t) choices)))))
 
 (defun vowls--code-actions (beg end quickfix)
   "Ask for code actions from BEG to END and offer only fixes when QUICKFIX is set."
@@ -480,7 +549,7 @@ Interactively, ask for a placeholder when the server supports it."
          (window (and (eq buffer (window-buffer)) (selected-window)))
          (servers (or (vowls-servers-for :code-actions)
                       (user-error "[vowls] No server offers code actions here")))
-         (versions (vowls--workspace-versions))
+         (versions (vowls--workspace-versions servers))
          (token (vowls-token-create)))
     (vowls--cancel-code-action)
     (setq vowls--code-action-token token)
@@ -494,7 +563,8 @@ Interactively, ask for a placeholder when the server supports it."
                                               :token token)))
                 servers))
        (lambda (settled)
-         (when (and (eq (current-buffer) buffer) (= (point) point)
+         (when (and (buffer-live-p buffer)
+                    (eq (current-buffer) buffer) (= (point) point)
                     (or (not window) (eq (selected-window) window))
                     (not (vowls-token-cancelled token)))
            (let* ((choices
@@ -510,9 +580,32 @@ Interactively, ask for a placeholder when the server supports it."
                                                              (string-prefix-p "quickfix." kind))))
                                            collect (cons (format "%s (%s)" (plist-get action :title) name)
                                                          (cons server action)))))
-                  (entry (vowls--choose-code-action choices quickfix)))
-             (when entry
-               (vowls--run-code-action (car entry) (cdr entry) versions token))))))
+                  (auto (vowls--auto-code-action choices quickfix)))
+             (if auto
+                 (when-let* ((entry (cdr auto)))
+                   (vowls--run-code-action (car entry) (cdr entry) versions token))
+               (pcase-let ((`(,done-vow ,done-resolve ,_) (vow-with-resolvers)))
+                 (run-at-time
+                  0 nil
+                  (lambda ()
+                    (let ((completed nil))
+                      (unwind-protect
+                          (progn
+                            (when (and (buffer-live-p buffer)
+                                       (eq (current-buffer) buffer)
+                                       (= (point) point)
+                                       (or (not window) (eq (selected-window) window))
+                                       (not (vowls-token-cancelled token)))
+                              (when-let* ((entry (vowls--choose-code-action choices quickfix)))
+                                (when (and (buffer-live-p buffer)
+                                           (not (vowls-token-cancelled token)))
+                                  (with-current-buffer buffer
+                                    (vowls--run-code-action (car entry) (cdr entry) versions token)))))
+                            (setq completed t))
+                        (unless completed
+                          (vowls-token-cancel token))
+                        (funcall done-resolve nil)))))
+                 done-vow))))))
       (lambda ()
         (when (buffer-live-p buffer)
           (with-current-buffer buffer
@@ -536,7 +629,7 @@ Apply the sole fix or sole preferred fix immediately when it arrives."
   (add-hook 'before-save-hook #'vowls--before-save nil t)
   (add-hook 'after-save-hook #'vowls--format-after-save 10 t)
   (add-hook 'vowls-document-change-functions #'vowls--schedule-save-format nil t)
-  (add-hook 'post-self-insert-hook #'vowls--on-type-format nil t)
+  (add-hook 'post-self-insert-hook #'vowls--on-type-format 90 t)
   (add-hook 'pre-command-hook #'vowls--code-action-pre-command nil t))
 
 (defun vowls--edit-teardown ()

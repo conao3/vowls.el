@@ -109,12 +109,14 @@ RESULTS is a list of (SERVER . LOCATIONS).  Duplicates are removed."
                                 ((and (listp locations) (keywordp (car locations))) (list locations))
                                 (t (append locations nil))))
           (let* ((parts (vowls--location-parts location))
-                 (key (list (car parts) (plist-get (plist-get (cdr parts) :start) :line)
-                            (plist-get (plist-get (cdr parts) :start) :character))))
-            (unless (gethash key seen)
+                 (file (vowls-uri-to-path (car parts) server))
+                 (key (and file
+                           (list file
+                                 (plist-get (plist-get (cdr parts) :start) :line)
+                                 (plist-get (plist-get (cdr parts) :start) :character)))))
+            (when (and file (not (gethash key seen)))
               (puthash key t seen)
-              (let* ((file (vowls-uri-to-path (car parts) server))
-                     (cell (assoc file files)))
+              (let ((cell (assoc file files)))
                 (if cell
                     (push (cons location server) (cdr cell))
                   (push (list file (cons location server)) files))))))))
@@ -163,6 +165,16 @@ The files are read one at a time, letting other work run in between."
       (vow-await (vow-delay 0)))
     xrefs))
 
+(defun vowls--flush-server-buffers (servers)
+  "Send pending changes in all live buffers open on SERVERS."
+  (dolist (buffer (delete-dups
+                   (cl-loop for server in servers
+                            append (copy-sequence (vowls-server-buffers server)))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when vowls--pending-changes
+          (vowls-send-changes))))))
+
 (vow-defun vowls--request-all (feature method params-function &optional token)
   "Ask every server for FEATURE with METHOD and return a vow for the answers.
 PARAMS-FUNCTION is called with each server and returns the params.
@@ -172,6 +184,7 @@ changed is sent again.  TOKEN cancels the requests."
   (let ((buffer (current-buffer))
         (marker (point-marker))
         (servers (vowls-servers-for feature)))
+    (vowls--flush-server-buffers servers)
     (unwind-protect
         (condition-case _err
             (cl-loop
@@ -183,6 +196,7 @@ changed is sent again.  TOKEN cancels the requests."
                                                   (lambda ()
                                                     (unless (buffer-live-p buffer)
                                                       (signal 'vowls-cancelled (list method)))
+                                                    (vowls--flush-server-buffers (list server))
                                                     (with-current-buffer buffer
                                                       (save-excursion
                                                         (goto-char marker)
@@ -423,15 +437,17 @@ results add them to the list as they come."
   "Return NAME  CONTAINER  FILE:LINE of the workspace symbol SYM of SERVER."
   (let* ((location (plist-get sym :location))
          (uri (plist-get location :uri))
+         (path (and uri (vowls-uri-to-path uri server)))
          (line (plist-get (plist-get (plist-get location :range) :start) :line))
          (container (plist-get sym :containerName)))
     (string-join
      (delq nil (list (plist-get sym :name)
                      (and (stringp container) (not (string-empty-p container)) container)
                      (and uri
-                          (concat (file-relative-name
-                                   (vowls-uri-to-path uri server)
-                                   (project-root (vowls-server-project server)))
+                          (concat (if path
+                                      (file-relative-name
+                                       path (project-root (vowls-server-project server)))
+                                    uri)
                                   (and line (format ":%d" (1+ line)))))))
      "  ")))
 

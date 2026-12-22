@@ -41,12 +41,13 @@
 
 (defun vowls--file-buffer (file)
   "Return the buffer visiting FILE, or nil, without asking a remote host."
-  (if (file-remote-p file)
-      (cl-find-if (lambda (b)
-                    (or (equal (buffer-local-value 'buffer-file-name b) file)
-                        (equal (buffer-local-value 'buffer-file-truename b) file)))
-                  (buffer-list))
-    (find-buffer-visiting file)))
+  (when file
+    (if (file-remote-p file)
+        (cl-find-if (lambda (b)
+                      (or (equal (buffer-local-value 'buffer-file-name b) file)
+                          (equal (buffer-local-value 'buffer-file-truename b) file)))
+                    (buffer-list))
+      (find-buffer-visiting file))))
 
 (defun vowls--methods-without-tty ()
   "Return `tramp-methods' with direct processes that ask for no tty.

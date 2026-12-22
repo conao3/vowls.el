@@ -837,7 +837,12 @@ When FAILURE is non-nil, make the underlying write fail."
               (when (eq case 'stale)
                 (vowls-tests--wait
                  (vowls--run-code-action server (list :edit edit :command "fake.apply") nil)))
-              (list result
+              (list (if (consp result)
+                        (append (list :applied (plist-get result :applied))
+                                (when (plist-member result :failureReason)
+                                  (list :hasReason (and (stringp (plist-get result :failureReason))
+                                                        (> (length (plist-get result :failureReason)) 0)))))
+                      result)
                     (with-current-buffer source (buffer-string))
                     (with-current-buffer other-buffer (buffer-string))
                     (cl-count "workspace/executeCommand" (plist-get (vowls-tests--log server) :methods)
@@ -847,9 +852,9 @@ When FAILURE is non-nil, make the underlying write fail."
 
 (cort-deftest vowls/workspace-edit
   '((:equal (vowls-tests--workspace-edit 'matching) '((:applied t) "Xbc" "Xef" 0))
-    (:equal (vowls-tests--workspace-edit 'stale) '((:applied :json-false) "abc" "def" 0))
-    (:equal (vowls-tests--workspace-edit 'unsupported) '((:applied :json-false) "abc" "def" 0))
-    (:equal (vowls-tests--workspace-edit 'overlap) '((:applied :json-false) "abc" "def" 0))
+    (:equal (vowls-tests--workspace-edit 'stale) '((:applied :json-false :hasReason t) "abc" "def" 0))
+    (:equal (vowls-tests--workspace-edit 'unsupported) '((:applied :json-false :hasReason t) "abc" "def" 0))
+    (:equal (vowls-tests--workspace-edit 'overlap) '((:applied :json-false :hasReason t) "abc" "def" 0))
     (:equal (vowls-tests--workspace-edit 'conflict) '(nil "abc" "Def" 0))))
 
 (defun vowls-tests--staggered-open ()
@@ -2106,5 +2111,254 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 (cort-deftest vowls/harness-sanity
   '((:eq (vowls-tests--harness-catches-rejection) t)
     (:eq (vowls-tests--harness-catches-timer) t)))
+
+;;; Batch 2 regression tests (P-06 to P-11)
+
+(defun vowls-tests--dual-workspace-edit ()
+  "Verify `:documentChanges' wins over `:changes' and same-beg ordering works."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "xyz\n"
+    (let* ((server (car vowls--servers))
+           (uri (vowls-path-to-uri file))
+           (ins (vowls-tests--edit '(0 . 0) '(0 . 0) "import; "))
+           (dual (list :documentChanges
+                       (vector (list :textDocument (list :uri uri :version vowls--version)
+                                     :edits (vector ins)))
+                       :changes (list (intern (concat ":" uri)) (vector ins)))))
+      (vowls-apply-workspace-edit dual server nil)
+      (let ((after-dual (buffer-string))
+            (case-a (with-temp-buffer
+                      (insert "0123456789xyz")
+                      (vowls-apply-regions '((11 11 "A") (11 11 "B") (11 14 "BODY")))
+                      (buffer-string)))
+            (case-b (with-temp-buffer
+                      (insert "0123456789xyz")
+                      (vowls-apply-regions '((11 14 "BODY") (11 11 "A") (11 11 "B")))
+                      (buffer-string)))
+            (ws-mixed
+             (let ((mixed (list :documentChanges
+                                (vector (list :textDocument (list :uri uri :version vowls--version)
+                                              :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 8) "PRE ")
+                                                             (vowls-tests--edit '(0 . 0) '(0 . 0) "// ")))))))
+               (and (vowls-apply-workspace-edit mixed server nil)
+                    (buffer-string)))))
+        (list after-dual case-a case-b ws-mixed)))))
+
+(defun vowls-tests--shared-rename-and-apply-edit ()
+  "Test shared-server rename flush, snapshot scope and mid-typing applyEdit."
+  (vowls-tests--with-buffer (list (vowls-tests--contact :rename_all t)) "fred one\n"
+    (let* ((server (car vowls--servers))
+           (other-file (expand-file-name "second.txt" dir))
+           (unrelated-dir (make-temp-file "vowls-unrelated" t))
+           (unrelated-file (expand-file-name "u.txt" unrelated-dir))
+           other-buf unrelated-buf)
+      (with-temp-file other-file (insert "fred two\n"))
+      (with-temp-file unrelated-file (insert "other project\n"))
+      (unwind-protect
+          (progn
+            (setq other-buf (find-file-noselect other-file))
+            (with-current-buffer other-buf
+              (text-mode)
+              (vowls-ensure)
+              (cl-assert (vowls-tests--wait-until (lambda () (memq server vowls--opened))))
+              ;; Leave an unsent change in `other-buf' shifting line 1 down.
+              (goto-char (point-min))
+              (insert "\n\n"))
+            (setq unrelated-buf (find-file-noselect unrelated-file))
+            (with-current-buffer unrelated-buf
+              (let ((vowls-server-programs (list (cons 'text-mode (list (vowls-tests--contact :name "unrel"))))))
+                (text-mode)
+                (vowls-ensure)
+                (cl-assert (vowls-tests--wait-until (lambda () vowls--opened)))))
+            ;; Rename from current buffer while `other-buf' has unsent newlines.
+            (vowls-rename "barney")
+            (vowls-tests--wait-until (lambda () (string-prefix-p "barney" (buffer-string))) 3)
+            (let ((other-after (with-current-buffer other-buf (buffer-string)))
+                  (unrel-snaps (length (buffer-local-value 'vowls--snapshots unrelated-buf))))
+              ;; Now test `workspace/applyEdit' arriving while unsent typing continues.
+              (vowls-send-changes)
+              (goto-char (point-min))
+              (insert "HEADER\n")
+              ;; Server still knows the text BEFORE "HEADER\n" (line 0 = "barney one\n").
+              (let* ((uri (vowls-path-to-uri file))
+                     (ok-res (vowls--handle-apply-edit
+                              server
+                              (list :edit (list :changes
+                                                (list (intern (concat ":" uri))
+                                                      (vector (vowls-tests--edit '(0 . 7) '(0 . 10) "ONE")))))))
+                     (text-after-rebase (buffer-string))
+                     ;; Now type overlapping line 1 ("barney") without flushing and send conflicting applyEdit.
+                     (_ (progn (vowls-send-changes)
+                               (goto-char (point-min))
+                               (forward-line 1)
+                               (delete-char 3)
+                               (insert "ZZZ")))
+                     (bad-res (vowls--handle-apply-edit
+                               server
+                               (list :edit (list :changes
+                                                 (list (intern (concat ":" uri))
+                                                       (vector (vowls-tests--edit '(1 . 0) '(1 . 6) "CONFLICT"))))))))
+                (list (buffer-string) other-after unrel-snaps
+                      ok-res text-after-rebase
+                      (plist-get bad-res :applied)
+                      (stringp (plist-get bad-res :failureReason))))))
+        (when (buffer-live-p other-buf)
+          (with-current-buffer other-buf (set-buffer-modified-p nil))
+          (kill-buffer other-buf))
+        (when (buffer-live-p unrelated-buf)
+          (with-current-buffer unrelated-buf
+            (let ((s vowls--servers))
+              (set-buffer-modified-p nil)
+              (kill-buffer unrelated-buf)
+              (dolist (srv s) (ignore-errors (delete-process (jsonrpc--process srv)))))))
+        (delete-directory unrelated-dir t)))))
+
+(defun vowls-tests--full-format-preserves-positions ()
+  "Verify full-document formatting preserves point, marker and overlay."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact
+             :formatting (vector (vowls-tests--edit
+                                  '(0 . 0) '(2 . 6)
+                                  "fn a() {}\nfn target(x: i32) {}\nfn c() {}\n"))))
+      "fn   a() {}\nfn target(x: i32) {}\nfn c()\n"
+    (forward-line 1)
+    (forward-char 3)
+    (let ((marker (copy-marker (point)))
+          (ov (make-overlay (point) (+ (point) 6))))
+      (unwind-protect
+          (progn
+            (vowls-format-buffer)
+            (vowls-tests--wait-until (lambda () (string-prefix-p "fn a()" (buffer-string))) 3)
+            (list (line-number-at-pos (point))
+                  (- (point) (line-beginning-position))
+                  (buffer-substring-no-properties marker (+ marker 6))
+                  (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))))
+        (set-marker marker nil)
+        (delete-overlay ov)))))
+
+(defvar vow--draining)
+
+(defun vowls-tests--code-action-outside-drain (do-quit)
+  "Verify `completing-read' runs outside `vow--drain' and handles DO-QUIT."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "fred x\n"
+    (let (draining-inside side-vow-value prompted)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt choices &rest _)
+                   (setq prompted t
+                         draining-inside (bound-and-true-p vow--draining))
+                   (let ((v (vow-delay 0 'drained)))
+                     (vowls-tests--wait-until (lambda () (eq (vow-state v) 'fulfilled)) 1)
+                     (setq side-vow-value (vow-value v)))
+                   (if do-quit
+                       (signal 'quit nil)
+                     (caar choices)))))
+        (vowls-code-actions (point) (point))
+        (condition-case nil
+            (vowls-tests--wait-until
+             (lambda () (if do-quit prompted (string-prefix-p "SHOUT" (buffer-string)))) 3)
+          (quit nil))
+        (vowls-tests--wait (vow-delay 0))
+        (list prompted draining-inside side-vow-value (buffer-string))))))
+
+(defun vowls-tests--window-end-and-unvisit-and-uris ()
+  "Test `window-end' nil, unvisiting, unhooked edits and non-file URIs."
+  (let (win-ok unvisit-docs tick-ok uri-checks)
+    (vowls-tests--with-buffer (list (vowls-tests--contact))
+        (concat "abc\n" (make-string 35000 ?x) "\n")
+      (let ((server (car vowls--servers))
+            (parse-sexp-lookup-properties t))
+        (save-window-excursion
+          (switch-to-buffer (current-buffer))
+          (cl-letf (((symbol-function 'window-end) (lambda (&rest _) nil)))
+            (setq win-ok
+                  (vowls-apply-workspace-edit
+                   (list :documentChanges
+                         (vector (vowls-tests--document-edit file vowls--version)))
+                   server nil))))
+        ;; Unhooked modification behind `inhibit-modification-hooks'.
+        (let ((inhibit-modification-hooks t))
+          (goto-char (point-min))
+          (insert "line0\nline1\n"))
+        (goto-char (point-max))
+        (insert "tail\n")
+        (setq tick-ok (equal (vowls-tests--server-text server) (buffer-string)))
+        ;; Non-file URIs in `vowls-uri-to-path', xrefs and diagnostics.
+        (setq uri-checks
+              (list (vowls-uri-to-path "https://example.org/a.txt" server)
+                    (vowls-uri-to-path "untitled:Untitled-1" server)
+                    (vowls-uri-to-path "file://localhost/tmp/demo.txt" nil)
+                    (vowls--group-locations
+                     (list (cons server (vector '(:uri "untitled:1"
+                                                  :range (:start (:line 0 :character 0)
+                                                          :end (:line 0 :character 1)))))))))
+        (vowls--diagnostics-notification
+         server 'textDocument/publishDiagnostics
+         '(:uri "untitled:1" :diagnostics []))
+        (vowls-tests--wait (vow-delay 0))))
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "hello\n"
+      (let ((server (car vowls--servers)))
+        (set-visited-file-name nil t)
+        (setq unvisit-docs
+              (list vowls-mode
+                    (mapcar (lambda (e) (aref e 0))
+                            (plist-get (vowls-tests--log server) :documents))))
+        (vowls-server-shutdown server)
+        (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2)))
+    (list win-ok tick-ok uri-checks unvisit-docs)))
+
+(defun vowls-tests--unvisited-cleanup-and-ontype ()
+  "Test unvisited buffer cleanup on edit error and electric-indent on-type."
+  (let (buf-delta ontype-text)
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "abc\n"
+      (let* ((server (car vowls--servers))
+             (u1 (expand-file-name "unvisited-1.txt" dir))
+             (u2 (expand-file-name "unvisited-2.txt" dir))
+             (before (length (buffer-list))))
+        (with-temp-file u1 (insert "one\n"))
+        (with-temp-file u2 (insert "two\n"))
+        (let* ((edit (list :documentChanges
+                           (vector (list :textDocument (list :uri (vowls-path-to-uri u1))
+                                         :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 1) "O")))
+                                   (list :textDocument (list :uri (vowls-path-to-uri u2))
+                                         :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 2) "A")
+                                                        (vowls-tests--edit '(0 . 1) '(0 . 3) "B"))))))
+               (applied (vowls-apply-workspace-edit edit server nil)))
+          (setq buf-delta (list applied
+                                (- (length (buffer-list)) before)
+                                (vowls--file-buffer u1)
+                                (vowls--file-buffer u2))))))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :on_type_formatting (vector (vowls-tests--edit '(1 . 0) '(1 . 0) "    "))))
+        "fn main() {"
+      (let ((electric-indent-mode t))
+        (goto-char (point-max))
+        (let ((last-command-event ?\n))
+          (insert "\n")
+          (run-hooks 'post-self-insert-hook))
+        (vowls-tests--wait-until (lambda () (string-match-p "\n    " (buffer-string))) 3)
+        (setq ontype-text (buffer-string))))
+    (list buf-delta ontype-text)))
+
+(cort-deftest vowls/batch2-edits
+  '((:equal (vowls-tests--dual-workspace-edit)
+            '("import; xyz\n"
+              "0123456789ABBODY"
+              "0123456789ABBODY"
+              "// PRE xyz\n"))
+    (:equal (vowls-tests--shared-rename-and-apply-edit)
+            '("HEADER\nZZZney ONE\n" "\n\nbarney two\n" 0
+              (:applied t) "HEADER\nbarney ONE\n"
+              :json-false t))
+    (:equal (vowls-tests--full-format-preserves-positions)
+            '(2 3 "target" "target"))
+    (:equal (vowls-tests--code-action-outside-drain nil)
+            '(t nil drained "SHOUT x\n"))
+    (:equal (vowls-tests--code-action-outside-drain t)
+            '(t nil drained "fred x\n"))
+    (:equal (vowls-tests--window-end-and-unvisit-and-uris)
+            '(t t (nil nil "/tmp/demo.txt" nil)
+              (nil ("textDocument/didOpen" "textDocument/didClose"))))
+    (:equal (vowls-tests--unvisited-cleanup-and-ontype)
+            '((nil 0 nil nil) "fn main() {\n    "))))
 
 ;;; vowls-tests.el ends here

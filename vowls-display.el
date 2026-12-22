@@ -754,12 +754,12 @@ When none were fetched yet, wait for them while no input arrives."
   "Return the base, regexp and mask of WATCHER for SERVER in ROOT."
   (let* ((glob (plist-get watcher :globPattern))
          (base (and (listp glob) (plist-get glob :baseUri)))
+         (base-path (if base
+                        (vowls-uri-to-path (if (stringp base) base (plist-get base :uri)) server)
+                      root))
          (pattern (if (stringp glob) glob (plist-get glob :pattern))))
-    (when (stringp pattern)
-      (list (if base
-                (file-name-as-directory
-                 (vowls-uri-to-path (if (stringp base) base (plist-get base :uri)) server))
-              root)
+    (when (and base-path (stringp pattern))
+      (list (file-name-as-directory base-path)
             (vowls--glob-regexp (if (and (not base) (string-prefix-p "/" pattern))
                                     (string-remove-prefix (file-local-name root) pattern)
                                   pattern))
