@@ -2682,4 +2682,422 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
     (:equal (vowls-tests--markers-timers-exited-and-snapshots)
             '(t (t nil nil) nil (nil nil) 0 vowls-server-exited))))
 
+;;; Batch 4 regression tests (P-16 to P-19 + snapshot-counts sync)
+
+(defun vowls-tests--snapshot-counts-eviction ()
+  "Verify `vowls--snapshot-counts' drops evicted keys when 5+ snapshots are held."
+  (with-temp-buffer
+    (let (versions)
+      (dotimes (i 6)
+        (insert (format "%d" i))
+        (setq vowls--version (1+ i))
+        (push (vowls-snapshot) versions))
+      (prog1
+          (list (length vowls--snapshots)
+                (equal (sort (mapcar #'car vowls--snapshots) #'<)
+                       (sort (mapcar #'car vowls--snapshot-counts) #'<)))
+        (dolist (v versions)
+          (vowls-release-snapshot v))))))
+
+(defun vowls-tests--workspace-symbol-boundaries ()
+  "Verify workspace symbol pre-check, styles, omitted range and C-g cancel."
+  (let ((no-server-err
+         (with-temp-buffer
+           (condition-case err
+               (progn (vowls-workspace-symbol) nil)
+             (user-error (car err))))))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :workspace_symbols [(:name "target")]))
+        "first line\nsecond line\n"
+      (let* ((server (car vowls--servers))
+             (vowls--workspace-symbol-state nil)
+             (table (vowls--workspace-symbol-table (current-buffer)))
+             (completion-styles '(substring))
+             (completion-category-overrides '((vowls-symbol (styles substring))))
+             xrefs)
+        (vowls-tests--wait-until (lambda () (all-completions "tar" table)) 2)
+        (let* ((before-count (cl-count "workspace/symbol"
+                                       (plist-get (vowls-tests--log server) :methods)
+                                       :test #'equal))
+               (bounds (funcall table "tar" nil '(boundaries . "")))
+               (test-ok (and (test-completion "target  test.txt" table) t))
+               (try-ok (stringp (try-completion "target" table)))
+               (after-count (cl-count "workspace/symbol"
+                                      (plist-get (vowls-tests--log server) :methods)
+                                      :test #'equal)))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_prompt tbl &rest _)
+                       (car (vowls-tests--wait-until
+                             (lambda () (all-completions "tar" tbl)) 2))))
+                    ((symbol-function 'xref-show-xrefs)
+                     (lambda (fetcher _) (setq xrefs (funcall fetcher)))))
+            (vowls-workspace-symbol)
+            (vowls-tests--wait-until (lambda () xrefs) 2))
+          (let ((jump-line (xref-location-line (xref-item-location (car xrefs))))
+                cancel-count)
+            (vowls-tests--with-buffer
+                (list (vowls-tests--contact :hold ["workspace/symbol"]))
+                "x\n"
+              (let ((held-srv (car vowls--servers)))
+                (cl-letf (((symbol-function 'completing-read)
+                           (lambda (_prompt tbl &rest _)
+                             (funcall tbl "q" nil t)
+                             (vowls-tests--wait-until
+                              (lambda ()
+                                (seq-contains-p (plist-get (vowls-tests--log held-srv) :methods)
+                                                "workspace/symbol"))
+                              2)
+                             (signal 'quit nil))))
+                  (condition-case nil (vowls-workspace-symbol) (quit nil)))
+                (vowls-tests--release held-srv "workspace/symbol")
+                (setq cancel-count
+                      (length (vowls-tests--wait-until
+                               (lambda () (plist-get (vowls-tests--log held-srv) :cancelled))
+                               2)))))
+            (list no-server-err
+                  bounds
+                  test-ok
+                  try-ok
+                  (= before-count after-count)
+                  jump-line
+                  cancel-count)))))))
+
+(defun vowls-tests--completion-boundaries ()
+  "Verify multi-server wait, empty labels, snippets, resolve and triggers."
+  (let (multi-cands snippet-out resolve-out trigger-kept)
+    ;; 1. Auxiliary 0ms empty answer does not abort explicit wait for main server,
+    ;;    and empty/whitespace labels are filtered out.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :name "empty" :completion [])
+              (vowls-tests--contact :name "main"
+                                    :delays '(:textDocument/completion 0.08)
+                                    :completion [(:label "")
+                                                 (:label "   ")
+                                                 (:label "fred")]))
+        "fr"
+      (goto-char (point-max))
+      (let* ((this-command 'completion-at-point)
+             (vowls-completion-wait 2)
+             (capf (vowls-completion-at-point)))
+        (setq multi-cands
+              (mapcar #'substring-no-properties (all-completions "fr" (nth 2 capf))))))
+    ;; 2. Snippet fallback when `yas-expand-snippet' exists but `yas-minor-mode' is nil.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :completion [(:label "fn"
+                             :insertTextFormat 2
+                             :insertText "fn(${1:a\\\\1b}, ${2|opt1,opt2|}, \\$9)$0")]))
+        "f"
+      (goto-char (point-max))
+      (let ((yas-minor-mode nil))
+        (ignore yas-minor-mode)
+        (cl-letf (((symbol-function 'yas-expand-snippet)
+                   (lambda (&rest _) (error "yas-expand-snippet called without mode"))))
+          (let* ((this-command 'completion-at-point)
+                 (vowls-completion-wait 2)
+                 (capf (vowls-completion-at-point))
+                 (cand (car (all-completions "f" (nth 2 capf)))))
+            (funcall (plist-get (nthcdr 3 capf) :exit-function) cand 'finished)
+            (setq snippet-out (buffer-string))))))
+    ;; 3. Failed prefetch `completionItem/resolve' clears cache so accept re-resolves.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :resolve_error_once t
+               :completion [(:label "foobar")]
+               :resolve_edits (vector (vowls-tests--edit '(0 . 0) '(0 . 0) "use foobar;\n"))))
+        "foo"
+      (goto-char (point-max))
+      (let* ((this-command 'completion-at-point)
+             (vowls-completion-wait 2)
+             (vowls-completion-resolve-prefetch 5)
+             (capf (vowls-completion-at-point))
+             (cand (car (all-completions "foo" (nth 2 capf))))
+             (session vowls--completion-session))
+        (vowls--completion-prefetch session (car vowls--servers))
+        (vowls-tests--wait-until
+         (lambda ()
+           (and (seq-contains-p (plist-get (vowls-tests--log (car vowls--servers)) :methods)
+                                "completionItem/resolve")
+                (null (gethash (get-text-property 0 'vowls-item cand)
+                               (vowls--session-resolved session)))))
+         2)
+        (funcall (plist-get (nthcdr 3 capf) :exit-function) cand 'finished)
+        (vowls-tests--wait-until
+         (lambda () (string-prefix-p "use foobar;\n" (buffer-string))) 2)
+        (setq resolve-out (buffer-string))))
+    ;; 4. Trigger prefetch on a symbol-syntax trigger keeps the open session at field start.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :completion_provider '(:triggerCharacters [":"] :resolveProvider t)
+               :incomplete t
+               :completion [(:label "foo:bar")]))
+        ""
+      (let ((table (copy-syntax-table (syntax-table))))
+        (modify-syntax-entry ?: "_" table)
+        (with-syntax-table table
+          (insert "foo")
+          (vowls-completion-at-point)
+          (let ((orig-session vowls--completion-session))
+            (insert ":")
+            (let ((last-command-event ?:))
+              (vowls--completion-prefetch-on-trigger))
+            (setq trigger-kept
+                  (list (eq orig-session vowls--completion-session)
+                        (marker-position (vowls--session-beg vowls--completion-session))))))))
+    (list multi-cands snippet-out resolve-out trigger-kept)))
+
+(defun vowls-tests--display-diag-remote-boundaries ()
+  "Verify signature, delta recovery, glob, pull diag, xref dedup and tty."
+  (let* ((sig-neg (vowls--render-signature
+                   '(:signatures [(:label "f(a, b)" :parameters [(:label "a") (:label "b")])]
+                     :activeSignature -1 :activeParameter -1)))
+         (sig-emoji (vowls--render-signature
+                     '(:signatures [(:label "😀(α, β)"
+                                     :parameters [(:label [3 4]) (:label [6 7])])]
+                       :activeSignature 0 :activeParameter 1)))
+         (emoji-hi (cl-loop for i below (length sig-emoji)
+                            when (eq (get-text-property i 'face sig-emoji)
+                                     'eldoc-highlight-function-argument)
+                            collect (aref sig-emoji i)))
+         (glob-re (vowls--glob-regexp "src/[abc]/[!a-z].txt"))
+         (glob-checks (list (and (string-match-p glob-re "src/b/9.txt") t)
+                            (and (string-match-p glob-re "src/d/9.txt") t)
+                            (and (string-match-p glob-re "src/b/x.txt") t)
+                            (and (string-match-p glob-re "src/b///.txt") t)))
+         (empty-line-diag
+          (with-temp-buffer
+            (insert "\nfoo\n")
+            (let ((d (vowls--diagnostic-to-flymake
+                      '(:range (:start (:line 0 :character 0)
+                                :end (:line 0 :character 0))
+                        :severity 1 :message "empty first line")
+                      nil)))
+              (cons (flymake-diagnostic-beg d) (flymake-diagnostic-end d)))))
+         delta-recovered pull-state dedup-result tty-result)
+    ;; Semantic delta error recovery + pull diagnostics previousResultId & token cleanup
+    ;; + cross-encoding xref deduplication.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :name "u8" :encoding "utf-8"
+                                    :semantic_tokens [0 0 1 0 0])
+              (vowls-tests--contact :name "u16" :encoding "utf-16"))
+        "あいう fred\n"
+      (let ((u8 (car vowls--servers))
+            (u16 (cadr vowls--servers)))
+        ;; Deduplicate UTF-8 byte col 10 and UTF-16 unit col 4 + unnormalized URI.
+        (let* ((dot-uri (concat "file://" (expand-file-name "." dir) "/./test.txt"))
+               (xrefs (vowls-tests--wait
+                       (vowls--xrefs-soon
+                        (list (cons u8 (list (list :uri dot-uri
+                                                   :range '(:start (:line 0 :character 10)
+                                                            :end (:line 0 :character 14)))))
+                              (cons u16 (list (list :uri (plist-get (vowls-text-document) :uri)
+                                                    :range '(:start (:line 0 :character 4)
+                                                             :end (:line 0 :character 8))))))
+                        "fred"))))
+          (setq dedup-result
+                (list (length xrefs)
+                      (xref-file-location-column (xref-item-location (car xrefs))))))
+        ;; Semantic delta non-cancel error clears :result-id and reschedules full fetch.
+        (setf (vowls-server-capabilities u8)
+              (plist-put (copy-sequence (vowls-server-capabilities u8))
+                         :semanticTokensProvider
+                         '(:legend (:tokenTypes ["variable"] :tokenModifiers [])
+                           :full (:delta t))))
+        (let ((vowls-semantic-tokens t)
+              (calls nil))
+          (setq vowls--semantic
+                (list :server u8 :version vowls--version :data [0 0 1 0 0]
+                      :index (vowls--semantic-index [0 0 1 0 0])
+                      :faces (make-hash-table :test #'equal)
+                      :result-id "stale-1"))
+          (cl-letf (((symbol-function 'vowls-request)
+                     (lambda (_srv method params &rest _)
+                       (push (cons method (plist-get params :previousResultId)) calls)
+                       (if (eq method :textDocument/semanticTokens/full/delta)
+                           (vow-rejected '(vowls-server-error -32602 "unknown resultId"))
+                         (vow-resolved '(:resultId "fresh-2" :data [0 0 2 0 0]))))))
+            (vowls--semantic-request)
+            (vowls-tests--wait (vow-delay 0))
+            (let ((cleared-id (plist-get vowls--semantic :result-id))
+                  (has-timer (timerp vowls--display-timer)))
+              (when (timerp vowls--display-timer)
+                (cancel-timer vowls--display-timer)
+                (setq vowls--display-timer nil))
+              (vowls--semantic-request)
+              (vowls-tests--wait (vow-delay 0))
+              (setq delta-recovered
+                    (list cleared-id
+                          has-timer
+                          (nreverse calls)
+                          (plist-get vowls--semantic :result-id)
+                          (plist-get vowls--semantic :data))))))
+        ;; Pull diagnostics `:previousResultId' and version-mismatch token cleanup.
+        (let ((pull-calls nil)
+              (hold-resolver nil))
+          (setq-local vowls--flymake-reporters (list (cons u16 #'ignore)))
+          (cl-letf (((symbol-function 'vowls-request)
+                     (lambda (_srv method params &rest _)
+                       (push (list method (plist-get params :previousResultId)) pull-calls)
+                       (pcase (length pull-calls)
+                         (1 (vow-resolved '(:kind "full" :resultId "diag-1" :items [])))
+                         (2 (vow-resolved '(:kind "unchanged" :resultId "diag-1")))
+                         (_ (pcase-let ((`(,v ,res ,_) (vow-with-resolvers)))
+                              (setq hold-resolver res)
+                              v))))))
+            (vowls--pull-diagnostics u16)
+            (vowls-tests--wait (vow-delay 0))
+            (vowls--pull-diagnostics u16)
+            (vowls-tests--wait (vow-delay 0))
+            (vowls--pull-diagnostics u16)
+            (setq vowls--version (1+ vowls--version))
+            (funcall hold-resolver '(:kind "full" :resultId "diag-stale" :items []))
+            (vowls-tests--wait (vow-delay 0))
+            (setq pull-state
+                  (list (nreverse pull-calls)
+                        (alist-get u16 vowls--pull-tokens)
+                        (alist-get u16 vowls--pull-result-ids)))))))
+    ;; vowlstty `\x06' + Japanese output preservation and single-decoded error text.
+    (let* ((tramp-verbose 1)
+           (sub (make-temp-file "vowls-tty-" t))
+           (tty-dir (concat "/vowlstty::" sub)))
+      (unwind-protect
+          (setq tty-result
+                (list (vowls-tests--wait
+                       (vowls--remote-run
+                        tty-dir
+                        "IFS= read -r s; printf '%s\\006%s' \"$s\" '後半'"
+                        "前半"))
+                      (vowls-tests--wait
+                       (vow-catch
+                        (vowls--remote-run tty-dir "printf '失敗エラー' >&2; exit 3" "")
+                        (lambda (reason)
+                          (list (car reason)
+                                (multibyte-string-p (cadr reason))
+                                (string-trim (cadr reason))))))))
+        (delete-directory sub t)))
+    (list (list sig-neg (get-text-property 0 'face sig-neg) emoji-hi)
+          glob-checks
+          empty-line-diag
+          delta-recovered
+          pull-state
+          dedup-result
+          tty-result)))
+
+(defun vowls-tests--xref-context-retry-and-cache ()
+  "Verify xref C-g cancel, timeout context guard, retry caps and local file cache."
+  (let (quit-cancelled stale-shown cm-count sc-count read-count)
+    ;; 1. C-g (`quit') during `vowls--xref-at' cancels in-flight request;
+    ;;    timeout handoff drops results when buffer modified before answer arrives.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :hold ["textDocument/definition"]
+                                    :references (vector (vowls-tests--location 0))))
+        "fred\n"
+      (let ((server (car vowls--servers))
+            (ident (xref-backend-identifier-at-point 'vowls)))
+        (cl-letf (((symbol-function 'vow-wait-while-no-input)
+                   (lambda (_vow _sec)
+                     (vowls-tests--wait-until
+                      (lambda ()
+                        (seq-contains-p (plist-get (vowls-tests--log server) :methods)
+                                        "textDocument/definition"))
+                      2)
+                     (signal 'quit nil))))
+          (condition-case nil
+              (vowls--xref-at ident :definition :textDocument/definition)
+            (quit nil)))
+        (vowls-tests--release server "textDocument/definition")
+        (setq quit-cancelled
+              (length (vowls-tests--wait-until
+                       (lambda () (plist-get (vowls-tests--log server) :cancelled))
+                       2)))))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :hold ["textDocument/definition"]
+                                    :references (vector (vowls-tests--location 0))))
+        "fred\n"
+      (let ((server (car vowls--servers))
+            (ident (xref-backend-identifier-at-point 'vowls))
+            (vowls-xref-wait 0.01)
+            (shown nil))
+        (cl-letf (((symbol-function 'xref-show-xrefs)
+                   (lambda (&rest _) (setq shown t))))
+          (condition-case nil
+              (vowls--xref-at ident :definition :textDocument/definition)
+            (user-error nil))
+          ;; Edit buffer after timeout before server answers -> stale result dropped.
+          (insert "!")
+          (vowls-tests--release server "textDocument/definition")
+          (vowls-tests--wait (vow-delay 0.05))
+          (setq stale-shown shown))))
+    ;; 2. Always-ContentModified (-32801) and always-ServerCancelled (-32802) cap at 1+3=4.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :always_content_modified ["textDocument/hover"]
+               :always_server_cancelled ["textDocument/completion"]))
+        "fr"
+      (let ((server (car vowls--servers)))
+        (vowls-tests--wait
+         (vowls--request-all :hover :textDocument/hover #'vowls-position-params))
+        (setq cm-count (cl-count "textDocument/hover"
+                                 (plist-get (vowls-tests--log server) :methods)
+                                 :test #'equal))
+        (goto-char (point-max))
+        (vowls-completion-at-point)
+        (vowls-tests--wait-until
+         (lambda ()
+           (>= (cl-count "textDocument/completion"
+                         (plist-get (vowls-tests--log server) :methods)
+                         :test #'equal)
+               4))
+         3)
+        (vowls-tests--wait (vow-delay 0.12))
+        (setq sc-count (cl-count "textDocument/completion"
+                                 (plist-get (vowls-tests--log server) :methods)
+                                 :test #'equal))))
+    ;; 3. Local unvisited file cache avoids re-reading disk across partial/final renders.
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\n"
+      (let ((other (expand-file-name "unvisited.txt" dir))
+            (server (car vowls--servers))
+            (cache (make-hash-table :test #'equal))
+            (reads 0))
+        (with-temp-file other (insert "alpha\nbeta\n"))
+        (let ((results (list (cons server (list (list :uri (vowls-path-to-uri other)
+                                                      :range (vowls-tests--range 1)))))))
+          (cl-letf* ((orig (symbol-function 'insert-file-contents))
+                     ((symbol-function 'insert-file-contents)
+                      (lambda (f &rest args)
+                        (when (equal (expand-file-name f) other)
+                          (cl-incf reads))
+                        (apply orig f args))))
+            (vowls-tests--wait (vowls--xrefs-async results "beta" cache))
+            (vowls-tests--wait (vowls--xrefs-async results "beta" cache))
+            (setq read-count reads)))))
+    (list quit-cancelled stale-shown cm-count sc-count read-count)))
+
+(cort-deftest vowls/batch4-boundaries
+  '((:equal (vowls-tests--snapshot-counts-eviction)
+            '(4 t))
+    (:equal (vowls-tests--workspace-symbol-boundaries)
+            '(user-error nil t t t 1 1))
+    (:equal (vowls-tests--completion-boundaries)
+            '(("fred")
+              "fn(a\\\\1b, opt1, $9)"
+              "use foobar;\nfoobar"
+              (t 1)))
+    (:equal (vowls-tests--display-diag-remote-boundaries)
+            '(("f(a, b)" nil (?β))
+              (t nil nil nil)
+              (1 . 2)
+              (nil t ((:textDocument/semanticTokens/full/delta . "stale-1")
+                      (:textDocument/semanticTokens/full . nil))
+                   "fresh-2" [0 0 2 0 0])
+              (((:textDocument/diagnostic nil)
+                (:textDocument/diagnostic "diag-1")
+                (:textDocument/diagnostic "diag-1"))
+               nil "diag-1")
+              (1 4)
+              ("前半\6後半" (vowls-remote-failed t "失敗エラー"))))
+    (:equal (vowls-tests--xref-context-retry-and-cache)
+            '(1 nil 4 4 1))))
+
 ;;; vowls-tests.el ends here

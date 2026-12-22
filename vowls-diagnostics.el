@@ -46,6 +46,9 @@
 (defvar-local vowls--pull-tokens nil
   "Alist of (SERVER . TOKEN) of the pull diagnostics requests in flight.")
 
+(defvar-local vowls--pull-result-ids nil
+  "Alist of (SERVER . RESULT-ID) from the latest pull diagnostics responses.")
+
 (defvar vowls--pushing-servers (make-hash-table :test #'eq :weakness 'key)
   "Servers that pushed diagnostics; they are not asked for them.")
 
@@ -69,9 +72,13 @@
     (when (= beg end)
       (save-excursion
         (goto-char beg)
-        (if (eolp)
-            (setq beg (max (point-min) (1- beg)))
-          (setq end (1+ end)))))
+        (cond
+         ((and (eolp) (> beg (line-beginning-position)))
+          (setq beg (1- beg)))
+         ((< end (point-max))
+          (setq end (1+ end)))
+         ((> beg (point-min))
+          (setq beg (1- beg))))))
     (flymake-make-diagnostic (current-buffer) beg end
                              (pcase (plist-get diag :severity)
                                (1 :error) (2 :warning) (_ :note))
@@ -139,35 +146,56 @@ runs any backend, which would wait for a remote host each time."
   "Ask SERVER for the diagnostics of the current buffer and report them."
   (let ((buffer (current-buffer))
         (version vowls--version)
+        (prev-id (alist-get server vowls--pull-result-ids))
         (token (vowls-token-create)))
     (vowls-token-cancel (alist-get server vowls--pull-tokens))
     (setf (alist-get server vowls--pull-tokens) token)
     (vowls-ignore-cancelled
      (vow-then (vowls-request server :textDocument/diagnostic
-                              (list :textDocument (vowls-text-document))
+                              (append (list :textDocument (vowls-text-document))
+                                      (when (and (stringp prev-id)
+                                                 (not (string-empty-p prev-id)))
+                                        (list :previousResultId prev-id)))
                               :token token)
                (lambda (report)
                  (when (buffer-live-p buffer)
                    (with-current-buffer buffer
-                     (when (and (= version vowls--version)
-                                (eq token (alist-get server vowls--pull-tokens)))
+                     (when (eq token (alist-get server vowls--pull-tokens))
                        (setf (alist-get server vowls--pull-tokens nil 'remove) nil)
-                       (unless (equal (plist-get report :kind) "unchanged")
-                         (setf (alist-get server vowls--diagnostics)
-                               (append (plist-get report :items) nil)))
-                       (vowls--report-diagnostics server)))))
+                       (when (= version vowls--version)
+                         (if-let* ((result-id (plist-get report :resultId)))
+                             (setf (alist-get server vowls--pull-result-ids) result-id)
+                           (unless (equal (plist-get report :kind) "unchanged")
+                             (setf (alist-get server vowls--pull-result-ids nil 'remove) nil)))
+                         (unless (equal (plist-get report :kind) "unchanged")
+                           (setf (alist-get server vowls--diagnostics)
+                                 (append (plist-get report :items) nil)))
+                         (vowls--report-diagnostics server))))))
                (lambda (reason)
                  ;; A server that dropped the request while it indexed is asked again.
                  (if (and (eq (car-safe reason) 'vowls-server-error)
                           (vowls-cancelled-p reason))
-                     (run-at-time
-                      1 nil
-                      (lambda ()
-                        (when (and (buffer-live-p buffer) (vowls-server-ready-p server))
-                          (with-current-buffer buffer
-                            (when (and (= version vowls--version)
-                                       (eq token (alist-get server vowls--pull-tokens)))
-                              (vowls--pull-diagnostics server))))))
+                     (if (and (buffer-live-p buffer)
+                              (with-current-buffer buffer (= version vowls--version)))
+                         (run-at-time
+                          1 nil
+                          (lambda ()
+                            (when (buffer-live-p buffer)
+                              (with-current-buffer buffer
+                                (when (eq token (alist-get server vowls--pull-tokens))
+                                  (if (and (= version vowls--version)
+                                           (vowls-server-ready-p server))
+                                      (vowls--pull-diagnostics server)
+                                    (setf (alist-get server vowls--pull-tokens nil 'remove)
+                                          nil)))))))
+                       (when (buffer-live-p buffer)
+                         (with-current-buffer buffer
+                           (when (eq token (alist-get server vowls--pull-tokens))
+                             (setf (alist-get server vowls--pull-tokens nil 'remove) nil)))))
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (when (eq token (alist-get server vowls--pull-tokens))
+                         (setf (alist-get server vowls--pull-tokens nil 'remove) nil))))
                    (vow-rejected reason)))))))
 
 (defun vowls--process-pending-diagnostics ()
@@ -186,7 +214,8 @@ runs any backend, which would wait for a remote host each time."
                           (or (not (integerp version)) (>= version vowls--version)))
                  (puthash server t vowls--pushing-servers)
                  (vowls-token-cancel (alist-get server vowls--pull-tokens))
-                 (setq vowls--pull-tokens (assq-delete-all server vowls--pull-tokens))
+                 (setq vowls--pull-tokens (assq-delete-all server vowls--pull-tokens)
+                       vowls--pull-result-ids (assq-delete-all server vowls--pull-result-ids))
                  (setf (alist-get server vowls--diagnostics)
                        (append (plist-get params :diagnostics) nil))
                  (vowls--report-diagnostics server)))))))
@@ -221,7 +250,8 @@ runs any backend, which would wait for a remote host each time."
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
-           (setq vowls--diagnostics (assq-delete-all server vowls--diagnostics))
+           (setq vowls--diagnostics (assq-delete-all server vowls--diagnostics)
+                 vowls--pull-result-ids (assq-delete-all server vowls--pull-result-ids))
            (when (bound-and-true-p flymake-mode) (flymake-start))))))))
 
 (add-hook 'vowls-server-notification-functions #'vowls--diagnostics-notification)
@@ -258,7 +288,8 @@ while SERVER was not ready; otherwise Flymake starts it later."
   (setq vowls--flymake-backends (assq-delete-all server vowls--flymake-backends)
         vowls--flymake-reporters (assq-delete-all server vowls--flymake-reporters)
         vowls--diagnostics (assq-delete-all server vowls--diagnostics)
-        vowls--pull-tokens (assq-delete-all server vowls--pull-tokens))
+        vowls--pull-tokens (assq-delete-all server vowls--pull-tokens)
+        vowls--pull-result-ids (assq-delete-all server vowls--pull-result-ids))
   (when-let* ((state-table flymake--state)
               (state (gethash backend state-table)))
     (flymake--clear-state state)

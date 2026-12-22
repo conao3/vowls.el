@@ -130,26 +130,28 @@ A change before MARKER or an unhooked tick advance invalidates the cache.")
 
 (defun vowls--line-number (pos)
   "Return the zero-based line of POS in the widened buffer."
-  (let* ((tick (buffer-chars-modified-tick))
-         (cache (if (and vowls--line-cache
-                         (consp (cdr vowls--line-cache))
-                         (eql (nth 2 vowls--line-cache) tick))
-                    vowls--line-cache
-                  (vowls--invalidate-line-cache)))
-         (mark (and cache (marker-position (car cache))))
-         (cached (and cache (cadr cache)))
-         (line (cond ((and mark (<= mark pos) (< (- pos mark) 20000))
-                      (+ cached (vowls--count-newlines mark pos)))
-                     ((and mark (> mark pos) (< (- mark pos) 20000))
-                      (- cached (vowls--count-newlines pos mark)))
-                     (t (1- (line-number-at-pos pos t))))))
-    (if cache
-        (progn
-          (set-marker (car cache) pos)
-          (setcar (cdr cache) line)
-          (setcar (cddr cache) tick))
-      (setq vowls--line-cache (list (copy-marker pos) line tick)))
-    line))
+  (save-restriction
+    (widen)
+    (let* ((tick (buffer-chars-modified-tick))
+           (cache (if (and vowls--line-cache
+                           (consp (cdr vowls--line-cache))
+                           (eql (nth 2 vowls--line-cache) tick))
+                      vowls--line-cache
+                    (vowls--invalidate-line-cache)))
+           (mark (and cache (marker-position (car cache))))
+           (cached (and cache (cadr cache)))
+           (line (cond ((and mark (<= mark pos) (< (- pos mark) 20000))
+                        (+ cached (vowls--count-newlines mark pos)))
+                       ((and mark (> mark pos) (< (- mark pos) 20000))
+                        (- cached (vowls--count-newlines pos mark)))
+                       (t (1- (line-number-at-pos pos t))))))
+      (if cache
+          (progn
+            (set-marker (car cache) pos)
+            (setcar (cdr cache) line)
+            (setcar (cddr cache) tick))
+        (setq vowls--line-cache (list (copy-marker pos) line tick)))
+      line)))
 
 (defun vowls--line-prefix (pos)
   "Return (LINE . PREFIX) of POS: its zero-based line and the text before it."
@@ -165,12 +167,13 @@ A change before MARKER or an unhooked tick advance invalidates the cache.")
       (widen)
       (save-excursion
         (goto-char pos)
-        (list :line (1- (line-number-at-pos pos t))
-              :character (if (eq encoding 'utf-32)
-                             (- pos (line-beginning-position))
-                           (vowls--units (buffer-substring-no-properties
-                                          (line-beginning-position) pos)
-                                         encoding)))))))
+        (let ((here (point)))
+          (list :line (vowls--line-number here)
+                :character (if (eq encoding 'utf-32)
+                               (- here (line-beginning-position))
+                             (vowls--units (buffer-substring-no-properties
+                                            (line-beginning-position) here)
+                                           encoding))))))))
 
 (defun vowls--move-to-column (column encoding)
   "Move forward on the current line by COLUMN code units of ENCODING."
@@ -186,13 +189,36 @@ A change before MARKER or an unhooked tick advance invalidates the cache.")
 
 (defun vowls-lsp-to-pos (position &optional server)
   "Return the buffer position of the LSP POSITION plist for SERVER."
-  (let ((encoding (if server (vowls-server-position-encoding server) 'utf-16)))
+  (let ((encoding (if server (vowls-server-position-encoding server) 'utf-16))
+        (target-line (max 0 (or (plist-get position :line) 0)))
+        (target-col (max 0 (or (plist-get position :character) 0))))
     (save-restriction
       (widen)
       (save-excursion
-        (goto-char (point-min))
-        (forward-line (plist-get position :line))
-        (vowls--move-to-column (plist-get position :character) encoding)
+        (let* ((tick (buffer-chars-modified-tick))
+               (cache (if (and vowls--line-cache
+                               (consp (cdr vowls--line-cache))
+                               (eql (nth 2 vowls--line-cache) tick))
+                          vowls--line-cache
+                        (vowls--invalidate-line-cache)))
+               (mark (and cache (marker-position (car cache))))
+               (cached (and cache (cadr cache)))
+               rem)
+          (if (and mark (<= (abs (- target-line cached)) 1000))
+              (progn
+                (goto-char mark)
+                (beginning-of-line)
+                (setq rem (forward-line (- target-line cached))))
+            (goto-char (point-min))
+            (setq rem (forward-line target-line)))
+          (when (and (= rem 0) (bolp))
+            (if cache
+                (progn
+                  (set-marker (car cache) (point))
+                  (setcar (cdr cache) target-line)
+                  (setcar (cddr cache) tick))
+              (setq vowls--line-cache (list (copy-marker (point)) target-line tick)))))
+        (vowls--move-to-column target-col encoding)
         (point)))))
 
 (defun vowls-lsp-range-to-region (range &optional server)
@@ -582,10 +608,13 @@ Call `vowls-release-snapshot' once the request using this snapshot settles."
     (when (> (length vowls--snapshots) 4)
       (let ((unheld (cl-find-if (lambda (entry)
                                   (<= (or (alist-get (car entry) vowls--snapshot-counts) 0) 0))
-                                (reverse vowls--snapshots))))
+                                (reverse (cdr vowls--snapshots)))))
         (if unheld
             (setq vowls--snapshots (assq-delete-all (car unheld) vowls--snapshots)
                   vowls--snapshot-counts (assq-delete-all (car unheld) vowls--snapshot-counts))
+          (dolist (dropped (nthcdr 4 vowls--snapshots))
+            (setq vowls--snapshot-counts
+                  (assq-delete-all (car dropped) vowls--snapshot-counts)))
           (setq vowls--snapshots (seq-take vowls--snapshots 4))))))
   (cl-incf (alist-get vowls--version vowls--snapshot-counts 0))
   vowls--version)

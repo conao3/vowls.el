@@ -52,12 +52,26 @@ the servers search."
   "Abnormal hook called with (XREFS DONE) when references are shown.
 DONE is non-nil when every server has answered.")
 
+(defconst vowls--zero-range
+  '(:start (:line 0 :character 0) :end (:line 0 :character 0))
+  "Fallback LSP range used when a symbol location omits `:range'.")
+
 (defun vowls--location-parts (location)
   "Return (URI . RANGE) of the LSP LOCATION or LocationLink."
   (if (plist-member location :targetUri)
       (cons (plist-get location :targetUri)
-            (or (plist-get location :targetSelectionRange) (plist-get location :targetRange)))
-    (cons (plist-get location :uri) (plist-get location :range))))
+            (or (plist-get location :targetSelectionRange)
+                (plist-get location :targetRange)
+                vowls--zero-range))
+    (cons (plist-get location :uri)
+          (or (plist-get location :range) vowls--zero-range))))
+
+(defun vowls--normalize-file (file)
+  "Return FILE normalized without contacting a remote host."
+  (when file
+    (if-let* ((remote (file-remote-p file)))
+        (concat remote (expand-file-name (file-local-name file) "/"))
+      (expand-file-name file))))
 
 (defun vowls--line-text (line)
   "Return the text of the zero-based LINE of the current buffer."
@@ -73,53 +87,115 @@ DONE is non-nil when every server has answered.")
       (insert (make-string (- line current) ?\n) text)
       (setq current line))))
 
-(defun vowls--xrefs-in-file (file entries &optional lines)
+(defvar vowls--local-file-cache nil
+  "Optional hash table caching unvisited local file texts within one search.")
+
+(defvar vowls--on-request-retry nil
+  "Optional callback invoked with SERVER before a ContentModified retry.")
+
+(defun vowls--lsp-line-column (pos server)
+  "Return (LINE . CHAR-COLUMN) of LSP POS for SERVER in the current buffer."
+  (let* ((line (max 0 (or (plist-get pos :line) 0)))
+         (beg (vowls-lsp-to-pos pos server))
+         (col (save-excursion
+                (goto-char beg)
+                (- beg (line-beginning-position)))))
+    (cons line col)))
+
+(defun vowls--xrefs-in-file (file entries &optional lines file-cache)
   "Return the xrefs of ENTRIES, a list of (LOCATION . SERVER) all in FILE.
-LINES is the list of (LINE . TEXT) read from a remote FILE."
-  (let ((buffer (vowls--file-buffer file)))
+LINES is the list of (LINE . TEXT) read from a remote FILE.
+FILE-CACHE optionally caches unvisited local file contents within one search."
+  (let ((buffer (vowls--file-buffer file))
+        (cache (or file-cache vowls--local-file-cache))
+        (seen-pos (make-hash-table :test #'equal)))
     (cl-flet ((make ()
-                (mapcar
-                 (pcase-lambda (`(,location . ,server))
-                   (let* ((range (cdr (vowls--location-parts location)))
-                          (start (plist-get range :start))
-                          (line (plist-get start :line))
-                          (beg (vowls-lsp-to-pos start server))
-                          (end (vowls-lsp-to-pos (plist-get range :end) server))
-                          (column (save-excursion (goto-char beg) (- beg (line-beginning-position))))
-                          (summary (vowls--line-text line))
-                          (len (max 0 (min (- end beg) (- (length summary) column)))))
-                     (when (> len 0)
-                       (add-face-text-property column (+ column len) 'xref-match t summary))
-                     (xref-make-match summary (xref-make-file-location file (1+ line) column) len)))
-                 entries)))
+                (delq
+                 nil
+                 (mapcar
+                  (pcase-lambda (`(,location . ,server))
+                    (let* ((range (cdr (vowls--location-parts location)))
+                           (start (or (plist-get range :start) '(:line 0 :character 0)))
+                           (finish (or (plist-get range :end) start))
+                           (line (or (plist-get start :line) 0))
+                           (beg (vowls-lsp-to-pos start server))
+                           (column (save-excursion
+                                     (goto-char beg)
+                                     (- beg (line-beginning-position))))
+                           (key (cons line column)))
+                      (unless (gethash key seen-pos)
+                        (puthash key t seen-pos)
+                        (let* ((end (vowls-lsp-to-pos finish server))
+                               (summary (vowls--line-text line))
+                               (len (max 0 (min (- end beg) (- (length summary) column)))))
+                          (when (> len 0)
+                            (add-face-text-property column (+ column len) 'xref-match t summary))
+                          (xref-make-match summary (xref-make-file-location file (1+ line) column) len)))))
+                  entries))))
       (if buffer
           (with-current-buffer buffer (save-restriction (widen) (make)))
         (with-temp-buffer
           (cond ((file-remote-p file) (vowls--insert-lines lines))
-                ((file-readable-p file) (insert-file-contents file)))
+                ((and cache (gethash file cache))
+                 (insert (gethash file cache)))
+                ((file-readable-p file)
+                 (insert-file-contents file)
+                 (when cache
+                   (puthash file (buffer-string) cache))))
           (make))))))
 
-(defun vowls--group-locations (results)
-  "Return an alist of (FILE (LOCATION SERVER) ...) of the RESULTS.
-RESULTS is a list of (SERVER . LOCATIONS).  Duplicates are removed."
-  (let ((files nil) (seen (make-hash-table :test #'equal)))
-    (dolist (result results)
-      (let ((server (car result)) (locations (cdr result)))
-        (dolist (location (cond ((null locations) nil)
-                                ((and (listp locations) (keywordp (car locations))) (list locations))
-                                (t (append locations nil))))
-          (let* ((parts (vowls--location-parts location))
-                 (file (vowls-uri-to-path (car parts) server))
-                 (key (and file
-                           (list file
-                                 (plist-get (plist-get (cdr parts) :start) :line)
-                                 (plist-get (plist-get (cdr parts) :start) :character)))))
-            (when (and file (not (gethash key seen)))
-              (puthash key t seen)
-              (let ((cell (assoc file files)))
-                (if cell
-                    (push (cons location server) (cdr cell))
-                  (push (list file (cons location server)) files))))))))
+(defun vowls--group-locations (results &optional file-cache)
+  "Return an alist of (FILE (LOCATION . SERVER) ...) of the RESULTS.
+RESULTS is a list of (SERVER . LOCATIONS).  Duplicates are removed by
+normalized file path and character position, caching unvisited local
+files in FILE-CACHE when non-nil."
+  (let ((files nil)
+        (cache (or file-cache vowls--local-file-cache))
+        (seen (make-hash-table :test #'equal))
+        (local-bufs (make-hash-table :test #'equal)))
+    (unwind-protect
+        (dolist (result results)
+          (let ((server (car result)) (locations (cdr result)))
+            (dolist (location (cond ((null locations) nil)
+                                    ((and (listp locations) (keywordp (car locations))) (list locations))
+                                    (t (append locations nil))))
+              (let* ((parts (vowls--location-parts location))
+                     (file (vowls--normalize-file (vowls-uri-to-path (car parts) server)))
+                     (start (or (plist-get (cdr parts) :start) '(:line 0 :character 0)))
+                     (key
+                      (when file
+                        (cond
+                         ((vowls--file-buffer file)
+                          (with-current-buffer (vowls--file-buffer file)
+                            (cons file (vowls--lsp-line-column start server))))
+                         ((and (not (file-remote-p file))
+                               (or (and cache (gethash file cache))
+                                   (file-readable-p file)))
+                          (let ((tmp (or (gethash file local-bufs)
+                                         (let ((b (generate-new-buffer " *vowls-xref-tmp*")))
+                                           (with-current-buffer b
+                                             (if (and cache (gethash file cache))
+                                                 (insert (gethash file cache))
+                                               (insert-file-contents file)
+                                               (when cache
+                                                 (puthash file (buffer-string) cache))))
+                                           (puthash file b local-bufs)))))
+                            (with-current-buffer tmp
+                              (cons file (vowls--lsp-line-column start server)))))
+                         (t
+                          (list file
+                                (and server (vowls-server-position-encoding server))
+                                (or (plist-get start :line) 0)
+                                (or (plist-get start :character) 0)))))))
+                (when (and file (not (gethash key seen)))
+                  (puthash key t seen)
+                  (let ((cell (assoc file files)))
+                    (if cell
+                        (push (cons location server) (cdr cell))
+                      (push (list file (cons location server)) files))))))))
+      (maphash (lambda (_ buf)
+                 (when (buffer-live-p buf) (kill-buffer buf)))
+               local-bufs))
     (mapcar (lambda (f) (cons (car f) (nreverse (cdr f)))) (nreverse files))))
 
 (defun vowls--unvisited-remote-groups (groups)
@@ -138,30 +214,37 @@ RESULTS is a list of (SERVER . LOCATIONS).  Duplicates are removed."
                          (cons file
                                (cl-loop for (location . _) in entries
                                         for range = (cdr (vowls--location-parts location))
-                                        collect (plist-get (plist-get range :start) :line)
-                                        collect (plist-get (plist-get range :end) :line))))
+                                        for start = (or (plist-get range :start) '(:line 0 :character 0))
+                                        for end = (or (plist-get range :end) start)
+                                        collect (or (plist-get start :line) 0)
+                                        collect (or (plist-get end :line) 0))))
                        (cdr host))))
             (seq-group-by (lambda (group) (file-remote-p (car group))) groups)))
    (lambda (answers) (apply #'append (append answers nil)))))
 
-(defun vowls--xrefs-soon (results name)
-  "Return a vow for the xrefs of RESULTS of NAME, fulfilled at once if local."
-  (let ((groups (vowls--group-locations results)))
+(defun vowls--xrefs-soon (results name &optional file-cache)
+  "Return a vow for the xrefs of RESULTS of NAME, fulfilled at once if local.
+FILE-CACHE optionally caches unvisited local file contents."
+  (let* ((cache (or file-cache vowls--local-file-cache (make-hash-table :test #'equal)))
+         (groups (vowls--group-locations results cache)))
     (if (vowls--unvisited-remote-groups groups)
-        (vowls--xrefs-async results name)
+        (let ((vowls--local-file-cache cache))
+          (vowls--xrefs-async results name))
       (vow-resolved (cl-loop for (file . entries) in groups
-                             nconc (vowls--xrefs-in-file file entries))))))
+                             nconc (vowls--xrefs-in-file file entries nil cache))))))
 
-(vow-defun vowls--xrefs-async (results _name)
-  "Return a vow for the xrefs of RESULTS.
+(vow-defun vowls--xrefs-async (results _name &optional file-cache)
+  "Return a vow for the xrefs of RESULTS, caching local files in FILE-CACHE.
 The files are read one at a time, letting other work run in between."
-  (let* ((groups (vowls--group-locations results))
+  (let* ((cache (or file-cache vowls--local-file-cache (make-hash-table :test #'equal)))
+         (groups (vowls--group-locations results cache))
          (remote (vowls--unvisited-remote-groups groups))
          (lines (and remote (vow-await (vowls--read-remote-groups remote))))
          (xrefs nil))
     (dolist (group groups)
       (setq xrefs (nconc xrefs (vowls--xrefs-in-file (car group) (cdr group)
-                                                     (cdr (assoc (car group) lines)))))
+                                                     (cdr (assoc (car group) lines))
+                                                     cache)))
       (vow-await (vow-delay 0)))
     xrefs))
 
@@ -175,6 +258,9 @@ The files are read one at a time, letting other work run in between."
         (when vowls--pending-changes
           (vowls-send-changes))))))
 
+(defconst vowls--max-content-modified-retries 3
+  "Maximum number of retries when a server drops a request with ContentModified.")
+
 (vow-defun vowls--request-all (feature method params-function &optional token)
   "Ask every server for FEATURE with METHOD and return a vow for the answers.
 PARAMS-FUNCTION is called with each server and returns the params.
@@ -183,6 +269,7 @@ that answered.  A request the server dropped because the document
 changed is sent again.  TOKEN cancels the requests."
   (let ((buffer (current-buffer))
         (marker (point-marker))
+        (on-retry vowls--on-request-retry)
         (servers (vowls-servers-for feature)))
     (vowls--flush-server-buffers servers)
     (unwind-protect
@@ -192,16 +279,17 @@ changed is sent again.  TOKEN cancels the requests."
              (vow-await
               (vow-all-settled
                (mapcar (lambda (server)
-                         (vowls--request-retrying server method
-                                                  (lambda ()
-                                                    (unless (buffer-live-p buffer)
-                                                      (signal 'vowls-cancelled (list method)))
-                                                    (vowls--flush-server-buffers (list server))
-                                                    (with-current-buffer buffer
-                                                      (save-excursion
-                                                        (goto-char marker)
-                                                        (funcall params-function server))))
-                                                  token))
+                         (vowls--request-retrying
+                          buffer server method
+                          (lambda ()
+                            (unless (buffer-live-p buffer)
+                              (signal 'vowls-cancelled (list method)))
+                            (vowls--flush-server-buffers (list server))
+                            (with-current-buffer buffer
+                              (save-excursion
+                                (goto-char marker)
+                                (funcall params-function server))))
+                          token on-retry))
                        servers)))
              for server in servers
              when (eq (plist-get result :status) 'fulfilled)
@@ -209,18 +297,34 @@ changed is sent again.  TOKEN cancels the requests."
           (vow-buffer-killed nil))
       (set-marker marker nil))))
 
-(defun vowls--request-retrying (server method params-function token)
-  "Send METHOD to SERVER and send it again when the document changed under it.
-PARAMS-FUNCTION returns the params of each attempt."
-  (condition-case err
-      (vow-catch (vowls-request server method (funcall params-function) :token token)
-                 (lambda (reason)
-                   (if (and (eq (car-safe reason) 'vowls-server-error)
-                            (eql (nth 1 reason) vowls--content-modified)
-                            (not (and token (vowls-token-cancelled token))))
-                       (vowls--request-retrying server method params-function token)
-                     (vow-rejected reason))))
-    (error (vow-rejected err))))
+(defun vowls--request-retrying (buffer server method params-function token &optional on-retry attempt)
+  "Send METHOD to SERVER in BUFFER, retrying up to 3 times on ContentModified.
+PARAMS-FUNCTION returns the params of each attempt, cancelled by TOKEN.
+ON-RETRY, when non-nil, is called with SERVER before retry ATTEMPT."
+  (let ((tries (or attempt 0)))
+    (if (not (buffer-live-p buffer))
+        (vow-rejected (list 'vowls-cancelled method))
+      (condition-case err
+          (vow-catch
+           (with-current-buffer buffer
+             (vowls-request server method (funcall params-function) :token token))
+           (lambda (reason)
+             (if (and (< tries vowls--max-content-modified-retries)
+                      (buffer-live-p buffer)
+                      (eq (car-safe reason) 'vowls-server-error)
+                      (eql (nth 1 reason) vowls--content-modified)
+                      (not (and token (vowls-token-cancelled token))))
+                 (vow-then
+                  (vow-delay 0.02 nil token)
+                  (lambda (_)
+                    (if (or (not (buffer-live-p buffer))
+                            (and token (vowls-token-cancelled token)))
+                        (vow-rejected (list 'vowls-cancelled method))
+                      (when on-retry (funcall on-retry server))
+                      (vowls--request-retrying buffer server method params-function
+                                               token on-retry (1+ tries)))))
+               (vow-rejected reason))))
+        (error (vow-rejected err))))))
 
 
 ;;; Xref backend
@@ -246,6 +350,10 @@ Return `input' when input arrived first."
   "Return the xrefs of IDENTIFIER for FEATURE with METHOD, waiting a little."
   (let* ((pos (and (> (length identifier) 0)
                    (get-text-property 0 'vowls-point identifier)))
+         (buffer (current-buffer))
+         (window (selected-window))
+         (window-buf (window-buffer window))
+         (tick (buffer-chars-modified-tick))
          (token (vowls-token-create))
          (vow (save-excursion
                 (when (and (integer-or-marker-p pos)
@@ -259,16 +367,31 @@ Return `input' when input arrived first."
                      (vowls-position-params server)))
                  token)))
          (shown (vow-then vow (lambda (r) (vowls--xrefs-soon r identifier))))
-         (xrefs (vowls--wait shown vowls-xref-wait)))
+         (handed-off nil)
+         (xrefs (unwind-protect
+                    (let ((res (vowls--wait shown vowls-xref-wait)))
+                      (when (eq res 'timeout)
+                        (setq handed-off t))
+                      res)
+                  (unless handed-off
+                    (vowls-ignore-cancelled shown #'ignore)
+                    (vowls-token-cancel token)))))
     (pcase xrefs
-      ('input (vowls-token-cancel token) nil)
+      ('input nil)
       ('timeout
        (vowls-ignore-cancelled
         (vow-then shown
                   (lambda (xrefs)
-                    (if xrefs
-                        (save-selected-window (xref-show-xrefs (lambda () xrefs) nil))
-                      (message "[vowls] No results for %s" identifier)))))
+                    (when (and (buffer-live-p buffer)
+                               (window-live-p window)
+                               (eq (selected-window) window)
+                               (eq (window-buffer window) window-buf)
+                               (= (with-current-buffer buffer
+                                    (buffer-chars-modified-tick))
+                                  tick))
+                      (if xrefs
+                          (save-selected-window (xref-show-xrefs (lambda () xrefs) nil))
+                        (message "[vowls] No results for %s" identifier))))))
        (user-error "[vowls] Still searching for %s; the results will be shown" identifier))
       (_ xrefs))))
 
@@ -286,18 +409,22 @@ Return `input' when input arrived first."
 
 (cl-defmethod xref-backend-apropos ((_backend (eql vowls)) pattern)
   "Return the workspace symbols matching PATTERN."
-  (let ((xrefs
-         (vowls--wait
+  (let* ((token (vowls-token-create))
+         (shown
           (vow-then (vowls--request-all :workspace-symbol :workspace/symbol
-                                        (lambda (_) (list :query pattern)))
+                                        (lambda (_) (list :query pattern))
+                                        token)
                     (lambda (results)
                       (vowls--xrefs-soon
                        (mapcar (lambda (r)
                                  (cons (car r) (mapcar (lambda (sym) (plist-get sym :location))
                                                        (append (cdr r) nil))))
                                results)
-                       pattern)))
-          vowls-xref-wait)))
+                       pattern))))
+         (xrefs (unwind-protect
+                    (vowls--wait shown vowls-xref-wait)
+                  (vowls-ignore-cancelled shown #'ignore)
+                  (vowls-token-cancel token))))
     (and (consp xrefs) xrefs)))
 
 (defun vowls--define-location-command (name feature method doc)
@@ -380,6 +507,7 @@ results add them to the list as they come."
   (let* ((name (or (thing-at-point 'symbol t) ""))
          (token (vowls-token-create))
          (generation (cl-incf vowls--references-generation))
+         (file-cache (make-hash-table :test #'equal))
          partial render-timer finished)
     (cl-labels ((current-p ()
                   (and (= generation vowls--references-generation)
@@ -388,7 +516,8 @@ results add them to the list as they come."
                   (setq render-timer nil)
                   (when (and (current-p) (not finished))
                     (vowls-ignore-cancelled
-                     (vow-then (vowls--xrefs-async (reverse partial) name)
+                     (vow-then (let ((vowls--local-file-cache file-cache))
+                                 (vowls--xrefs-async (reverse partial) name))
                                (lambda (xrefs)
                                  (when (and (current-p) (not finished))
                                    (vowls--show-references xrefs nil token))))))))
@@ -399,13 +528,16 @@ results add them to the list as they come."
                    (push (cons server value) partial)
                    (unless render-timer
                      (setq render-timer (run-at-time 0.3 nil #'render-partial)))))))
-             (vow (vowls--request-all
-                   :references :textDocument/references
-                   (lambda (server)
-                     (append (vowls-position-params server)
-                             (list :context '(:includeDeclaration t)
-                                   :partialResultToken partial-token)))
-                   token)))
+             (vow (let ((vowls--on-request-retry
+                         (lambda (server)
+                           (setq partial (assq-delete-all server partial)))))
+                    (vowls--request-all
+                     :references :textDocument/references
+                     (lambda (server)
+                       (append (vowls-position-params server)
+                               (list :context '(:includeDeclaration t)
+                                     :partialResultToken partial-token)))
+                     token))))
         (vowls--references-placeholder name token)
         (vowls-ignore-cancelled
          (vow-finally
@@ -414,7 +546,8 @@ results add them to the list as they come."
                      (lambda (results)
                        (setq finished t)
                        (when (current-p)
-                         (vowls--xrefs-async (append (reverse partial) results) name))))
+                         (let ((vowls--local-file-cache file-cache))
+                           (vowls--xrefs-async (append (reverse partial) results) name)))))
            (lambda (xrefs)
              (when (current-p)
                (if xrefs
@@ -427,11 +560,14 @@ results add them to the list as they come."
                  (run-hook-with-args 'vowls-references-functions nil t)))))
           (lambda ()
             (when render-timer (cancel-timer render-timer))
+            (clrhash file-cache)
             (vowls-forget-partial-result-token partial-token))))))))
 
 
 
 ;;; Workspace symbols
+
+(add-to-list 'completion-category-defaults '(vowls-symbol (styles vowls-passthrough)))
 
 (defvar vowls--workspace-symbol-state nil
   "(QUERY TOKEN . CANDIDATES) of the workspace symbol search in the minibuffer.")
@@ -467,23 +603,33 @@ results add them to the list as they come."
 (defun vowls--workspace-symbol-table (buffer)
   "Return a completion table of the workspace symbols of the servers of BUFFER."
   (lambda (string pred action)
-    (if (eq action 'metadata)
-        '(metadata (category . vowls-symbol))
-      (pcase-let ((`(,query ,token . ,candidates) vowls--workspace-symbol-state))
-        (unless (equal query string)
-          (vowls-token-cancel token)
-          (let ((new (vowls-token-create)))
-            (setq vowls--workspace-symbol-state (cons string (cons new candidates)))
-            (with-current-buffer buffer
-              (vowls-ignore-cancelled
-               (vow-then (vowls--request-all :workspace-symbol :workspace/symbol
-                                             (lambda (_) (list :query string)) new)
-                         (lambda (results)
-                           (when (eq (cadr vowls--workspace-symbol-state) new)
-                             (setcdr (cdr vowls--workspace-symbol-state)
-                                     (vowls--workspace-symbol-candidates results))
-                             (vowls--refresh-minibuffer))))))))
-        (complete-with-action action (cddr vowls--workspace-symbol-state) "" pred)))))
+    (cond
+     ((eq action 'metadata)
+      '(metadata (category . vowls-symbol)))
+     ((eq (car-safe action) 'boundaries)
+      nil)
+     ((memq action '(nil lambda))
+      (complete-with-action action (cddr vowls--workspace-symbol-state) string pred))
+     (t
+      (let ((input (if-let* ((win (active-minibuffer-window)))
+                       (with-current-buffer (window-buffer win)
+                         (minibuffer-contents-no-properties))
+                     string)))
+        (pcase-let ((`(,query ,token . ,candidates) vowls--workspace-symbol-state))
+          (unless (equal query input)
+            (vowls-token-cancel token)
+            (let ((new (vowls-token-create)))
+              (setq vowls--workspace-symbol-state (cons input (cons new candidates)))
+              (with-current-buffer buffer
+                (vowls-ignore-cancelled
+                 (vow-then (vowls--request-all :workspace-symbol :workspace/symbol
+                                               (lambda (_) (list :query input)) new)
+                           (lambda (results)
+                             (when (eq (cadr vowls--workspace-symbol-state) new)
+                               (setcdr (cdr vowls--workspace-symbol-state)
+                                       (vowls--workspace-symbol-candidates results))
+                               (vowls--refresh-minibuffer))))))))
+          (complete-with-action action (cddr vowls--workspace-symbol-state) "" pred)))))))
 
 (declare-function vertico--exhibit "vertico")
 (declare-function icomplete-exhibit "icomplete")
@@ -500,11 +646,18 @@ results add them to the list as they come."
 (defun vowls-workspace-symbol ()
   "Jump to a symbol of the workspace, asking the servers as the input changes."
   (interactive)
+  (unless (vowls-servers-for :workspace-symbol)
+    (user-error "[vowls] No server provides workspace symbols here"))
   (let* ((vowls--workspace-symbol-state nil)
-         (choice (completing-read "Symbol: " (vowls--workspace-symbol-table (current-buffer))))
+         (choice (unwind-protect
+                     (completing-read "Symbol: "
+                                      (vowls--workspace-symbol-table (current-buffer)))
+                   (vowls-token-cancel (cadr vowls--workspace-symbol-state))))
          (candidate (or (car (member choice (cddr vowls--workspace-symbol-state))) choice))
-         (sym (get-text-property 0 'vowls-symbol candidate))
-         (server (get-text-property 0 'vowls-server candidate)))
+         (sym (and (> (length candidate) 0)
+                   (get-text-property 0 'vowls-symbol candidate)))
+         (server (and (> (length candidate) 0)
+                      (get-text-property 0 'vowls-server candidate))))
     (unless sym (user-error "[vowls] No such symbol: %s" choice))
     (vowls-ignore-cancelled
      (vow-then (vowls--xrefs-soon (list (cons server (list (plist-get sym :location))))

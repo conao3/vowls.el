@@ -89,7 +89,9 @@ It is called with no arguments and redraws the completion UI."
   (resolved (make-hash-table :test #'eq) :documentation "Map items to their resolved items.")
   (version 0 :documentation "Document version when the session started.")
   (timer nil :documentation "Timer that asks again for incomplete answers.")
-  (prefetch-timer nil :documentation "Timer that resolves the first candidates."))
+  (prefetch-timers nil :documentation "Alist of (SERVER . TIMER) resolving the first candidates.")
+  (prefetch-tokens nil :documentation "Alist of (ITEM . TOKEN) for in-flight prefetch resolves.")
+  (retries nil :documentation "Alist of (SERVER INPUT . COUNT) of server-cancelled retries."))
 
 (cl-defstruct (vowls--answer (:constructor vowls--answer-create)
                              (:copier nil))
@@ -210,13 +212,21 @@ STRING and POINT give the input, used to highlight the candidates."
       (cons beg end))))
 
 (defun vowls--item-candidate (item server)
-  "Return the candidate string of the LSP completion ITEM from SERVER."
-  (let* ((label (string-trim (plist-get item :label)))
-         (filter (or (plist-get item :filterText) label)))
-    (propertize label
-                'vowls-item item 'vowls-server server
-                'vowls-filter filter
-                'vowls-sort (or (plist-get item :sortText) label))))
+  "Return the candidate string of the LSP completion ITEM from SERVER, or nil."
+  (let ((raw (plist-get item :label)))
+    (when (stringp raw)
+      (let ((label (string-trim raw)))
+        (unless (string-empty-p label)
+          (let* ((raw-filter (plist-get item :filterText))
+                 (filter (if (and (stringp raw-filter) (not (string-empty-p raw-filter)))
+                             raw-filter
+                           label))
+                 (raw-sort (plist-get item :sortText))
+                 (sort-text (if (stringp raw-sort) raw-sort label)))
+            (propertize label
+                        'vowls-item item 'vowls-server server
+                        'vowls-filter filter
+                        'vowls-sort sort-text)))))))
 
 (defun vowls--trigger-kind (input server)
   "Return the CompletionContext for INPUT sent to SERVER."
@@ -245,6 +255,9 @@ STRING and POINT give the input, used to highlight the candidates."
 (defconst vowls--completion-visible 10
   "Number of the first candidates whose change makes the popup redraw.")
 
+(defconst vowls--completion-max-retries 3
+  "Maximum number of consecutive server-cancelled retries per input.")
+
 (defun vowls--completion-request (session server input)
   "Ask SERVER for the candidates of SESSION for INPUT."
   (let* ((token (vowls-token-create))
@@ -269,7 +282,8 @@ STRING and POINT give the input, used to highlight the candidates."
        (if (not (vowls--session-live-p session))
            (vowls-release-snapshot version buffer)
          (with-current-buffer buffer
-           (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
+           (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil
+                 (alist-get server (vowls--session-retries session) nil 'remove) nil)
            (when-let* ((old (alist-get server (vowls--session-answers session))))
              (vowls-release-snapshot (vowls--answer-version old) buffer))
            (let* ((items (if (vectorp result) result (plist-get result :items)))
@@ -281,12 +295,16 @@ STRING and POINT give the input, used to highlight the candidates."
                    (vowls--answer-create
                     :input input :incomplete incomplete :version version
                     :line line :line-start line-start :line-text line-text
-                    :candidates (mapcar (lambda (item) (vowls--item-candidate item server))
-                                        (append items nil))))
-             (when-let* ((resolve (vowls--session-first-answer session)))
-               (funcall resolve t))
+                    :candidates (delq nil
+                                      (mapcar (lambda (item) (vowls--item-candidate item server))
+                                              (append items nil)))))
              (cl-incf (vowls--session-generation session))
              (vowls--completion-update session)
+             (when-let* ((resolve (vowls--session-first-answer session)))
+               (when (or (vowls--session-candidates session now)
+                         (and (null (vowls--session-inflight session))
+                              (null (vowls--session-timer session))))
+                 (funcall resolve t)))
              (vowls--completion-prefetch-later session server)
              ;; Redraw only when the candidates the popup shows changed.
              (unless (and before
@@ -298,12 +316,19 @@ STRING and POINT give the input, used to highlight the candidates."
        (when (vowls--session-live-p session)
          (with-current-buffer buffer
            (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
-           ;; The server dropped the request because the document changed;
-           ;; ask again for the current input.
-           (when (and (vowls-cancelled-p reason)
-                      (not (eq (car-safe reason) 'vowls-cancelled)))
-             (vowls--completion-update session))
-           (unless (vowls--session-inflight session)
+           ;; The server dropped the request because the document or index
+           ;; changed; retry up to `vowls--completion-max-retries' times.
+           (when (and (eq (car-safe reason) 'vowls-server-error)
+                      (vowls-cancelled-p reason))
+             (let* ((now (or (vowls--session-input session) input))
+                    (prev (alist-get server (vowls--session-retries session)))
+                    (count (if (equal (car prev) now) (cdr prev) 0)))
+               (when (< count vowls--completion-max-retries)
+                 (setf (alist-get server (vowls--session-retries session))
+                       (cons now (1+ count)))
+                 (vowls--completion-requery-later session 0.05))))
+           (when (and (null (vowls--session-inflight session))
+                      (null (vowls--session-timer session)))
              (when-let* ((resolve (vowls--session-first-answer session)))
                (funcall resolve nil)))))))))
 
@@ -325,47 +350,65 @@ seconds without typing, or at once when NOW is non-nil."
                 (vowls--completion-request session server input)
               (vowls--completion-requery-later session)))))))))
 
-(defun vowls--completion-requery-later (session)
-  "Ask again for the incomplete answers of SESSION once typing pauses."
+(defun vowls--completion-requery-later (session &optional delay)
+  "Ask again for the pending or incomplete answers of SESSION after DELAY."
   (when-let* ((timer (vowls--session-timer session)))
     (cancel-timer timer))
   (let ((buffer (current-buffer)))
     (setf (vowls--session-timer session)
           (run-with-timer
-           vowls-completion-requery-delay nil
+           (or delay vowls-completion-requery-delay) nil
            (lambda ()
              (setf (vowls--session-timer session) nil)
              (when (vowls--session-live-p session)
                (with-current-buffer buffer
-                 (vowls--completion-update session t))))))))
+                 (vowls--completion-update session t)
+                 (unless (vowls--session-inflight session)
+                   (when-let* ((resolve (vowls--session-first-answer session)))
+                     (funcall resolve nil))))))))))
 
 (defun vowls--completion-prefetch-later (session server)
   "Resolve the first candidates of SESSION from SERVER once typing pauses."
-  (when-let* ((timer (vowls--session-prefetch-timer session)))
+  (when-let* ((timer (alist-get server (vowls--session-prefetch-timers session))))
     (cancel-timer timer))
   (let ((buffer (current-buffer)))
-    (setf (vowls--session-prefetch-timer session)
+    (setf (alist-get server (vowls--session-prefetch-timers session))
           (run-with-timer
            vowls-completion-requery-delay nil
            (lambda ()
-             (setf (vowls--session-prefetch-timer session) nil)
+             (setf (alist-get server (vowls--session-prefetch-timers session) nil 'remove) nil)
              (when (and (vowls--session-live-p session) (buffer-live-p buffer))
                (with-current-buffer buffer
                  (vowls--completion-prefetch session server))))))))
+
+(defun vowls--completion-prefetch-candidate (session candidate)
+  "Prefetch resolution of CANDIDATE within SESSION with an abandon-linked token."
+  (let* ((item (get-text-property 0 'vowls-item candidate))
+         (resolved (vowls--session-resolved session)))
+    (unless (gethash item resolved)
+      (let ((token (vowls-token-create)))
+        (setf (alist-get item (vowls--session-prefetch-tokens session)) token)
+        (vowls-ignore-cancelled
+         (vow-finally
+          (vowls--completion-resolve candidate resolved token)
+          (lambda ()
+            (when (eq (alist-get item (vowls--session-prefetch-tokens session)) token)
+              (setf (alist-get item (vowls--session-prefetch-tokens session) nil 'remove) nil))))
+         #'ignore)))))
 
 (defun vowls--completion-prefetch (session server)
   "Resolve the first candidates of SESSION from SERVER in advance."
   (when (and (> vowls-completion-resolve-prefetch 0)
              (vowls-server-capable-p server :completionProvider :resolveProvider))
-    (let ((resolved (vowls--session-resolved session))
-          (input (or (vowls--session-input session) "")))
+    (let ((input (or (vowls--session-input session) "")))
       (cl-loop for c in (vowls--session-candidates session input)
                repeat vowls-completion-resolve-prefetch
                when (eq (get-text-property 0 'vowls-server c) server)
-               do (vowls--completion-resolve c resolved)))))
+               do (vowls--completion-prefetch-candidate session c)))))
 
-(defun vowls--completion-resolve (candidate resolved)
-  "Return a vow for the resolved item of CANDIDATE, kept in the RESOLVED table."
+(defun vowls--completion-resolve (candidate resolved &optional token)
+  "Return a vow for the resolved item of CANDIDATE, kept in the RESOLVED table.
+TOKEN cancels the resolve request."
   (let* ((item (get-text-property 0 'vowls-item candidate))
          (server (get-text-property 0 'vowls-server candidate))
          (probe (gethash item resolved)))
@@ -375,9 +418,13 @@ seconds without typing, or at once when NOW is non-nil."
      ((not (vowls-server-capable-p server :completionProvider :resolveProvider))
       (vow-resolved item))
      (t
-      (let ((vow (vow-then (vowls-request server :completionItem/resolve item)
-                           (lambda (r) (puthash item r resolved) r)
-                           (lambda (_) (puthash item item resolved) item))))
+      (let (vow)
+        (setq vow (vow-then (vowls-request server :completionItem/resolve item :token token)
+                            (lambda (r) (puthash item r resolved) r)
+                            (lambda (reason)
+                              (when (eq (gethash item resolved) vow)
+                                (remhash item resolved))
+                              (vow-rejected reason))))
         (puthash item vow resolved)
         vow)))))
 
@@ -396,14 +443,19 @@ seconds without typing, or at once when NOW is non-nil."
                                    :start-input input
                                    :version vowls--version)))))
 
-(defun vowls--completion-abandon (session)
-  "Cancel the requests and the timer of SESSION."
+(defun vowls--completion-abandon (session &optional keep-item)
+  "Cancel the requests and timers of SESSION.
+When KEEP-ITEM is non-nil, keep its in-flight prefetch resolve."
   (when-let* ((timer (vowls--session-timer session)))
     (cancel-timer timer)
     (setf (vowls--session-timer session) nil))
-  (when-let* ((timer (vowls--session-prefetch-timer session)))
-    (cancel-timer timer)
-    (setf (vowls--session-prefetch-timer session) nil))
+  (dolist (entry (vowls--session-prefetch-timers session))
+    (cancel-timer (cdr entry)))
+  (setf (vowls--session-prefetch-timers session) nil)
+  (dolist (entry (vowls--session-prefetch-tokens session))
+    (unless (eq (car entry) keep-item)
+      (vowls-token-cancel (cdr entry))))
+  (setf (vowls--session-prefetch-tokens session) nil)
   (dolist (entry (vowls--session-inflight session))
     (vowls-token-cancel (cdr entry)))
   (setf (vowls--session-inflight session) nil)
@@ -461,7 +513,7 @@ seconds without typing, or at once when NOW is non-nil."
            (doc (vowls--documentation-string (plist-get resolved :documentation)))
            (detail (plist-get resolved :detail)))
       (unless probe
-        (vowls--completion-resolve candidate (vowls--session-resolved session)))
+        (vowls--completion-prefetch-candidate session candidate))
       (when (or doc detail)
         (with-current-buffer (get-buffer-create " *vowls doc*")
           (let ((inhibit-read-only t))
@@ -473,9 +525,16 @@ seconds without typing, or at once when NOW is non-nil."
 (defun vowls--snippet-to-text (snippet)
   "Return SNIPPET with its placeholders replaced by their default text."
   (let ((text snippet))
-    (while (string-match "\\${[0-9]+:\\([^}]*\\)}" text)
-      (setq text (replace-match "\\1" t nil text)))
-    (replace-regexp-in-string "\\$[0-9]+\\|\\${[0-9]+}" "" text)))
+    (while (string-match "\\${[0-9]+|\\([^|}]*\\)|}" text)
+      (let ((choice (save-match-data
+                      (car (split-string (match-string 1 text) ",")))))
+        (setq text (replace-match choice t t text))))
+    (while (string-match "\\${[0-9]+:\\([^{}]*\\)}" text)
+      (setq text (replace-match (match-string 1 text) t t text)))
+    (replace-regexp-in-string
+     "\\\\\\([$}]\\)\\|\\$[0-9]+\\|\\${[0-9]+}"
+     (lambda (m) (if (string-prefix-p "\\" m) (substring m 1) ""))
+     text t t)))
 
 (defun vowls--completion-region (range server answer)
   "Map RANGE from SERVER's completion ANSWER over typing and UI insertion."
@@ -522,7 +581,7 @@ FIELD-END defaults to point.  ANSWER records the original request line."
                   (point))))
     (goto-char beg)
     (delete-region beg end)
-    (if (and snippet (fboundp 'yas-expand-snippet))
+    (if (and snippet (bound-and-true-p yas-minor-mode) (fboundp 'yas-expand-snippet))
         (funcall #'yas-expand-snippet text)
       (insert (if snippet (vowls--snippet-to-text text) text)))))
 
@@ -541,7 +600,10 @@ FIELD-END defaults to point.  ANSWER records the original request line."
           (let ((edits (plist-get resolved :additionalTextEdits))
                 (version (and answer (vowls--answer-version answer))))
             (cond
-             (edits (vowls-apply-text-edits edits server version))
+             (edits
+              (unless (vowls-apply-text-edits edits server version)
+                (message "[vowls] Additional edits for %s conflicted with recent changes"
+                         (plist-get resolved :label))))
              ((or (vow-p probe)
                   (and (not probe) (not (plist-member item :additionalTextEdits))
                        (vowls-server-capable-p server :completionProvider :resolveProvider)))
@@ -555,7 +617,9 @@ FIELD-END defaults to point.  ANSWER records the original request line."
                               (when-let* ((late (plist-get r :additionalTextEdits)))
                                 (when (buffer-live-p buffer)
                                   (with-current-buffer buffer
-                                    (vowls-apply-text-edits late server version))))))
+                                    (unless (vowls-apply-text-edits late server version)
+                                      (message "[vowls] Additional edits for %s conflicted with recent changes"
+                                               (plist-get r :label))))))))
                   (lambda ()
                     (vowls-release-snapshot version buffer))))))))
           (when-let* ((command (plist-get resolved :command)))
@@ -563,7 +627,7 @@ FIELD-END defaults to point.  ANSWER records the original request line."
              (vowls--execute-command server (plist-get command :command)
                                      (plist-get command :arguments)))))
         (when (vowls--session-live-p session)
-          (vowls--completion-abandon session)
+          (vowls--completion-abandon session item)
           (setq vowls--completion-session nil))))))
 
 (defun vowls--after-trigger-p (beg)
@@ -581,7 +645,11 @@ FIELD-END defaults to point.  ANSWER records the original request line."
 The answer is ready when the completion UI asks for it."
   (when (and (characterp last-command-event)
              (vowls--after-trigger-p (point)))
-    (vowls--completion-update (vowls--completion-session-at (point)))))
+    (let ((beg (car (vowls--completion-bounds))))
+      (unless (and vowls--completion-session
+                   (vowls--session-input vowls--completion-session)
+                   (/= (vowls--session-beg vowls--completion-session) beg))
+        (vowls--completion-update (vowls--completion-session-at beg))))))
 
 (defun vowls-completion-at-point ()
   "Return the completion of the symbol at point without waiting.
@@ -593,8 +661,10 @@ arrive."
                  (session (vowls--completion-session-at beg)))
       (vowls--completion-update session)
       (when (and (memq this-command vowls-completion-explicit-commands)
-                 (not (vowls--session-answers session))
-                 (vowls--session-inflight session))
+                 (null (vowls--session-candidates
+                        session (or (vowls--session-input session) "")))
+                 (or (vowls--session-inflight session)
+                     (vowls--session-timer session)))
         (pcase-let ((`(,vow ,resolve ,_) (vow-with-resolvers)))
           (setf (vowls--session-first-answer session) resolve)
           (unwind-protect

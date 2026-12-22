@@ -271,10 +271,16 @@ def answer(message):
         return [{"position": {"line": 0, "character": 1}, "label": CONFIG.get("inlay_label", ": hint"), "kind": 1}]
     if method == "workspace/symbol" and "workspace_symbols" in CONFIG:
         uri = first_uri()
-        return [{"name": sym["name"], "kind": 12, "containerName": sym.get("containerName", ""),
-                 "location": {"uri": uri, "range": {"start": {"line": sym["line"], "character": 0},
-                                                    "end": {"line": sym["line"], "character": 1}}}}
-                for sym in CONFIG["workspace_symbols"]]
+        out = []
+        for sym in CONFIG["workspace_symbols"]:
+            loc = {"uri": uri}
+            if "line" in sym and sym["line"] is not None:
+                loc["range"] = {"start": {"line": sym["line"], "character": 0},
+                                "end": {"line": sym["line"], "character": 1}}
+            out.append({"name": sym["name"], "kind": 12,
+                        "containerName": sym.get("containerName", ""),
+                        "location": loc})
+        return out
     if method == "workspace/symbol":
         uri = first_uri()
         return [{"name": "fred", "kind": 12,
@@ -319,6 +325,19 @@ def respond(message, delay):
         if message["method"] == "textDocument/prepareRename" and CONFIG.get("prepare_rename_error"):
             send({"jsonrpc": "2.0", "id": message["id"],
                   "error": {"code": -32602, "message": "cannot rename"}})
+            return
+        if message["method"] == "completionItem/resolve" and CONFIG.get("resolve_error_once") and "completionItem/resolve" not in FAILED_ONCE:
+            FAILED_ONCE.add("completionItem/resolve")
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32603, "message": "resolve failed"}})
+            return
+        if message["method"] in CONFIG.get("always_content_modified", []):
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32801, "message": "content modified"}})
+            return
+        if message["method"] in CONFIG.get("always_server_cancelled", []):
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32802, "message": "server cancelled"}})
             return
         if message["method"] in CONFIG.get("content_modified", []) and message["method"] not in FAILED_ONCE:
             FAILED_ONCE.add(message["method"])

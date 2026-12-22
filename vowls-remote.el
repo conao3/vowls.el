@@ -87,14 +87,31 @@ A tty would change the bytes and mix standard error into the output."
 
 (defun vowls--wait-for-tty (process)
   "Wait until PROCESS has set its tty up; input sent earlier may get lost."
-  (let ((filter (process-filter process)) (output "") (deadline (+ (float-time) 10)))
-    (set-process-filter process (lambda (_ string) (setq output (concat output string))))
-    (while (and (process-live-p process) (not (string-search "\6" output))
-                (< (float-time) deadline))
-      (accept-process-output process 0.1))
-    (set-process-filter process filter)
-    (let ((rest (cadr (split-string output "\6"))))
-      (unless (member rest '(nil "")) (funcall filter process rest)))))
+  (let ((filter (process-filter process))
+        (output "")
+        (deadline (+ (float-time) 10)))
+    (unwind-protect
+        (progn
+          (set-process-filter process
+                              (lambda (_ string)
+                                (setq output (concat output string))))
+          (while (and (process-live-p process)
+                      (not (string-search "\6" output))
+                      (< (float-time) deadline))
+            (accept-process-output process 0.1)))
+      (set-process-filter process filter))
+    (when-let* ((pos (string-search "\6" output)))
+      (let ((rest (substring output (1+ pos))))
+        (unless (string-empty-p rest)
+          (cond
+           ((functionp filter)
+            (funcall filter process rest))
+           ((buffer-live-p (process-buffer process))
+            (with-current-buffer (process-buffer process)
+              (save-excursion
+                (goto-char (process-mark process))
+                (insert rest)
+                (set-marker (process-mark process) (point)))))))))))
 
 (defun vowls--remote-run (directory script input)
   "Run the shell SCRIPT in the remote DIRECTORY and return a vow for its output.
@@ -109,7 +126,7 @@ INPUT is sent to it, followed by an empty line."
      (lambda (reason)
        (vow-rejected
         (if (eq (car-safe reason) 'vow-process-failed)
-            (list 'vowls-remote-failed (encode-coding-string (nth 4 reason) 'utf-8-unix))
+            (list 'vowls-remote-failed (nth 4 reason))
           reason))))))
 
 (defconst vowls--read-lines-script

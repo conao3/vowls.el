@@ -222,22 +222,45 @@ CALLBACK receives the ElDoc text."
                       (lambda (hover) (vowls--markup-string (plist-get hover :contents)))
                       callback))
 
+(defun vowls--utf16-to-char (string units)
+  "Return the character index in STRING at UTF-16 code unit offset UNITS."
+  (let ((len (length string))
+        (i 0)
+        (u 0))
+    (when (integerp units)
+      (while (and (< i len) (< u units))
+        (setq u (+ u (if (> (aref string i) #xFFFF) 2 1))
+              i (1+ i))))
+    i))
+
 (defun vowls--render-signature (help)
   "Return the text of the LSP signature HELP."
   (let* ((signatures (plist-get help :signatures))
-         (active (or (plist-get help :activeSignature) 0))
-         (sig (and (> (length signatures) 0) (aref signatures (min active (1- (length signatures)))))))
-    (when sig
+         (raw-active (plist-get help :activeSignature))
+         (active (if (and (integerp raw-active)
+                          (<= 0 raw-active)
+                          (< raw-active (length signatures)))
+                     raw-active
+                   0))
+         (sig (and (> (length signatures) 0) (aref signatures active))))
+    (when (and sig (stringp (plist-get sig :label)))
       (let* ((label (copy-sequence (plist-get sig :label)))
              (params (plist-get sig :parameters))
-             (index (or (plist-get sig :activeParameter) (plist-get help :activeParameter)))
-             (param (and index params (< index (length params)) (aref params index)))
+             (index (if (plist-member sig :activeParameter)
+                        (plist-get sig :activeParameter)
+                      (plist-get help :activeParameter)))
+             (param (and (integerp index) params
+                         (<= 0 index) (< index (length params))
+                         (aref params index)))
              (plabel (and param (plist-get param :label))))
-        (cond ((vectorp plabel)
-               (add-face-text-property (min (aref plabel 0) (length label))
-                                       (min (aref plabel 1) (length label))
-                                       'eldoc-highlight-function-argument nil label))
-              ((and (stringp plabel) (string-match (regexp-quote plabel) label))
+        (cond ((and (vectorp plabel) (= (length plabel) 2))
+               (let ((beg (vowls--utf16-to-char label (aref plabel 0)))
+                     (end (vowls--utf16-to-char label (aref plabel 1))))
+                 (when (< beg end)
+                   (add-face-text-property beg end
+                                           'eldoc-highlight-function-argument nil label))))
+              ((and (stringp plabel) (not (string-empty-p plabel))
+                    (string-match (regexp-quote plabel) label))
                (add-face-text-property (match-beginning 0) (match-end 0)
                                        'eldoc-highlight-function-argument nil label)))
         label))))
@@ -416,13 +439,21 @@ Painting starts at the first token of the line of BEG."
 
 (defun vowls--semantic-apply-delta (data edits)
   "Return DATA with the semantic token EDITS applied."
-  (let ((pos 0) (parts nil))
-    (dolist (edit (sort (append edits nil) (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))
-      (let ((start (plist-get edit :start)))
-        (push (substring data pos start) parts)
+  (let ((vec (or data []))
+        (pos 0)
+        (parts nil))
+    (dolist (edit (sort (append edits nil)
+                        (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))
+      (let ((start (plist-get edit :start))
+            (delete (or (plist-get edit :deleteCount) 0)))
+        (when (or (not (integerp start)) (< start pos)
+                  (not (integerp delete)) (< delete 0)
+                  (> (+ start delete) (length vec)))
+          (error "Invalid semantic token delta edit at %S" start))
+        (push (substring vec pos start) parts)
         (push (or (plist-get edit :data) []) parts)
-        (setq pos (+ start (plist-get edit :deleteCount)))))
-    (push (substring data pos) parts)
+        (setq pos (+ start delete))))
+    (push (substring vec pos) parts)
     (apply #'vconcat (nreverse parts))))
 
 (defun vowls--semantic-flush ()
@@ -457,33 +488,54 @@ Painting starts at the first token of the line of BEG."
       (setq vowls--semantic-pending pending)
       (vowls-ignore-cancelled
        (vow-finally
-        (vow-then
-         (vowls-request server (if delta :textDocument/semanticTokens/full/delta
-                                 :textDocument/semanticTokens/full)
-                        (append (list :textDocument (vowls-text-document))
-                                (when delta (list :previousResultId (plist-get old :result-id))))
-                        :token token)
-         (lambda (answer)
-           (when (buffer-live-p buffer)
-             (with-current-buffer buffer
-               (when (and (= version vowls--version)
-                          (vowls-server-ready-p server)
-                          (memq server vowls--servers)
-                          (eq pending vowls--semantic-pending))
-                 (setq vowls--semantic
-                       (when answer
-                         (let ((data (if (plist-member answer :edits)
-                                         (vowls--semantic-apply-delta (plist-get old :data)
-                                                                      (plist-get answer :edits))
-                                       (plist-get answer :data))))
-                           (list :server server :version version :data data
-                                 :index (vowls--semantic-index data)
-                                 :faces (or (and (eq (plist-get old :server) server)
-                                                 (plist-get old :faces))
-                                            (make-hash-table :test #'equal))
-                                 :result-id (plist-get answer :resultId)))))
-                 (vowls--semantic-flush)))))
-         (vowls--display-dropped buffer))
+        (vow-catch
+         (vow-then
+          (vowls-request server (if delta :textDocument/semanticTokens/full/delta
+                                  :textDocument/semanticTokens/full)
+                         (append (list :textDocument (vowls-text-document))
+                                 (when delta (list :previousResultId (plist-get old :result-id))))
+                         :token token)
+          (lambda (answer)
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (when (and (= version vowls--version)
+                           (vowls-server-ready-p server)
+                           (memq server vowls--servers)
+                           (eq pending vowls--semantic-pending))
+                  (setq vowls--semantic
+                        (when answer
+                          (let ((data (if (plist-member answer :edits)
+                                          (vowls--semantic-apply-delta (plist-get old :data)
+                                                                       (plist-get answer :edits))
+                                        (plist-get answer :data))))
+                            (list :server server :version version :data data
+                                  :index (vowls--semantic-index data)
+                                  :faces (or (and (eq (plist-get old :server) server)
+                                                  (plist-get old :faces))
+                                             (make-hash-table :test #'equal))
+                                  :result-id (plist-get answer :resultId)))))
+                  (vowls--semantic-flush))))))
+         (lambda (reason)
+           (cond
+            ((and (eq (car-safe reason) 'vowls-server-error)
+                  (vowls-cancelled-p reason))
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (when (bound-and-true-p vowls-mode)
+                   (vowls--schedule-display)))))
+            ((and delta
+                  (not (vowls-cancelled-p reason))
+                  (not (eq (car-safe reason) 'vowls-server-exited)))
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (when (eq (plist-get vowls--semantic :server) server)
+                   (setq vowls--semantic
+                         (plist-put (copy-sequence vowls--semantic) :result-id nil)))
+                 (when (and (bound-and-true-p vowls-mode)
+                            (vowls-server-ready-p server)
+                            (memq server vowls--servers))
+                   (vowls--schedule-display)))))
+            (t (vow-rejected reason)))))
         (lambda ()
           (when (buffer-live-p buffer)
             (with-current-buffer buffer
@@ -725,10 +777,33 @@ When none were fetched yet, wait for them while no input arrives."
 (defvar vowls--file-watch-tokens (make-hash-table :test #'equal)
   "Map (SERVER . ID) to tokens invalidating asynchronous watch setup.")
 
+(defun vowls--glob-char-class (part)
+  "Convert a glob character class PART (`[abc]' or `[!a-z]') to a regexp."
+  (let ((cls
+         (if (string-prefix-p "[!" part)
+             (let* ((inner (substring part 2 -1))
+                    (lead-rb (if (string-prefix-p "]" inner) "]" ""))
+                    (rest (if (string-prefix-p "]" inner) (substring inner 1) inner)))
+               (when (string-prefix-p "-" rest)
+                 (setq rest (concat (substring rest 1) "-")))
+               (concat "[^" lead-rb "/" rest "]"))
+           (let ((inner (substring part 1 -1)))
+             (if (string-prefix-p "^" inner)
+                 (if (= (length inner) 1)
+                     "\\^"
+                   (concat "\\(?:\\^\\|[" (substring inner 1) "]\\)"))
+               part)))))
+    (condition-case nil
+        (progn
+          (string-match-p cls "")
+          cls)
+      (invalid-regexp (regexp-quote part)))))
+
 (defun vowls--glob-pattern (glob)
   "Convert the LSP GLOB to an unanchored regexp."
   (let ((offset 0) parts)
-    (while (string-match "\\*\\*/?\\|[?*]\\|{[^{}]*}" glob offset)
+    (while (string-match "\\*\\*/?\\|[?*]\\|{[^{}]*}\\|\\[!?\\(?:\\][^]/]*\\|[^]/]+\\)\\]"
+                         glob offset)
       (let ((beg (match-beginning 0))
             (end (match-end 0))
             (part (match-string 0 glob)))
@@ -738,6 +813,8 @@ When none were fetched yet, wait for them while no input arrives."
                 ("**" ".*")
                 ("*" "[^/]*")
                 ("?" "[^/]")
+                ((pred (lambda (s) (string-prefix-p "[" s)))
+                 (vowls--glob-char-class part))
                 (_ (concat "\\(?:"
                            (mapconcat #'vowls--glob-pattern
                                       (split-string (substring part 1 -1) ",") "\\|")
