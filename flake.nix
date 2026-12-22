@@ -8,7 +8,7 @@
     keg.url = "github:conao3/keg.el";
     elsmith.url = "github:conao3/rust-elsmith/28cbfa1edea4514b905fc7644b3377342db69eff";
     elsmith.inputs.nixpkgs.follows = "nixpkgs";
-    touchstone.url = "github:conao3/rust-lsp-touchstone/b47561b63e0826ef1fb095f0a3bf8d619eb6d637";
+    touchstone.url = "github:conao3/rust-lsp-touchstone";
     touchstone.inputs.nixpkgs.follows = "nixpkgs";
     vow = {
       url = "github:conao3/vow.el";
