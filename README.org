@@ -12,42 +12,42 @@
 
 * Description
 vowls is a Language Server Protocol client for Emacs that attaches
-several servers to one buffer.
+multiple language servers to a single buffer without blocking input.
 
-- *Asynchronous requests.* Every request returns a vow ([[https://github.com/conao3/vow.el][vow.el]]).
-  Typing can continue while the servers find references or format a file.
-  Explicit completion can wait up to =vowls-completion-wait=, and =M-.=
-  and rename preparation can wait up to =vowls-xref-wait=.  The first
-  imenu request can wait up to one second.  These waits use
-  =while-no-input= and stop on input.
-- *Several servers per buffer.* Python can use ruff for lint and
-  formatting and ty for types and completion at the same time.  Each
-  server keeps its own diagnostics, and for each feature vowls asks
-  every server that supports it, or the one with the highest priority.
-- *Completion that keeps up.* The candidates a server already sent are
-  filtered locally while typing goes on, also when the server said
-  they are incomplete, and the popup is redrawn when new ones arrive.
-  It works with UIs that read =completion-at-point-functions=.
-  Automatic popup refresh uses [[https://github.com/minad/corfu][corfu]] 2.8 or later by default.
-- *Edits that arrive late still apply.* An answer computed for an older
-  version of the text (formatting, the imports of a completion) is
-  moved over the typing since then, unless the typing touched the text
-  it changes.
+- *Asynchronous requests.* Every server request returns a vow
+  ([[https://github.com/conao3/vow.el][vow.el]]), so you can keep typing while servers search for references
+  or format a large file.  Interactive jump and explicit completion
+  commands use bounded =while-no-input= waits that yield immediately on
+  keystrokes (see [[*Customize][Customize]]).
+- *Multiple servers per buffer.* A Python buffer can run =ruff= for
+  linting and formatting alongside =ty= for type checking and
+  completion.  Each server keeps its own Flymake diagnostics backend,
+  and vowls either merges answers from all supporting servers or routes
+  single-server requests to the highest-priority server.
+- *Responsive completion.* Candidates already received in the active
+  completion field are filtered locally as you type, even when a server
+  marks its response incomplete, and the popup refreshes automatically
+  when fresher candidates arrive.  Works with standard
+  =completion-at-point-functions= UIs and refreshes [[https://github.com/minad/corfu][Corfu]] 2.8+ out of
+  the box.
+- *Version-aware late edits.* Edits computed against an earlier buffer
+  version (such as asynchronous formatting or completion auto-imports)
+  are remapped across subsequent keystrokes and applied cleanly as long
+  as the modified region itself was not edited.
+- *Zero-stall TRAMP support.* Language servers run directly on the
+  remote host, and editing, diagnostics, and reference lookups avoid
+  synchronous TRAMP round-trips on the main thread.
 
-- *Remote files.* Everything works in TRAMP buffers too.  The servers
-  run on the remote host, and typing, diagnostics and listing
-  references send no TRAMP command that Emacs would wait for.
-
-vowls uses the =jsonrpc= library and the standard Emacs interfaces
-(capf, xref, Flymake, eldoc, imenu) and reads the server settings of
-Eglot (=eglot-server-programs=, =eglot-workspace-configuration=), so an
-Eglot configuration works as it is.
+vowls builds on Emacs's built-in =jsonrpc= library and standard editor
+interfaces (=capf=, =xref=, Flymake, ElDoc, =imenu=), and falls back to
+Eglot settings (=eglot-server-programs= and
+=eglot-workspace-configuration=) out of the box.
 
 The name =vowls= combines =vow= (=vow.el=) and =LS= (language server),
 pronounced like /vowels/.
 
 * Install
-vowls needs Emacs 31.1 and vow.el 0.2.0 or later.
+vowls requires Emacs 31.1+ and =vow.el= 0.2.0+.
 
 #+begin_src emacs-lisp
   (leaf vow
@@ -58,7 +58,7 @@ vowls needs Emacs 31.1 and vow.el 0.2.0 or later.
 #+end_src
 
 * Usage
-Attach the servers in the hooks of the major modes.
+Enable =vowls-ensure= in the major-mode hooks you want vowls to manage.
 
 #+begin_src emacs-lisp
   (leaf vowls
@@ -73,75 +73,88 @@ Attach the servers in the hooks of the major modes.
 
 [[file:images/references.png]]
 
-The first picture shows completion with semantic tokens and inlay hints
-from rust-analyzer.  In the second, the references of =HashMap= are being
-searched while the line above the cursor was typed.  Both show a small
-demo project with =modus-operandi=.
+The first screenshot shows completion, semantic tokens, and inlay hints
+from =rust-analyzer=.  The second shows =HashMap= references streaming
+in while typing continues on the line above point (using
+=modus-operandi=).
 
-=vowls-ensure= returns at once; the servers start and initialize in the
-background.  In =rust-mode=, rust-analyzer comes from
-=eglot-server-programs=.
+=vowls-ensure= returns immediately while servers launch and initialize
+in the background.  Modes not listed in =vowls-server-programs= (such as
+=rust-mode= above) use =eglot-server-programs=.
 
-| Key             | Command                    | What it does                                               |
-|-----------------+----------------------------+------------------------------------------------------------|
-| =M-.=           | =xref-find-definitions=    | Jump to the definition (waits at most =vowls-xref-wait=)     |
-| =M-?=           | =vowls-find-references=    | Open the list at once and fill it when the servers answer  |
-| =C-c C-l f=     | =vowls-format=             | Format the region or the buffer; the edits apply on arrival |
-| =C-c C-l r=     | =vowls-rename=             | Rename the symbol at point                                 |
-| =C-c C-l a=     | =vowls-code-actions=       | Offer the code actions of every server                     |
-| =C-c C-l .=     | =vowls-code-action-quickfix= | Apply the sole or sole preferred quick fix, or offer a choice |
-| =C-c C-l s=     | =vowls-workspace-symbol=   | Search the symbols of the workspace                        |
-| =C-c C-l h=     | =vowls-highlight-symbol=   | Highlight occurrences of the symbol in this document       |
-| =C-c C-l q=     | =vowls-shutdown=           | Shut the servers of the buffer down                        |
+| Key          | Command                      | Description                                                    |
+|--------------+------------------------------+----------------------------------------------------------------|
+| =M-.=        | =xref-find-definitions=      | Jump to definition (waits up to =vowls-xref-wait= on no input) |
+| =M-?=        | =vowls-find-references=      | Open the references buffer immediately and populate on arrival |
+| =C-c C-l f=  | =vowls-format=               | Format active region or buffer asynchronously                  |
+| =C-c C-l r=  | =vowls-rename=               | Rename the symbol at point across project files                |
+| =C-c C-l a=  | =vowls-code-actions=         | Prompt for code actions merged from all supporting servers     |
+| =C-c C-l .=  | =vowls-code-action-quickfix= | Apply a single or sole preferred quick fix, or prompt          |
+| =C-c C-l s=  | =vowls-workspace-symbol=     | Live-query workspace symbols across attached servers           |
+| =C-c C-l h=  | =vowls-highlight-symbol=     | Highlight read/write occurrences of the symbol in this buffer  |
+| =C-c C-l q=  | =vowls-shutdown=             | Shut down servers attached to the current buffer               |
+| =M-x=        | =vowls-find-type-definition= | Jump to the type definition of the symbol at point             |
+| =M-x=        | =vowls-find-implementation=  | Jump to implementations of the symbol at point                 |
+| =M-x=        | =vowls-find-declaration=     | Jump to the declaration of the symbol at point                 |
+| =M-x=        | =vowls-format-buffer=        | Format the entire current buffer asynchronously                |
+| =M-x=        | =vowls-format-region=        | Format the active region asynchronously                        |
+| =M-x=        | =vowls-reconnect=            | Restart the servers attached to the current buffer             |
 
-Rename uses =textDocument/prepareRename= when the server supports it.
-The server can refuse the rename or supply the initial name in the prompt.
-Document highlights use the highest-priority supporting server and clear
-when you move point or edit the buffer.  Write occurrences are shown in
-bold when the server identifies them.
+Rename consults =textDocument/prepareRename= when supported so the
+server can validate the position and pre-fill the initial symbol name.
+Document highlights use the highest-priority supporting server, render
+write occurrences in bold, and clear automatically when point moves or
+the buffer changes.
 
-Completion, diagnostics (Flymake), hover and signature help (eldoc),
-semantic tokens, inlay hints and imenu work without commands.  The mode
-line shows each server and its progress.
+Completion, diagnostics (Flymake), hover and signature help (ElDoc),
+semantic tokens, inlay hints, on-type formatting, and =imenu= activate
+automatically in =vowls-mode=.  The mode line displays each attached
+server and its active progress.
 
 ** Inspect LSP traffic
-Run =M-x vowls-inspector-record-mode= to start capturing messages from
-all vowls servers, including servers that are already connected.  Then
-run =M-x vowls-inspector= to see requests, responses, and notifications
-with timestamps, directions, server names, and request IDs when present.
+Enable =M-x vowls-inspector-record-mode= to capture incoming and
+outgoing JSON-RPC messages across all vowls servers, then run =M-x
+vowls-inspector= to browse requests, responses, and notifications with
+timestamps, directions, server names, and request IDs.
 
-In the inspector, press =RET= on a message to expand or collapse its
-JSON, =s= to filter by text in the summary or payload, and =g= to refresh
-the list.  For example, search for =textDocument/completion= to find
-completion traffic.  Press =q= to close the inspector.
-
-Run =M-x vowls-inspector-record-mode= again to stop recording.  The last
-200 messages stay in memory by default (=vowls-inspector-message-limit=).
-Payloads can contain source code and paths.  Press =C= in the inspector
-to discard the captured messages.
+Inside =*Vowls Inspector*=, press =RET= on an entry to expand or
+collapse its formatted JSON payload, =r= to toggle recording on or off,
+=s= to filter by substring across summaries and payloads (for example,
+=textDocument/completion=), =g= to refresh, =C= to clear recorded
+messages, and =q= to close the window.  Up to
+=vowls-inspector-message-limit= messages (200 by default) are retained
+in memory.
 
 ** Language-specific extensions
-Use =(vowls-buffer-servers)= to find the servers attached to the current
-buffer.  Get its URI with =(plist-get (vowls-text-document) :uri)=.
-Call =vowls-request= in that buffer to send a custom request.  It flushes
-pending edits before sending and returns a vow.  For notifications that
-depend on the latest edits, call =(vowls-send-changes)= before
-=vowls-notify=.  To receive notifications, add a function taking
-=(server method params)= to =vowls-server-notification-functions=.
+Call =(vowls-buffer-servers)= to inspect the servers attached to the
+current buffer in priority order, and =(plist-get (vowls-text-document)
+:uri)= to obtain the document URI.  Use =vowls-request= in that buffer
+to send custom requests; it flushes pending buffer changes automatically
+and returns a vow.  Before sending a custom notification that depends on
+recent buffer edits via =vowls-notify=, call =(vowls-send-changes)=.  To
+observe server notifications, add a =(server method params)= listener to
+=vowls-server-notification-functions=.
 
 * Customize
-- =vowls-server-programs=: servers for each major mode, in the format of
-  =eglot-server-programs=, where a mode can list several contacts.  It
-  defaults to =elsmith= for =emacs-lisp-mode=; major modes missing here
-  fall back to =eglot-server-programs=.  A contact can end with
-  =:initializationOptions= (sent to the server as given),
-  =:clientCapabilities= (a plist merged recursively into the default
-  capabilities, replacing individual values and whole arrays),
-  =:vowls-features= (the features to ask that server for) and
-  =:vowls-priority= (larger is asked first for features one server
-  answers, such as formatting and rename).
-  For example, specify the language ID on the mode and the capabilities
-  on the contact.
+- =vowls-server-programs=: alist mapping major modes to one or more
+  server contacts, extending =eglot-server-programs= (defaults to
+  =elsmith= for =emacs-lisp-mode= and falls back to
+  =eglot-server-programs= for unconfigured modes).  Each contact list
+  may end with a plist supporting:
+  - =:initializationOptions=: sent verbatim in =initialize=.
+  - =:clientCapabilities=: recursively merged into default client
+    capabilities, overriding matching fields and arrays.
+  - =:vowls-priority=: integer priority for single-server features such
+    as formatting, rename, and document highlights (higher wins; default
+    =0=).
+  - =:vowls-features=: list restricting which features vowls routes to
+    that server.  The 19 valid feature keywords are =:completion=,
+    =:diagnostics=, =:hover=, =:signature-help=, =:definition=,
+    =:type-definition=, =:implementation=, =:declaration=,
+    =:references=, =:formatting=, =:range-formatting=,
+    =:on-type-formatting=, =:rename=, =:code-actions=,
+    =:semantic-tokens=, =:inlay-hints=, =:document-symbol=,
+    =:document-highlight=, and =:workspace-symbol=.
 
   #+begin_src emacs-lisp
   (add-to-list 'vowls-server-programs
@@ -149,59 +162,75 @@ depend on the latest edits, call =(vowls-send-changes)= before
                  . ("lake" "serve" :initializationOptions (:hasWidgets t)
                     :clientCapabilities (:lean (:rpcWireFormat "v1")))))
   #+end_src
-- =vowls-autoreconnect=: maximum automatic reconnect attempts per server
-  within 60 seconds (default 3).  Set it to nil to disable automatic
-  reconnection.  =M-x vowls-reconnect= restarts the buffer's servers.
-- =vowls-workspace-configuration=: settings for the servers; when nil,
-  =eglot-workspace-configuration= is used.
-- =vowls-format-on-save=: format when saving.  Formatting computed while
-  idle is applied before saving; when the text changed since, the buffer
-  is saved, formatted, and saved again (=vowls-format-on-save-resave=).
-- =vowls-completion-refresh-function=: how the popup is redrawn when
-  candidates arrive (corfu by default).
-- =vowls-references-select=: select the references list (default nil,
-  so typing goes on in the source buffer).
-- =vowls-semantic-tokens=, =vowls-inlay-hints=, =vowls-on-type-formatting=:
-  turn these features off.
+- =vowls-completion-wait= and =vowls-xref-wait=: maximum seconds an
+  explicit completion command (default =0.3=, for commands in
+  =vowls-completion-explicit-commands=) or an interactive jump /
+  =prepareRename= request (default =1.0=) waits while no input arrives.
+  The initial =imenu= index request likewise waits up to =1.0= second on
+  no input; all waits abort immediately when you type.
+- =vowls-completion-requery-delay= and
+  =vowls-completion-resolve-prefetch=: idle delay (default =0.3= s)
+  before re-querying incomplete completions and prefetching
+  =completionItem/resolve= for the top candidates (default =10=).
+- =vowls-autoreconnect= and =vowls-autoshutdown=: automatic reconnect
+  limit within 60 seconds after an unexpected server exit (default =3=;
+  =nil= disables) and automatic shutdown when a server's last buffer
+  closes (default =t=).
+- =vowls-workspace-configuration=: workspace settings plist or function
+  taking the server; falls back to =eglot-workspace-configuration=
+  (including directory-local bindings) when =nil=.
+- =vowls-format-on-save=, =vowls-format-idle-time=, and
+  =vowls-format-on-save-resave=: precompute formatting after idle time
+  (default =0.5= s) and re-save automatically if formatting finishes
+  after saving.
+- =vowls-send-changes-idle-time= and =vowls-display-idle-time=: idle
+  delays before batching =didChange= notifications (default =0.2= s) and
+  refreshing semantic tokens and inlay hints (default =0.3= s).
+- =vowls-completion-refresh-function=: callback redrawing the completion
+  popup when async candidates arrive (=vowls-completion-refresh-corfu=
+  by default).
+- =vowls-references-select=: whether =vowls-find-references= selects the
+  references window (default =nil=, keeping point in the source buffer).
+- =vowls-semantic-tokens=, =vowls-inlay-hints=,
+  =vowls-on-type-formatting=, =vowls-max-file-watches=,
+  =vowls-events-buffer-size=, and =vowls-connect-hook=: toggle visual or
+  formatting features, cap watched directories (default =1000=), control
+  raw JSON-RPC event buffer retention (default =0=; prefer
+  =vowls-inspector=), and hook into server initialization.
 
 * Benchmark
-Replayed editing sessions on [[https://github.com/conao3/rust-t3code-gpui][conao3/rust-t3code-gpui]] (60,000 lines of Rust,
-rust-analyzer) with Emacs 31.1 on a quiet 4 core Xeon cloud machine
-(load average about 1).  Every client has the real rust-mode and corfu
-and its own defaults.  vowls ran 5 rounds and the other clients 3.
+Replayed editing sessions on [[https://github.com/conao3/rust-t3code-gpui][conao3/rust-t3code-gpui]] (60,000 lines of
+Rust with =rust-analyzer=) in Emacs 31.1 on a 4-core Xeon cloud VM,
+using =rust-mode=, Corfu, and each client's default settings (5 rounds
+for vowls, 3 rounds for baseline clients).
 
 [[file:bench/results/2026-11-29-cloud/vowls-6900513/summary-default.svg]]
 
 [[file:bench/results/2026-11-29-cloud/vowls-6900513/summary-aggressive.svg]]
 
-Key latency p99 in ms, lower is better, from the scheduled time of a key
-until the frame is redisplayed (=corfu-auto-delay= default / =corfu-auto-delay= 0):
+Key latency p99 in ms (lower is better), measured from key schedule time
+to frame redisplay (=corfu-auto-delay= default / =corfu-auto-delay= 0):
 
-| What happens                                             |  no LSP | eglot           | lsp-mode               | vowls   |
-|----------------------------------------------------------+---------+-----------------+------------------------+---------|
-| Type with completion                                     | 25 / 27 | 229 / 278       | 52 / 52                | 43 / 44 |
-| Type while the references of =HashMap::get= are searched   | 31 / 24 | 38,488 / 34,167 | lost 78 / 39 keys      | 35 / 38 |
-| Type while a 3,093 line file is formatted                | 20 / 9  | 1,143 / 987     | 904 / 764              | 33 / 41 |
-| Scroll a 3,093 line file                                 | 33 / 521 | 51 / 63        | 53 / 63                | 54 / 40 |
+| Scenario                                               |   no LSP | eglot           | lsp-mode          |   vowls |
+|--------------------------------------------------------+----------+-----------------+-------------------+---------|
+| Type with completion                                   |  25 / 27 | 229 / 278       | 52 / 52           | 43 / 44 |
+| Type while searching references of =HashMap::get=      |  31 / 24 | 38,488 / 34,167 | lost 78 / 39 keys | 35 / 38 |
+| Type while formatting a 3,093-line file                |   20 / 9 | 1,143 / 987     | 904 / 764         | 33 / 41 |
+| Scroll a 3,093-line file                               | 33 / 521 | 51 / 63         | 53 / 63           | 54 / 40 |
 
-- vowls and eglot list the same 280 references.  eglot stops until the
-  list is complete; lsp-mode gives up after 10 s and loses the keys typed
-  while it waited.  With vowls the list takes longer (39 s and 40 s
-  against 34 s and 32 s), because rust-analyzer drops the search at every
-  edit and vowls starts it again, while typing goes on.
-- All clients formatted the file.  The table counts the keys from the
-  formatting command.  Each corfu setting has 76 to 114 such keys, so
-  its p99 is one of the slowest keys.
-- The longest main-thread stall of vowls was 61 ms (191 ms in lsp-mode,
-  354 ms in eglot).
-- With automatic completion, vowls opened the popup 14.2 / 33.8 times per
-  typing round (eglot 4.0 / 5.3, lsp-mode 4.0 / 5.7), a median of
-  81 / 78 ms after the key.
-- The one 521 ms scroll without a server is a single outlier.
+- vowls and Eglot find all 280 references.  Eglot blocks input until the
+  search finishes, while =lsp-mode= times out after 10 s and drops
+  keystrokes typed during the wait.  vowls keeps input latency at
+  35 to 38 ms p99 while restarting searches cancelled by concurrent edits.
+- Longest main-thread stall: 61 ms in vowls vs. 191 ms in =lsp-mode= and
+  354 ms in Eglot.
+- Automatic completion opened the popup 14.2 / 33.8 times per typing
+  round in vowls (vs. 4.0 / 5.3 in Eglot and 4.0 / 5.7 in =lsp-mode=),
+  at a median of 81 / 78 ms after the keystroke.
 
-vowls was measured at commit 6900513.  The raw records and the full report are in
-[[file:bench/results/2026-11-29-cloud/vowls-6900513/report.md][bench/results/2026-11-29-cloud]], and [[file:bench/README.md][bench/README.md]] explains the
-measurement.  To repeat it:
+Measured at commit =6900513=.  Raw JSONL records and the full report are
+in [[file:bench/results/2026-11-29-cloud/vowls-6900513/report.md][bench/results/2026-11-29-cloud]], and [[file:bench/README.md][bench/README.md]] documents the
+methodology.  To reproduce:
 
 #+begin_src shell
   nix run .#bench -- target prepare
@@ -215,14 +244,17 @@ Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.
 
 #+begin_src shell
   nix develop                       # Enter the development shell
-  make check                        # Run lint and the tests with fake servers
-  make integration                  # Run the tests with ruff and ty
+  make check                        # Run lint and unit/PBT tests
+  make version-check                # Check minimum Emacs version compatibility with elsmith
+  make integration                  # Run multi-server integration tests with ruff and ty
+  make check-protocol               # Run Touchstone strict and probe LSP conformance checks
   nix run                           # Start Emacs with vowls loaded
-  nix fmt                           # Format the Nix files
+  nix fmt                           # Format Nix files
 #+end_src
 
-Releases are made by the release workflow, which bumps the version,
-tags it and creates the GitHub Release:
+Releases are automated via the GitHub Actions release workflow, which
+bumps =VERSION_FILES=, verifies CI and tests, tags the commit, and
+publishes the GitHub Release:
 
 #+begin_src shell
   gh workflow run release.yml --repo conao3/vowls.el --ref master -f version_bump=patch

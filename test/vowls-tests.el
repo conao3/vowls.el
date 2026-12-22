@@ -3205,7 +3205,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                     (before-rec vowls-inspector-record-mode))
                 (call-interactively (key-binding (kbd "r")))
                 (let ((after-rec vowls-inspector-record-mode)
-                      (rec-text (and (string-match-p "\\`Recording ·" (buffer-string)) t)))
+                      (rec-text (and (string-match-p "\\`Recording [^o]" (buffer-string)) t)))
                   (call-interactively (key-binding (kbd "r")))
                   (goto-char (next-button (point-min)))
                   (call-interactively (key-binding (kbd "RET")))
@@ -3228,5 +3228,442 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
               2 t))
     (:equal (vowls-tests--location-macros-and-inspector)
             '((t t t) (integer 1 nil) (t nil t t t t)))))
+
+;;; Batch 6 regression tests, PBT, and boundary scenarios (P-22 and P-23)
+
+(defun vowls-tests--six-lsp-routes ()
+  "Verify the 6 LSP routes end-to-end against `fake-server.py'."
+  (let (sem-res diag-res fmt-res loc-res ca-res)
+    ;; 1. semanticTokens/full -> semanticTokens/full/delta (error recovery + normal delta).
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :semantic_tokens [0 0 3 0 0]
+               :semantic_delta [(:start 2 :deleteCount 2 :data [4 1])]
+               :semantic_delta_error_once t))
+        "var x\n"
+      (let ((srv (car vowls--servers))
+            (vowls-semantic-tokens t))
+        (vowls--semantic-request)
+        (vowls-tests--wait-until
+         (lambda () (equal (plist-get vowls--semantic :result-id) "sem-r1")) 2)
+        ;; Trigger delta -> first delta fails (-32602), clears result-id & schedules timer.
+        (vowls--semantic-request)
+        (vowls-tests--wait-until
+         (lambda () (and (null (plist-get vowls--semantic :result-id))
+                         (timerp vowls--display-timer)))
+         2)
+        (cancel-timer vowls--display-timer)
+        (setq vowls--display-timer nil)
+        ;; Full refetch restores sem-r1, then second delta succeeds -> sem-r2 & [0 0 4 1 0].
+        (vowls--semantic-request)
+        (vowls-tests--wait-until
+         (lambda () (equal (plist-get vowls--semantic :result-id) "sem-r1")) 2)
+        (vowls--semantic-request)
+        (vowls-tests--wait-until
+         (lambda () (equal (plist-get vowls--semantic :result-id) "sem-r2")) 2)
+        (setq sem-res
+              (list (plist-get vowls--semantic :data)
+                    (seq-contains-p (plist-get (vowls-tests--log srv) :methods)
+                                    "textDocument/semanticTokens/full/delta")))))
+    ;; 2. textDocument/diagnostic (full -> unchanged with previousResultId -> refresh).
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :pull_diagnostics
+               (vector (list :range (vowls-tests--range 0 0 3)
+                             :severity 2 :message "pull warn"))))
+        "bad\n"
+      (let ((srv (car vowls--servers))
+            (trusted-content :all))
+        (ignore trusted-content)
+        (flymake-start)
+        (vowls-tests--wait-until
+         (lambda () (equal (alist-get srv vowls--pull-result-ids) "pull-r1")) 2)
+        (flymake-start)
+        (vowls-tests--wait-until
+         (lambda () (>= (length (plist-get (vowls-tests--log srv) :diag_requests)) 2)) 2)
+        (setq diag-res
+              (list (length (alist-get srv vowls--diagnostics))
+                    (plist-get (vowls-tests--log srv) :diag_requests)
+                    (and (seq-contains-p (plist-get (vowls-tests--log srv) :methods)
+                                         "textDocument/diagnostic")
+                         t)))))
+    ;; 3. textDocument/rangeFormatting & textDocument/onTypeFormatting (normal + conflict/error).
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :content_modified ["textDocument/rangeFormatting"]
+               :hold ["textDocument/onTypeFormatting"]
+               :range_formatting (vector (vowls-tests--edit '(0 . 0) '(0 . 3) "FOO"))
+               :on_type_formatting (vector (vowls-tests--edit '(1 . 0) '(1 . 0) "  "))))
+        "foo\nbar\n"
+      (let ((srv (car vowls--servers)))
+        ;; First rangeFormatting fails with ContentModified (-32801), then retry succeeds.
+        (vowls-format-region 1 4)
+        (vowls-tests--wait-until (lambda () vowls--format-retry-timer) 2)
+        (timer-event-handler vowls--format-retry-timer)
+        (vowls-tests--wait-until
+         (lambda () (string-prefix-p "FOO\n" (buffer-string))) 2)
+        ;; Normal onTypeFormatting applies when buffer version is unchanged.
+        (goto-char 8)
+        (insert ";")
+        (let ((last-command-event ?\;))
+          (vowls--on-type-format))
+        (vowls-tests--wait-until
+         (lambda ()
+           (seq-contains-p (plist-get (vowls-tests--log srv) :methods)
+                           "textDocument/onTypeFormatting"))
+         2)
+        (vowls-tests--release srv "textDocument/onTypeFormatting")
+        (vowls-tests--wait-until
+         (lambda () (equal (buffer-string) "FOO\n  bar;\n")) 2)
+        ;; Conflicting onTypeFormatting (user types while request is in flight) is dropped.
+        (insert ";")
+        (let ((last-command-event ?\;))
+          (vowls--on-type-format))
+        (vowls-tests--wait-until
+         (lambda ()
+           (= (cl-count "textDocument/onTypeFormatting"
+                        (plist-get (vowls-tests--log srv) :methods)
+                        :test #'equal)
+              2))
+         2)
+        (insert "x")
+        (vowls-tests--release srv "textDocument/onTypeFormatting")
+        (vowls-tests--wait-until
+         (lambda () (= (length (plist-get (vowls-tests--log srv) :on_type_formats)) 2)) 2)
+        (vowls-tests--wait (vow-delay 0.05))
+        (let ((methods (plist-get (vowls-tests--log srv) :methods)))
+          (setq fmt-res
+                (list (buffer-string)
+                      (length (plist-get (vowls-tests--log srv) :range_formats))
+                      (length (plist-get (vowls-tests--log srv) :on_type_formats))
+                      (and (seq-contains-p methods "textDocument/rangeFormatting")
+                           (seq-contains-p methods "textDocument/onTypeFormatting")
+                           t))))))
+    ;; 4. textDocument/typeDefinition, implementation, declaration.
+    (let* ((d (make-temp-file "vowls-loc-" t))
+           (f (expand-file-name "test.txt" d))
+           (u (vowls-path-to-uri f))
+           (mk (lambda (ln)
+                 (vector (list :uri u
+                               :range (list :start (list :line ln :character 0)
+                                            :end (list :line ln :character 4))))))
+           (vowls-server-programs
+            (list (cons 'text-mode
+                        (list (vowls-tests--contact
+                               :locations_by_method
+                               (list :textDocument/typeDefinition (funcall mk 0)
+                                     :textDocument/implementation (funcall mk 1)
+                                     :textDocument/declaration (funcall mk 2)))))))
+           buf)
+      (with-temp-file f (insert "type\nimpl\ndecl\n"))
+      (unwind-protect
+          (progn
+            (setq buf (find-file-noselect f))
+            (with-current-buffer buf
+              (text-mode)
+              (vowls-ensure)
+              (vowls-tests--wait-until (lambda () vowls--opened) 2)
+              (goto-char (point-min))
+              (let (lines
+                    (srv (car vowls--servers)))
+                (cl-letf (((symbol-function 'xref-show-xrefs)
+                           (lambda (fetcher _)
+                             (push (xref-location-line
+                                    (xref-item-location (car (funcall fetcher))))
+                                   lines))))
+                  (vowls-find-type-definition)
+                  (vowls-find-implementation)
+                  (vowls-find-declaration))
+                (let ((methods (plist-get (vowls-tests--log srv) :methods)))
+                  (setq loc-res
+                        (list (nreverse lines)
+                              (mapcar (lambda (m) (and (seq-contains-p methods m) t))
+                                      '("textDocument/typeDefinition"
+                                        "textDocument/implementation"
+                                        "textDocument/declaration"))))))))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (let ((srvs vowls--servers))
+              (kill-buffer buf)
+              (dolist (s srvs)
+                (ignore-errors (delete-process (vowls--server-process s)))))))
+        (delete-directory d t)))
+    ;; 5. codeAction/resolve: first error recovers cleanly, second succeeds.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :code_action_resolve t
+               :code_action_resolve_error_once t))
+        "fred x\n"
+      (let ((srv (car vowls--servers)))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (_p choices &rest _) (caar choices))))
+          (vowls-code-actions (point) (point))
+          (vowls-tests--wait-until
+           (lambda ()
+             (seq-contains-p (plist-get (vowls-tests--log srv) :methods)
+                             "codeAction/resolve"))
+           2)
+          (vowls-tests--wait (vow-delay 0.05))
+          (let ((unchanged (buffer-string)))
+            (vowls-code-actions (point) (point))
+            (vowls-tests--wait-until
+             (lambda () (equal (buffer-string) "RESOLVED x\n")) 2)
+            (setq ca-res (list unchanged (buffer-string)))))))
+    (list sem-res diag-res fmt-res loc-res ca-res)))
+
+(cort-deftest vowls/batch6-lsp-routes
+  '((:equal (vowls-tests--six-lsp-routes)
+            '(([0 0 4 1 0] t)
+              (1 [nil "pull-r1"] t)
+              ("FOO\n  bar;;x\n" 1 2 t)
+              ((1 2 3) (t t t))
+              ("fred x\n" "RESOLVED x\n")))))
+
+;;; Deterministic PBT (P-23)
+
+(defconst vowls-tests--pbt-alphabet
+  ["a" "b" "z" " " "\n" "あ" "漢" "😀" "🚀"]
+  "Characters spanning ASCII, newlines, 3-byte CJK, and 4-byte emoji.")
+
+(defun vowls-tests--prng-next (state)
+  "Advance deterministic 31-bit LCG STATE cell and return a non-negative fixnum."
+  (let ((next (logand (+ (* (car state) 1103515245) 12345) #x7fffffff)))
+    (setcar state next)
+    next))
+
+(defun vowls-tests--prng-int (state bound)
+  "Return a deterministic integer in [0, BOUND) from STATE."
+  (if (<= bound 1) 0 (mod (vowls-tests--prng-next state) bound)))
+
+(defun vowls-tests--prng-string (state max-len)
+  "Generate a multi-encoding string up to MAX-LEN characters from STATE."
+  (let ((len (vowls-tests--prng-int state (1+ max-len)))
+        parts)
+    (dotimes (_ len)
+      (push (aref vowls-tests--pbt-alphabet
+                  (vowls-tests--prng-int state (length vowls-tests--pbt-alphabet)))
+            parts))
+    (apply #'concat parts)))
+
+(defun vowls-tests--pbt-shrink-text (text pred)
+  "Shrink TEXT to a minimal counterexample still failing PRED."
+  (let ((cur text)
+        (improved t))
+    (while (and improved (> (length cur) 0))
+      (setq improved nil)
+      (cl-loop for i below (length cur)
+               for cand = (concat (substring cur 0 i) (substring cur (1+ i)))
+               when (not (funcall pred cand))
+               do (setq cur cand improved t)
+               and return nil))
+    cur))
+
+(defclass vowls-tests--mock-server ()
+  ((position-encoding :initarg :position-encoding :initform 'utf-16
+                      :accessor vowls-server-position-encoding)
+   (status :initform 'ready :accessor vowls-server-status)
+   (capabilities :initform nil :accessor vowls-server-capabilities))
+  "Lightweight in-memory server stub for deterministic PBT.")
+
+(defun vowls-tests--pbt-run (&optional seed trials)
+  "Run deterministic PBT with SEED and TRIALS (default 240) across 3 properties."
+  (let* ((initial-seed (or seed 20261222))
+         (count (or trials 240))
+         (state (list initial-seed))
+         (t0 (float-time))
+         (dummy-u8 (vowls-tests--mock-server :position-encoding 'utf-8))
+         (dummy-u16 (vowls-tests--mock-server :position-encoding 'utf-16))
+         (dummy-u32 (vowls-tests--mock-server :position-encoding 'utf-32))
+         (servers (list dummy-u8 dummy-u16 dummy-u32)))
+    (dotimes (trial count)
+      (let* ((text (vowls-tests--prng-string state 36))
+             (srv (nth (mod trial 3) servers)))
+        ;; Property 1: UTF-8 / UTF-16 / UTF-32 pos <-> lsp round-trip identity.
+        (let ((prop1
+               (lambda (s)
+                 (with-temp-buffer
+                   (insert s)
+                   (cl-loop for p from (point-min) to (point-max)
+                            always (= p (vowls-lsp-to-pos
+                                         (vowls-pos-to-lsp p srv) srv)))))))
+          (unless (funcall prop1 text)
+            (let ((shrunk (vowls-tests--pbt-shrink-text text prop1)))
+              (error "PBT round-trip failed (seed=%d trial=%d enc=%S shrunk=%S)"
+                     initial-seed trial (vowls-server-position-encoding srv) shrunk))))
+        ;; Property 2 & 3: Non-overlapping commutativity & overlapping atomicity.
+        (when (>= (length text) 6)
+          (let* ((len (length text))
+                 ;; Partition [1, 1+len] into 3 disjoint ordered intervals:
+                 ;; server edit A, user edit U, server edit B.
+                 (pts (sort (list (1+ (vowls-tests--prng-int state (1+ len)))
+                                  (1+ (vowls-tests--prng-int state (1+ len)))
+                                  (1+ (vowls-tests--prng-int state (1+ len)))
+                                  (1+ (vowls-tests--prng-int state (1+ len)))
+                                  (1+ (vowls-tests--prng-int state (1+ len)))
+                                  (1+ (vowls-tests--prng-int state (1+ len))))
+                            #'<))
+                 (a-beg (nth 0 pts)) (a-end (nth 1 pts))
+                 (u-beg (nth 2 pts)) (u-end (nth 3 pts))
+                 (b-beg (nth 4 pts)) (b-end (nth 5 pts))
+                 (a-txt (vowls-tests--prng-string state 5))
+                 (u-txt (vowls-tests--prng-string state 5))
+                 (b-txt (vowls-tests--prng-string state 5)))
+            ;; Only test commutativity when intervals are strictly separated or non-conflicting
+            ;; (reminder: 0-length insertion right at `a-end' or strictly after is non-overlapping,
+            ;; whereas two 0-length edits at the exact same point only commute if strictly ordered).
+            (when (and (< a-end u-beg) (< u-end b-beg))
+              (let (via-mapping direct-oracle)
+                (with-temp-buffer
+                  (insert text)
+                  (setq-local vowls--servers (list srv))
+                  (setf (vowls-server-status srv) 'ready)
+                  (cl-letf (((symbol-function 'jsonrpc-running-p) (lambda (_) t)))
+                    (let* ((v0 (vowls-snapshot))
+                           (edits (vector
+                                   (list :range (vowls-region-to-lsp-range a-beg a-end srv)
+                                         :newText a-txt)
+                                   (list :range (vowls-region-to-lsp-range b-beg b-end srv)
+                                         :newText b-txt))))
+                      (vowls--before-change u-beg u-end)
+                      (goto-char u-beg)
+                      (delete-region u-beg u-end)
+                      (insert u-txt)
+                      (vowls--after-change u-beg (+ u-beg (length u-txt)) (- u-end u-beg))
+                      (when vowls--send-timer
+                        (cancel-timer vowls--send-timer)
+                        (setq vowls--send-timer nil))
+                      (let ((ok (vowls-apply-text-edits edits srv v0)))
+                        (vowls-release-snapshot v0)
+                        (unless ok
+                          (error "PBT non-overlapping edits rejected (seed=%d trial=%d)"
+                                 initial-seed trial))
+                        (setq via-mapping (buffer-string))))))
+                (with-temp-buffer
+                  (insert text)
+                  ;; Apply B, then U, then A from right to left on original coordinates.
+                  (goto-char b-beg) (delete-region b-beg b-end) (insert b-txt)
+                  (goto-char u-beg) (delete-region u-beg u-end) (insert u-txt)
+                  (goto-char a-beg) (delete-region a-beg a-end) (insert a-txt)
+                  (setq direct-oracle (buffer-string)))
+                (unless (equal via-mapping direct-oracle)
+                  (error "PBT commutativity mismatch (seed=%d trial=%d text=%S got=%S want=%S)"
+                         initial-seed trial text via-mapping direct-oracle))))
+            ;; Property 3: Overlapping edit leaves buffer and tick strictly untouched.
+            (when (< a-beg b-end)
+              (let* ((ov-beg a-beg)
+                     (ov-end (max (1+ a-beg) (min (1+ len) b-end)))
+                     (mid (+ ov-beg (/ (- ov-end ov-beg) 2))))
+                (with-temp-buffer
+                  (insert text)
+                  (setq-local vowls--servers (list srv))
+                  (setf (vowls-server-status srv) 'ready)
+                  (cl-letf (((symbol-function 'jsonrpc-running-p) (lambda (_) t)))
+                    (let* ((v0 (vowls-snapshot))
+                           (edits (vector
+                                   (list :range (vowls-region-to-lsp-range a-beg a-beg srv)
+                                         :newText "PRE")
+                                   (list :range (vowls-region-to-lsp-range ov-beg ov-end srv)
+                                         :newText "CONFLICT"))))
+                      ;; User modifies inside [ov-beg, ov-end).
+                      (vowls--before-change mid (min (1+ len) (1+ mid)))
+                      (goto-char mid)
+                      (delete-region mid (min (1+ len) (1+ mid)))
+                      (insert "X")
+                      (vowls--after-change mid (1+ mid) (- (min (1+ len) (1+ mid)) mid))
+                      (when vowls--send-timer
+                        (cancel-timer vowls--send-timer)
+                        (setq vowls--send-timer nil))
+                      (let* ((before-str (buffer-string))
+                             (before-tick (buffer-chars-modified-tick))
+                             (applied (vowls-apply-text-edits edits srv v0)))
+                        (vowls-release-snapshot v0)
+                        (when (or applied
+                                  (not (equal (buffer-string) before-str))
+                                  (/= (buffer-chars-modified-tick) before-tick))
+                          (error "PBT overlap atomicity violated (seed=%d trial=%d)"
+                                 initial-seed trial))))))))))))
+    (list count (< (- (float-time) t0) 1.0))))
+
+(defun vowls-tests--sigkill-narrowing-and-retoggle ()
+  "Verify ready SIGKILL recovery, narrowing invariants, and off-edit-on resync."
+  (let (kill-res narrow-res toggle-res)
+    ;; 1. Ready SIGKILL (signal 9) + automatic reconnect + post-reconnect sync & hover.
+    (let ((vowls-autoreconnect 2)
+          (vowls--reconnect-attempts (make-hash-table :test #'equal)))
+      (vowls-tests--with-buffer
+          (list (vowls-tests--contact :hover "recovered hover"))
+          "hello\n"
+        (let ((first (car vowls--servers))
+              hover-out)
+          (signal-process (vowls--server-process first) 9)
+          (vowls-tests--wait-until
+           (lambda ()
+             (and vowls--opened
+                  (not (memq first vowls--opened))
+                  (vowls-server-ready-p (car vowls--servers))))
+           4)
+          (goto-char (point-max))
+          (insert "world\n")
+          (vowls-eldoc-hover (lambda (doc &rest _) (setq hover-out doc)))
+          (vowls-tests--wait-until (lambda () hover-out) 2)
+          (setq kill-res
+                (list (equal (vowls-tests--server-text (car vowls--servers))
+                             "hello\nworld\n")
+                      hover-out)))))
+    ;; 2. Narrow-to-region during edit, completion, inlay hints, and semantic tokens.
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :completion [(:label "middle_done")]
+               :semantic_tokens [1 0 6 0 0]))
+        "header\nmiddle\nfooter\n"
+      (let ((srv (car vowls--servers))
+            (vowls-semantic-tokens t)
+            (vowls-inlay-hints t))
+        (narrow-to-region 8 15)
+        (goto-char (point-max))
+        (backward-char 1)
+        (let* ((this-command 'completion-at-point)
+               (vowls-completion-wait 2)
+               (capf (vowls-completion-at-point))
+               (cand (car (all-completions "middle" (nth 2 capf)))))
+          (funcall (plist-get (nthcdr 3 capf) :exit-function) cand 'finished))
+        (vowls--inlay-paint [(:position (:line 1 :character 0) :label ":hint" :kind 1)]
+                            srv (point-min) (point-max))
+        (vowls--semantic-request)
+        (vowls-tests--wait-until (lambda () vowls--semantic) 2)
+        (let ((narrowed-text (buffer-string))
+              (is-narrowed (buffer-narrowed-p))
+              (hint-count (cl-count-if (lambda (ov) (overlay-get ov 'vowls-inlay-hint))
+                                       (overlays-in (point-min) (point-max)))))
+          (widen)
+          (setq narrow-res
+                (list is-narrowed
+                      narrowed-text
+                      hint-count
+                      (equal (vowls-tests--server-text srv)
+                             "header\nmiddle_done\nfooter\n"))))))
+    ;; 3. Disable vowls-mode, perform large multi-line edits while off, re-enable via vowls-ensure.
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "line1\nline2\n"
+      (vowls-mode -1)
+      (erase-buffer)
+      (dotimes (i 25)
+        (insert (format "rewritten-%02d あ😀\n" i)))
+      (vowls-ensure)
+      (vowls-tests--wait-until (lambda () vowls--opened) 3)
+      (let ((srv (car vowls--servers)))
+        (goto-char (point-min))
+        (insert "TOP\n")
+        (setq toggle-res
+              (equal (vowls-tests--server-text srv)
+                     (buffer-substring-no-properties (point-min) (point-max))))))
+    (list kill-res narrow-res toggle-res)))
+
+(cort-deftest vowls/batch6-pbt-and-scenarios
+  '((:equal (vowls-tests--pbt-run 20261222 240)
+            '(240 t))
+    (:equal (vowls-tests--sigkill-narrowing-and-retoggle)
+            '((t "recovered hover")
+              (t "middle_done\n" 1 t)
+              t))))
 
 ;;; vowls-tests.el ends here

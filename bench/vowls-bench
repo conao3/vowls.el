@@ -23,7 +23,8 @@ usage() {
 vowls-bench session run [--clients NAME ...] [--rounds N] [--time-budget SECONDS]
                         [--output-dir DIR] [--target-dir DIR] [--display DISPLAY]
                         [--session-timeout SECONDS] [--key-input unread|xdotool]
-                        [--first-round N] [--scenes NAME ...]vowls-bench target prepare
+                        [--first-round N] [--scenes NAME ...]
+vowls-bench target prepare
 vowls-bench report create --input-dir DIR [--baseline-dir DIR]
 vowls-bench help
 

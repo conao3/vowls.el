@@ -63,6 +63,9 @@ ACTION_CONTEXTS = []
 COMMAND_PARAMS = []
 CONFIGURATIONS = []
 RESPONSES = []
+DIAG_REQUESTS = []
+RANGE_FORMATS = []
+ON_TYPE_FORMATS = []
 HELD = {method: [] for method in CONFIG.get("hold", [])}
 CANCELLED = set()
 FAILED_ONCE = set()
@@ -153,10 +156,20 @@ def capabilities():
             "moreTriggerCharacter": [";"],
         }
     if "semantic_tokens" in CONFIG:
+        full_val = {"delta": True} if "semantic_delta" in CONFIG else True
         result["semanticTokensProvider"] = {
-            "legend": {"tokenTypes": ["variable"], "tokenModifiers": []},
-            "range" if CONFIG.get("semantic_range_only") else "full": True,
+            "legend": {"tokenTypes": ["variable", "function"], "tokenModifiers": []},
+            "range" if CONFIG.get("semantic_range_only") else "full": full_val,
         }
+    if "pull_diagnostics" in CONFIG:
+        result["diagnosticProvider"] = {
+            "interFileDependencies": False,
+            "workspaceDiagnostics": False,
+        }
+    if "locations_by_method" in CONFIG:
+        result["typeDefinitionProvider"] = True
+        result["implementationProvider"] = True
+        result["declarationProvider"] = True
     return result
 
 
@@ -224,9 +237,21 @@ def answer(message):
     if method == "textDocument/formatting":
         return CONFIG.get("formatting", [])
     if method == "textDocument/rangeFormatting":
+        RANGE_FORMATS.append(params.get("range"))
         return CONFIG.get("range_formatting", [])
     if method == "textDocument/onTypeFormatting":
+        ON_TYPE_FORMATS.append({"ch": params.get("ch"), "position": params.get("position")})
         return CONFIG.get("on_type_formatting", [])
+    if method in ("textDocument/typeDefinition", "textDocument/implementation", "textDocument/declaration"):
+        table = CONFIG.get("locations_by_method") or {}
+        return table.get(method, [])
+    if method == "textDocument/diagnostic":
+        prev = params.get("previousResultId")
+        DIAG_REQUESTS.append(prev)
+        rid = CONFIG.get("diagnostic_result_id", "pull-r1")
+        if prev == rid:
+            return {"kind": "unchanged", "resultId": rid}
+        return {"kind": "full", "resultId": rid, "items": CONFIG.get("pull_diagnostics", [])}
     if method == "textDocument/signatureHelp":
         return {"signatures": [{"label": "f(a, b)", "parameters": [{"label": "a"}, {"label": "b"}]}],
                 "activeSignature": 0, "activeParameter": 1}
@@ -266,7 +291,12 @@ def answer(message):
               "params": {"edit": {"changes": {uri: [whole_first_word(uri, "applied")]}}}})
         return None
     if method == "textDocument/semanticTokens/full" and "semantic_tokens" in CONFIG:
-        return {"data": CONFIG["semantic_tokens"]}
+        ans = {"data": CONFIG["semantic_tokens"]}
+        if "semantic_delta" in CONFIG:
+            ans["resultId"] = "sem-r1"
+        return ans
+    if method == "textDocument/semanticTokens/full/delta" and "semantic_delta" in CONFIG:
+        return {"resultId": "sem-r2", "edits": CONFIG["semantic_delta"]}
     if method == "textDocument/inlayHint":
         return [{"position": {"line": 0, "character": 1}, "label": CONFIG.get("inlay_label", ": hint"), "kind": 1}]
     if method == "workspace/symbol" and "workspace_symbols" in CONFIG:
@@ -302,7 +332,8 @@ def answer(message):
                 "cancelled": sorted(CANCELLED),
                 "saves": list(SAVES), "watched": list(WATCH_CHANGES), "actions": list(ACTION_CONTEXTS),
                 "commands": list(COMMAND_PARAMS), "configurations": list(CONFIGURATIONS),
-                "responses": list(RESPONSES)}
+                "responses": list(RESPONSES), "diag_requests": list(DIAG_REQUESTS),
+                "range_formats": list(RANGE_FORMATS), "on_type_formats": list(ON_TYPE_FORMATS)}
     if method == "fake/publish":
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
         return None
@@ -321,6 +352,16 @@ def respond(message, delay):
         if message["method"] == "initialize" and CONFIG.get("initialize_error"):
             send({"jsonrpc": "2.0", "id": message["id"],
                   "error": {"code": -32603, "message": "initialization failed"}})
+            return
+        if message["method"] == "textDocument/semanticTokens/full/delta" and CONFIG.get("semantic_delta_error_once") and "semantic_delta" not in FAILED_ONCE:
+            FAILED_ONCE.add("semantic_delta")
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32602, "message": "stale resultId"}})
+            return
+        if message["method"] == "codeAction/resolve" and CONFIG.get("code_action_resolve_error_once") and "code_action_resolve" not in FAILED_ONCE:
+            FAILED_ONCE.add("code_action_resolve")
+            send({"jsonrpc": "2.0", "id": message["id"],
+                  "error": {"code": -32603, "message": "resolve action failed"}})
             return
         if message["method"] == "textDocument/prepareRename" and CONFIG.get("prepare_rename_error"):
             send({"jsonrpc": "2.0", "id": message["id"],
