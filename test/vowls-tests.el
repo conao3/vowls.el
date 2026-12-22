@@ -554,7 +554,9 @@ refresh, and whether vowls declares that it supports refreshing."
         (cl-flet ((pulls ()
                     (cl-count "textDocument/diagnostic"
                               (plist-get (vowls-tests--log server) :methods) :test #'equal)))
-          (let ((texts (sort (mapcar #'flymake-diagnostic-text (flymake-diagnostics)) #'string<))
+          (let ((texts (sort (mapcar (lambda (diag) (flymake-diagnostic-text diag '(message)))
+                                     (flymake-diagnostics))
+                             #'string<))
                 (before (pulls))
                 (params (vowls-tests--wait (vowls-request server 'fake/initialize nil))))
             (vowls-tests--wait
@@ -3316,9 +3318,13 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (vowls-tests--wait-until
          (lambda () (equal (buffer-string) "FOO\n  bar;\n")) 2)
         ;; Conflicting onTypeFormatting (user types while request is in flight) is dropped.
+        ;; The first release removed the hold for this method, so the answer
+        ;; is sent immediately.  Type before waiting for process output so the
+        ;; answer is always handled after this change bumps the buffer version.
         (insert ";")
         (let ((last-command-event ?\;))
           (vowls--on-type-format))
+        (insert "x")
         (vowls-tests--wait-until
          (lambda ()
            (= (cl-count "textDocument/onTypeFormatting"
@@ -3326,8 +3332,6 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                         :test #'equal)
               2))
          2)
-        (insert "x")
-        (vowls-tests--release srv "textDocument/onTypeFormatting")
         (vowls-tests--wait-until
          (lambda () (= (length (plist-get (vowls-tests--log srv) :on_type_formats)) 2)) 2)
         (vowls-tests--wait (vow-delay 0.05))
