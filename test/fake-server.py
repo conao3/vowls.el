@@ -133,7 +133,7 @@ def capabilities():
         "signatureHelpProvider": {"triggerCharacters": ["("]},
         "documentFormattingProvider": True,
         "renameProvider": {"prepareProvider": True} if "prepare_rename" in CONFIG else True,
-        "codeActionProvider": True,
+        "codeActionProvider": {"resolveProvider": True} if CONFIG.get("code_action_resolve") else True,
         "executeCommandProvider": {"commands": ["fake.apply", "fake.arguments"]},
         "workspaceSymbolProvider": True,
         "inlayHintProvider": True,
@@ -238,9 +238,17 @@ def answer(message):
                  "edit": {"changes": {uri: [whole_first_word(uri, fix["title"])]}}}
                 for fix in CONFIG["quickfixes"]
             ]
+        if CONFIG.get("code_action_resolve"):
+            return [{"title": "Deferred shout", "kind": "quickfix", "data": {"uri": uri}},
+                    {"title": "Apply by command", "command": {"title": "apply", "command": "fake.apply"}}]
         return [{"title": "Shout", "kind": "quickfix",
                  "edit": {"changes": {uri: [whole_first_word(uri, "SHOUT")]}}},
                 {"title": "Apply by command", "command": {"title": "apply", "command": "fake.apply"}}]
+    if method == "codeAction/resolve":
+        action = dict(params)
+        uri = action["data"]["uri"]
+        action["edit"] = {"changes": {uri: [whole_first_word(uri, "RESOLVED")]}}
+        return action
     if method == "workspace/executeCommand":
         COMMAND_PARAMS.append(params)
         if params.get("command") == "fake.arguments":

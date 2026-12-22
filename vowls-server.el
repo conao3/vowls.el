@@ -204,9 +204,9 @@ An empty options object counts as present."
 
 (defun vowls-uri-to-path (uri &optional server)
   "Return the file name of the file URI sent by SERVER, or nil for non-file URIs."
-  (when (and (stringp uri) (string-prefix-p "file://" uri))
+  (when (and (stringp uri) (string-prefix-p "file://" uri t))
     (let ((rest (substring uri 7)))
-      (when (string-prefix-p "localhost/" rest)
+      (when (string-prefix-p "localhost/" rest t)
         (setq rest (substring rest 9)))
       (when (string-prefix-p "/" rest)
         (let ((path (url-unhex-string rest)))

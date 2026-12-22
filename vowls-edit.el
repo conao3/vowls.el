@@ -588,7 +588,8 @@ Interactively, ask for a placeholder when the server supports it."
                  (run-at-time
                   0 nil
                   (lambda ()
-                    (let ((completed nil))
+                    (let ((completed nil)
+                          (action-vow nil))
                       (unwind-protect
                           (progn
                             (when (and (buffer-live-p buffer)
@@ -600,11 +601,12 @@ Interactively, ask for a placeholder when the server supports it."
                                 (when (and (buffer-live-p buffer)
                                            (not (vowls-token-cancelled token)))
                                   (with-current-buffer buffer
-                                    (vowls--run-code-action (car entry) (cdr entry) versions token)))))
+                                    (setq action-vow
+                                          (vowls--run-code-action (car entry) (cdr entry) versions token))))))
                             (setq completed t))
                         (unless completed
                           (vowls-token-cancel token))
-                        (funcall done-resolve nil)))))
+                        (funcall done-resolve action-vow)))))
                  done-vow))))))
       (lambda ()
         (when (buffer-live-p buffer)

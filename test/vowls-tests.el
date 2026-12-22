@@ -2286,6 +2286,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
               (list (vowls-uri-to-path "https://example.org/a.txt" server)
                     (vowls-uri-to-path "untitled:Untitled-1" server)
                     (vowls-uri-to-path "file://localhost/tmp/demo.txt" nil)
+                    (vowls-uri-to-path "file://LOCALHOST/tmp/demo.txt" nil)
                     (vowls--group-locations
                      (list (cons server (vector '(:uri "untitled:1"
                                                   :range (:start (:line 0 :character 0)
@@ -2339,6 +2340,31 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (setq ontype-text (buffer-string))))
     (list buf-delta ontype-text)))
 
+(defun vowls-tests--code-action-resolve-cancel ()
+  "Verify token stays live until `codeAction/resolve' finishes."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :code_action_resolve t
+                                  :hold ["codeAction/resolve"]))
+      "fred x\n"
+    (let ((server (car vowls--servers)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt choices &rest _)
+                   (caar choices))))
+        (vowls-code-actions (point) (point))
+        (vowls-tests--wait-until
+         (lambda () (seq-contains-p (plist-get (vowls-tests--log server) :methods)
+                                    "codeAction/resolve"))
+         3)
+        (let ((token-live (and vowls--code-action-token t))
+              (this-command 'keyboard-quit))
+          (run-hooks 'pre-command-hook)
+          (vowls-tests--release server "codeAction/resolve")
+          (vowls-tests--wait (vow-delay 0))
+          (list token-live
+                vowls--code-action-token
+                (length (plist-get (vowls-tests--log server) :cancelled))
+                (buffer-string)))))))
+
 (cort-deftest vowls/batch2-edits
   '((:equal (vowls-tests--dual-workspace-edit)
             '("import; xyz\n"
@@ -2355,8 +2381,10 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
             '(t nil drained "SHOUT x\n"))
     (:equal (vowls-tests--code-action-outside-drain t)
             '(t nil drained "fred x\n"))
+    (:equal (vowls-tests--code-action-resolve-cancel)
+            '(t nil 1 "fred x\n"))
     (:equal (vowls-tests--window-end-and-unvisit-and-uris)
-            '(t t (nil nil "/tmp/demo.txt" nil)
+            '(t t (nil nil "/tmp/demo.txt" "/tmp/demo.txt" nil)
               (nil ("textDocument/didOpen" "textDocument/didClose"))))
     (:equal (vowls-tests--unvisited-cleanup-and-ontype)
             '((nil 0 nil nil) "fn main() {\n    "))))
