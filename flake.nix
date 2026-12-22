@@ -117,6 +117,7 @@
               pkgs.python3
               pkgs.ruff
               pkgs.ty
+              pkgs.unzip
               inputs.elsmith.packages.${system}.default
               inputs.keg.packages.${system}.default
               inputs.touchstone.packages.${system}.default

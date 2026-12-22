@@ -236,16 +236,42 @@ An empty options object counts as present."
   "Return the remote prefix of the files of SERVER, or nil when they are local."
   (file-remote-p (project-root (vowls-server-project server))))
 
+(defun vowls--decode-uri-path (raw &optional server)
+  "Decode RAW file URI path component for SERVER, or return nil."
+  (when (string-prefix-p "localhost/" raw t)
+    (setq raw (substring raw 9)))
+  (when (string-prefix-p "/" raw)
+    (let ((path (url-unhex-string raw)))
+      (concat (and server (vowls-server-remote server))
+              (decode-coding-string path 'utf-8)))))
+
 (defun vowls-uri-to-path (uri &optional server)
   "Return the file name of the file URI sent by SERVER, or nil for non-file URIs."
   (when (and (stringp uri) (string-prefix-p "file://" uri t))
-    (let ((rest (substring uri 7)))
-      (when (string-prefix-p "localhost/" rest t)
-        (setq rest (substring rest 9)))
-      (when (string-prefix-p "/" rest)
-        (let ((path (url-unhex-string rest)))
-          (concat (and server (vowls-server-remote server))
-                  (decode-coding-string path 'utf-8)))))))
+    (vowls--decode-uri-path (substring uri 7) server)))
+
+(defun vowls--parse-archive-uri (uri &optional server)
+  "Return (ARCHIVE . MEMBER) for a zipfile or jar URI from SERVER, or nil.
+Supports `zipfile:///path/to.jar::member' and
+`jar:file:///path/to.jar!/member' URIs."
+  (when (stringp uri)
+    (let (rest sep)
+      (cond
+       ((string-prefix-p "zipfile://" uri t)
+        (setq rest (substring uri 10)
+              sep "::"))
+       ((string-prefix-p "jar:file://" uri t)
+        (setq rest (substring uri 11)
+              sep "!/")))
+      (when-let* ((rest)
+                  (pos (string-search sep rest))
+                  (archive (vowls--decode-uri-path (substring rest 0 pos) server))
+                  (raw-member (substring rest (+ pos (length sep))))
+                  (member (replace-regexp-in-string
+                           "\\`/+" ""
+                           (decode-coding-string (url-unhex-string raw-member) 'utf-8))))
+        (unless (string-empty-p member)
+          (cons archive member))))))
 
 (defun vowls--command (contact)
   "Return the command list of CONTACT, a list of strings and a plist."

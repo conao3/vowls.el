@@ -130,11 +130,15 @@ INPUT is sent to it, followed by an empty line."
           reason))))))
 
 (defconst vowls--read-lines-script
-  "while IFS= read -r f; do if [ -z \"$f\" ]; then printf '\\002\\n'; continue; fi; \
-IFS= read -r s; printf '\\001\\n'; sed -n \"$s\" \"$f\" 2>/dev/null; echo; done"
-  "Script printing lines of files over a persistent pipe.
-It reads pairs of file name and sed program, prints control-a before each
-file's output, and prints control-b when an empty line ends a batch.")
+  "c5=$(printf '\\005'); while IFS= read -r f; do if [ -z \"$f\" ]; then printf '\\002\\n'; continue; fi; \
+case \"$f\" in \"$c5\"*) IFS= read -r m; IFS= read -r s; printf '\\001\\n'; \
+unzip -qq -c \"${f#?}\" \"$m\" 2>/dev/null | sed -n \"$s\"; echo;; \
+*) IFS= read -r s; printf '\\001\\n'; sed -n \"$s\" \"$f\" 2>/dev/null; echo;; esac; done"
+  "Script printing lines of files or zip members over a persistent pipe.
+It reads file entries (path and sed program) or archive entries
+starting with control-e plus archive path, escaped member name, and sed
+program, prints control-a before each entry's output, and prints
+control-b when an empty line ends a batch.")
 
 (defvar vowls--remote-readers (make-hash-table :test #'equal)
   "Map remote prefixes to persistent line-reader state plists.")
@@ -212,18 +216,25 @@ file's output, and prints control-b when an empty line ends a batch.")
         (ignore-errors (delete-process proc))))))
 
 (defun vowls--remote-lines (files)
-  "Return a vow for the lines of FILES, files on one remote host.
-FILES is a list of (FILE . LINES) with zero-based line numbers.  The
-vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
-  (let* ((remote (file-remote-p (caar files)))
+  "Return a vow for the lines of FILES on one remote host.
+FILES is a list of (TARGET . LINES) with zero-based line numbers, where
+TARGET is a remote file path or (ARCHIVE . MEMBER).  The vow is
+fulfilled with a list of (TARGET . ((LINE . TEXT) ...))."
+  (let* ((first (caar files))
+         (remote (file-remote-p (if (consp first) (car first) first)))
          (entry (vowls--ensure-remote-reader remote))
          (proc (plist-get entry :process))
          (payload
           (concat
-           (mapconcat (pcase-lambda (`(,file . ,lines))
-                        (format "%s\n%s" (file-local-name file)
-                                (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
-                                           (sort (delete-dups (copy-sequence lines)) #'<) ";")))
+           (mapconcat (pcase-lambda (`(,target . ,lines))
+                        (let ((sed (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
+                                              (sort (delete-dups (copy-sequence lines)) #'<) ";")))
+                          (if (consp target)
+                              (format "\5%s\n%s\n%s"
+                                      (file-local-name (car target))
+                                      (replace-regexp-in-string "[[?*]" "[\\&]" (cdr target))
+                                      sed)
+                            (format "%s\n%s" (file-local-name target) sed))))
                       files "\n")
            "\n\n")))
     (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))
