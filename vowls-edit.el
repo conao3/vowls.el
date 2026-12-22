@@ -36,24 +36,28 @@
 (defcustom vowls-format-on-save nil
   "Non-nil means format the buffer when it is saved."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-format-idle-time 0.5
   "Seconds of idle time after which the formatting for saving is computed.
 It is also the idle time after which a formatting that conflicted with
 typing is requested again."
   :type 'number
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-format-on-save-resave t
   "Non-nil means save again after a formatting that arrived after saving."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-on-type-formatting t
   "Non-nil means ask the servers to format after their trigger characters."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defvar-local vowls--format-token nil
   "Token of the formatting request in flight.")

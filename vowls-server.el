@@ -43,11 +43,16 @@
   :group 'tools
   :link '(url-link :tag "Github" "https://github.com/conao3/vowls.el"))
 
+(defvar vowls-feature-capabilities)
+
 (defcustom vowls-events-buffer-size 0
   "Number of characters kept in the events buffer of each server.
 0 keeps no events, and nil keeps all of them.  Logging every message
-slows Emacs down with large responses."
-  :type '(choice (const :tag "Unlimited" nil) natnum))
+slows Emacs down with large responses; prefer `vowls-inspector' and
+`vowls-inspector-record-mode' to inspect LSP traffic."
+  :type '(choice (const :tag "Unlimited" nil) natnum)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-workspace-configuration nil
   "Settings sent to the servers, in the format of `eglot-workspace-configuration'.
@@ -56,11 +61,15 @@ A plist whose keys are the sections the servers ask for, such as
 takes the server and returns one.  When nil, the value of
 `eglot-workspace-configuration' is used."
   :type '(choice plist function)
-  :safe (lambda (v) (and (listp v) (not (functionp v)))))
+  :safe (lambda (v) (and (listp v) (not (functionp v))))
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-connect-hook nil
   "Hook run in no buffer with the server once it has been initialized."
-  :type 'hook)
+  :type 'hook
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (define-error 'vowls-error "Vowls error")
 (define-error 'vowls-cancelled "Request was cancelled" 'vowls-error)
@@ -550,7 +559,9 @@ Call `vowls-forget-partial-result-token' when the request is done."
      :error-fn
      (lambda (err)
        (when (eq (vowls-server-status server) 'starting)
-         (message "[%s] initialize failed: %s" (jsonrpc-name server) (plist-get err :message))
+         (message "[%s] initialize failed: %s (See buffer *%s stderr*)"
+                  (jsonrpc-name server) (plist-get err :message)
+                  (jsonrpc-name server))
          (when (jsonrpc-running-p server)
            (delete-process (vowls--server-process server)))
          (vowls--on-shutdown server)))
@@ -588,6 +599,38 @@ Call `vowls-forget-partial-result-token' when the request is done."
   "Return the key for servers started with PROJECT and CONTACT."
   (cons (vowls--project-root project) contact))
 
+(defconst vowls--valid-contact-keys
+  '(:initializationOptions :clientCapabilities :vowls-features :vowls-priority)
+  "Allowed keyword keys in a server contact plist.")
+
+(defun vowls--validate-contact-plist (contact plist)
+  "Warn when PLIST in CONTACT contains unknown keys or `:vowls-features'."
+  (let ((tail plist))
+    (while (consp tail)
+      (let ((key (car tail)))
+        (unless (memq key vowls--valid-contact-keys)
+          (display-warning
+           'vowls
+           (format "Unknown contact option %S in %S" key contact)
+           :warning)))
+      (setq tail (cddr tail))))
+  (when (plist-member plist :vowls-features)
+    (let ((features (plist-get plist :vowls-features)))
+      (if (not (listp features))
+          (display-warning
+           'vowls
+           (format "Invalid :vowls-features %S in %S (expected a list)"
+                   features contact)
+           :warning)
+        (when (boundp 'vowls-feature-capabilities)
+          (dolist (feat features)
+            (unless (assq feat vowls-feature-capabilities)
+              (display-warning
+               'vowls
+               (format "Unknown feature %S in :vowls-features of %S"
+                       feat contact)
+               :warning))))))))
+
 (defun vowls-server-start (project contact &optional language-id)
   "Return the server for PROJECT and CONTACT, starting it if needed.
 CONTACT is a list of the program and its arguments, followed by an
@@ -607,6 +650,7 @@ LANGUAGE-ID is the LSP language of the documents."
              (default-directory (vowls--project-root project)))
         (unless (executable-find (car command) t)
           (user-error "[vowls] Program not found: %s" (car command)))
+        (vowls--validate-contact-plist contact plist)
         (setq server
               (vowls-server
                :name name

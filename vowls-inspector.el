@@ -34,8 +34,9 @@
 (defcustom vowls-inspector-message-limit 200
   "Maximum number of messages kept in the inspector.
 The minimum is one.  Changes take effect on the next message."
-  :type 'natnum
-  :group 'vowls)
+  :type '(integer 1 nil)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defvar vowls-inspector--messages nil
   "Ring of recent messages, newest first.")
@@ -75,7 +76,11 @@ Captured messages stay in memory after recording is turned off."
   :group 'vowls
   (if vowls-inspector-record-mode
       (add-hook 'jsonrpc-event-hook #'vowls-inspector--record)
-    (remove-hook 'jsonrpc-event-hook #'vowls-inspector--record)))
+    (remove-hook 'jsonrpc-event-hook #'vowls-inspector--record))
+  (when-let* ((buffer (get-buffer "*Vowls Inspector*")))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'vowls-inspector-mode)
+        (vowls-inspector--refresh)))))
 
 (defun vowls-inspector--toggle (button)
   "Expand or collapse the JSON payload at BUTTON."
@@ -89,12 +94,15 @@ Captured messages stay in memory after recording is turned off."
             (button-put button 'vowls-inspector-detail nil))
         (goto-char heading)
         (forward-line 1)
-        (let ((start (point)))
+        (let ((raw (or (button-get button 'vowls-inspector-json) ""))
+              (start (point)))
           (insert
-           (with-temp-buffer
-             (insert (button-get button 'vowls-inspector-json))
-             (json-pretty-print-buffer)
-             (buffer-string))
+           (condition-case nil
+               (with-temp-buffer
+                 (insert raw)
+                 (json-pretty-print-buffer)
+                 (buffer-string))
+             (error raw))
            "\n")
           (let ((overlay (make-overlay start (point))))
             (overlay-put overlay 'evaporate t)
@@ -150,6 +158,7 @@ An empty query shows all messages."
   "RET" #'push-button
   "TAB" #'forward-button
   "<backtab>" #'backward-button
+  "r" #'vowls-inspector-record-mode
   "s" #'vowls-inspector-filter
   "C" #'vowls-inspector-clear)
 
@@ -157,7 +166,7 @@ An empty query shows all messages."
   "Inspect recent LSP requests, responses, and notifications.
 \\{vowls-inspector-mode-map}"
   (setq-local revert-buffer-function #'vowls-inspector--refresh)
-  (setq-local header-line-format "RET Toggle JSON    s Filter    g Refresh    C Clear    q Close"))
+  (setq-local header-line-format "RET Toggle JSON    r Record    s Filter    g Refresh    C Clear    q Close"))
 
 ;;;###autoload
 (defun vowls-inspector ()

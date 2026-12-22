@@ -3100,4 +3100,133 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
     (:equal (vowls-tests--xref-context-retry-and-cache)
             '(1 nil 4 4 1))))
 
+;;; Batch 5 regression tests (P-20 and P-21)
+
+(defun vowls-tests--ensure-validation-and-lang-ids ()
+  "Verify interactive `vowls-ensure' errors, contact warnings and language IDs."
+  (let* ((non-file-err
+          (with-temp-buffer
+            (text-mode)
+            (condition-case err
+                (progn (call-interactively #'vowls-ensure) nil)
+              (user-error (error-message-string err)))))
+         (missing-prog-err
+          (let ((tmp (make-temp-file "vowls-noprog-"))
+                (vowls-server-programs '((text-mode . ("vowls-nonexistent-binary-xyz"))))
+                buf)
+            (unwind-protect
+                (progn
+                  (setq buf (find-file-noselect tmp))
+                  (with-current-buffer buf
+                    (text-mode)
+                    (condition-case err
+                        (progn (call-interactively #'vowls-ensure) nil)
+                      (user-error (error-message-string err)))))
+              (when (buffer-live-p buf) (kill-buffer buf))
+              (delete-file tmp))))
+         (bad-fn-res
+          (vowls--contacts (lambda () (error "contact boom")) 'proj))
+         (lang-ids
+          (unwind-protect
+              (progn
+                (put 'vowls-custom-test-mode 'eglot-language-id "custom-lsp")
+                (list (vowls--language-id 'c++-mode)
+                      (vowls--language-id 'c++-ts-mode)
+                      (vowls--language-id 'js-mode)
+                      (vowls--language-id 'tsx-ts-mode)
+                      (vowls--language-id 'sh-mode)
+                      (vowls--language-id 'vowls-custom-test-mode)))
+            (put 'vowls-custom-test-mode 'eglot-language-id nil)))
+         (warnings nil)
+         (init-fail-msg nil))
+    (cl-letf (((symbol-function 'display-warning)
+               (lambda (type msg &rest _)
+                 (push (list type msg) warnings))))
+      (vowls-tests--with-buffer
+          (list (append (vowls-tests--contact)
+                        '(:vowls-features (:hover :bogus-feature)
+                          :unknown-option 42)))
+          "x\n"
+        t))
+    (let ((vowls-tests--wait-for-open nil)
+          (msgs nil))
+      (cl-letf* ((orig-msg (symbol-function 'message))
+                 ((symbol-function 'message)
+                  (lambda (fmt &rest args)
+                    (when fmt
+                      (push (apply #'format fmt args) msgs))
+                    (apply orig-msg fmt args))))
+        (vowls-tests--with-buffer
+            (list (vowls-tests--contact :initialize_error t))
+            "x\n"
+          (let ((srv (car vowls--servers)))
+            (vowls-tests--wait-until
+             (lambda () (eq (vowls-server-status srv) 'exited)) 2)
+            (setq init-fail-msg
+                  (cl-some (lambda (m)
+                             (and (string-match-p "initialize failed:" m)
+                                  (string-match-p "See buffer \\*vowls: .* stderr\\*" m)
+                                  t))
+                           msgs))))))
+    (list (and (stringp non-file-err)
+               (string-match-p "not visiting a file" non-file-err) t)
+          (and (stringp missing-prog-err)
+               (string-match-p "Program not found" missing-prog-err)
+               (string-match-p "vowls-server-programs" missing-prog-err) t)
+          bad-fn-res
+          lang-ids
+          (length warnings)
+          init-fail-msg)))
+
+(defun vowls-tests--location-macros-and-inspector ()
+  "Verify `find-function-noselect', inspector record toggle and malformed JSON."
+  (require 'find-func)
+  (let* ((found-locs
+          (mapcar (lambda (sym)
+                    (let ((res (find-function-noselect sym)))
+                      (and (bufferp (car res))
+                           (integerp (cdr res))
+                           (string-suffix-p "vowls-xref.el"
+                                            (buffer-file-name (car res))))))
+                  '(vowls-find-type-definition
+                    vowls-find-implementation
+                    vowls-find-declaration)))
+         (limit-type (get 'vowls-inspector-message-limit 'custom-type))
+         insp-ok)
+    (let ((vowls-inspector-record-mode nil)
+          (vowls-inspector--messages (make-ring 5)))
+      (ring-insert vowls-inspector--messages
+                   (cons "12:00:00.000  <-- notification srv  broken" "{not valid json"))
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (vowls-inspector)
+              (let ((hdr header-line-format)
+                    (before-rec vowls-inspector-record-mode))
+                (call-interactively (key-binding (kbd "r")))
+                (let ((after-rec vowls-inspector-record-mode)
+                      (rec-text (and (string-match-p "\\`Recording ·" (buffer-string)) t)))
+                  (call-interactively (key-binding (kbd "r")))
+                  (goto-char (next-button (point-min)))
+                  (call-interactively (key-binding (kbd "RET")))
+                  (setq insp-ok
+                        (list (and (stringp hdr) (string-match-p "r Record" hdr) t)
+                              before-rec
+                              after-rec
+                              (not vowls-inspector-record-mode)
+                              rec-text
+                              (and (string-match-p "{not valid json" (buffer-string)) t))))))
+          (vowls-inspector-record-mode -1)
+          (setq vowls-inspector--messages nil)
+          (when-let* ((buf (get-buffer "*Vowls Inspector*")))
+            (kill-buffer buf)))))
+    (list found-locs limit-type insp-ok)))
+
+(cort-deftest vowls/batch5-ux
+  '((:equal (vowls-tests--ensure-validation-and-lang-ids)
+            '(t t nil ("cpp" "cpp" "javascript" "typescriptreact" "shellscript" "custom-lsp")
+              2 t))
+    (:equal (vowls-tests--location-macros-and-inspector)
+            '((t t t) (integer 1 nil) (t nil t t t t)))))
+
 ;;; vowls-tests.el ends here

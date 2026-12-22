@@ -70,18 +70,21 @@ server for) and `:vowls-priority' (larger is asked first for features
 one server answers).  Major modes missing here use
 `eglot-server-programs'."
   :type '(alist :key-type sexp :value-type sexp)
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-autoshutdown t
   "Non-nil means shut a server down when its last buffer is killed."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-autoreconnect 3
   "Maximum automatic reconnect attempts per server in 60 seconds.
 Nil disables automatic reconnection after an unexpected exit."
   :type '(choice (const :tag "Disabled" nil) natnum)
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defvar vowls--reconnect-attempts (make-hash-table :test #'equal)
   "Map (PROJECT-ROOT . CONTACT) to recent automatic reconnect times.")
@@ -115,10 +118,15 @@ Return t when KEY matches without giving a language id, nil otherwise."
 (defun vowls--contacts (value project)
   "Return the list of contacts of the server program VALUE for PROJECT."
   (let ((value (if (functionp value)
-                   (pcase (cdr (func-arity value))
-                       (0 (funcall value))
-                       (1 (funcall value nil))
-                       (_ (funcall value nil project)))
+                   (condition-case err
+                       (pcase (cdr (func-arity value))
+                         (0 (funcall value))
+                         (1 (funcall value nil))
+                         (_ (funcall value nil project)))
+                     (error
+                      (message "[vowls] Contact function failed: %s"
+                               (error-message-string err))
+                      nil))
                  value)))
     (cond ((null value) nil)
           ((stringp (car-safe value)) (list value))
@@ -126,9 +134,37 @@ Return t when KEY matches without giving a language id, nil otherwise."
           ((and (consp value) (symbolp (car value)) (stringp (cadr value))) (list (cdr value)))
           (t (user-error "[vowls] Unsupported server program: %S" value)))))
 
+(defconst vowls--language-ids
+  '(("c++" . "cpp")
+    ("c#" . "csharp")
+    ("js" . "javascript")
+    ("js2" . "javascript")
+    ("jsx" . "javascriptreact")
+    ("js-jsx" . "javascriptreact")
+    ("ts" . "typescript")
+    ("tsx" . "typescriptreact")
+    ("typescript-tsx" . "typescriptreact")
+    ("sh" . "shellscript")
+    ("bash" . "shellscript")
+    ("objc" . "objective-c")
+    ("py" . "python")
+    ("elisp" . "emacs-lisp")
+    ("lisp-interaction" . "emacs-lisp")
+    ("makefile-gmake" . "makefile")
+    ("makefile-bsdmake" . "makefile")
+    ("plain-tex" . "tex")
+    ("mhtml" . "html")
+    ("nxml" . "xml")
+    ("conf-toml" . "toml"))
+  "Alist mapping major-mode stems to standard LSP language identifiers.")
+
 (defun vowls--language-id (mode)
-  "Return the LSP language identifier guessed from MODE."
-  (string-remove-suffix "-mode" (string-remove-suffix "-ts-mode" (symbol-name mode))))
+  "Return the LSP language identifier for major MODE."
+  (or (get mode 'eglot-language-id)
+      (let ((stem (string-remove-suffix
+                   "-mode" (string-remove-suffix "-ts-mode" (symbol-name mode)))))
+        (or (cdr (assoc stem vowls--language-ids))
+            stem))))
 
 (defun vowls--lookup (mode project)
   "Return (LANGUAGE-ID . CONTACTS) of the servers for MODE in PROJECT."
@@ -236,25 +272,41 @@ Keep SERVER in `vowls--servers' when KEEP-SERVER is non-nil."
   (force-mode-line-update))
 
 ;;;###autoload
-(defun vowls-ensure ()
+(defun vowls-ensure (&optional interactive)
   "Attach the configured servers to the current buffer.
 Close the document on replaced servers.  New servers start and
-initialize in the background, so this returns at once."
-  (interactive)
-  (when buffer-file-name
+initialize in the background, so this returns at once.  When
+INTERACTIVE is non-nil, signal `user-error' if no server can attach."
+  (interactive "p")
+  (if (not buffer-file-name)
+      (when interactive
+        (user-error "[vowls] Buffer %s is not visiting a file" (buffer-name)))
     (let* ((project (or (project-current) (cons 'transient default-directory)))
            (found (vowls--lookup major-mode project)))
       (if (null (cdr found))
-          (when (called-interactively-p 'interactive)
-            (user-error "[vowls] No server program for %s" major-mode))
+          (when interactive
+            (user-error "[vowls] No server program for %s; check `vowls-server-programs'"
+                        major-mode))
         (setq vowls--language-id (car found))
-        (let ((servers (vowls--sort-servers
-                        (delq nil (mapcar (lambda (contact)
-                                            (condition-case err
-                                                (vowls-server-start project contact (car found))
-                                              (user-error (message "%s" (error-message-string err)) nil)))
-                                          (cdr found))))))
-          (when servers
+        (let* ((first-error nil)
+               (servers
+                (vowls--sort-servers
+                 (delq nil
+                       (mapcar (lambda (contact)
+                                 (condition-case err
+                                     (vowls-server-start project contact (car found))
+                                   (error
+                                    (let ((msg (error-message-string err)))
+                                      (unless first-error (setq first-error msg))
+                                      (message "%s" msg)
+                                      nil))))
+                               (cdr found))))))
+          (if (null servers)
+              (when interactive
+                (user-error "%s; check `vowls-server-programs'"
+                            (or first-error
+                                (format "[vowls] Failed to start server for %s"
+                                        major-mode))))
             (dolist (old (copy-sequence vowls--servers))
               (unless (memq old servers)
                 (vowls--detach-server old)

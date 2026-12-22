@@ -44,32 +44,37 @@
 Only `completion-at-point' and similar commands wait, and only while
 no input arrives; automatic completion never waits."
   :type 'number
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-completion-resolve-prefetch 10
   "Number of the first candidates resolved in advance.
 They are resolved once typing pauses for `vowls-completion-requery-delay'
 seconds after an answer arrives."
   :type 'natnum
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-completion-requery-delay 0.3
   "Seconds without typing before an incomplete answer is asked again.
 While typing goes on, the previous answer is filtered locally."
   :type 'number
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-completion-refresh-function #'vowls-completion-refresh-corfu
   "Function called in the buffer when new candidates arrive.
 It is called with no arguments and redraws the completion UI."
   :type 'function
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-completion-explicit-commands
   '(completion-at-point complete-symbol corfu-complete indent-for-tab-command)
   "Commands that call the capf explicitly and wait for the first answer."
   :type '(repeat symbol)
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defvar-local vowls--completion-session nil
   "The completion session of the current buffer.")

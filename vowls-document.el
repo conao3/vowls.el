@@ -42,7 +42,8 @@
   "Seconds of idle time after which changes are sent to the servers.
 Changes are also sent before every request."
   :type 'number
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defvar-local vowls--servers nil
   "Servers attached to the current buffer, in order of priority.")

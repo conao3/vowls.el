@@ -39,14 +39,16 @@
 (defcustom vowls-xref-wait 1.0
   "Seconds `xref-find-definitions' waits for the servers while no input arrives."
   :type 'number
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-references-select nil
   "Non-nil means select the window of the references list.
 When nil, the source window stays selected so typing goes on while
 the servers search."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defvar vowls-references-functions nil
   "Abnormal hook called with (XREFS DONE) when references are shown.
@@ -427,24 +429,27 @@ Return `input' when input arrived first."
                   (vowls-token-cancel token))))
     (and (consp xrefs) xrefs)))
 
-(defun vowls--define-location-command (name feature method doc)
-  "Define the command NAME that jumps with FEATURE and METHOD, described by DOC."
-  (defalias name
-    (lambda ()
-      (interactive)
-      (let ((xrefs (vowls--xref-at (xref-backend-identifier-at-point 'vowls) feature method)))
-        (if xrefs
-            (xref-show-xrefs (lambda () xrefs) nil)
-          (user-error "[vowls] Nothing found"))))
-    doc))
+(defmacro vowls--define-location-command (name feature method doc)
+  "Define interactive command NAME jumping via FEATURE and METHOD with DOC."
+  `(defun ,name ()
+     ,doc
+     (interactive)
+     (let ((xrefs (vowls--xref-at (xref-backend-identifier-at-point 'vowls)
+                                  ,feature ,method)))
+       (if xrefs
+           (xref-show-xrefs (lambda () xrefs) nil)
+         (user-error "[vowls] Nothing found")))))
 
-(vowls--define-location-command 'vowls-find-type-definition :type-definition
+;;;###autoload (autoload 'vowls-find-type-definition "vowls-xref" "Show the type definition of the symbol at point." t)
+(vowls--define-location-command vowls-find-type-definition :type-definition
                                 :textDocument/typeDefinition
                                 "Show the type definition of the symbol at point.")
-(vowls--define-location-command 'vowls-find-implementation :implementation
+;;;###autoload (autoload 'vowls-find-implementation "vowls-xref" "Show the implementations of the symbol at point." t)
+(vowls--define-location-command vowls-find-implementation :implementation
                                 :textDocument/implementation
                                 "Show the implementations of the symbol at point.")
-(vowls--define-location-command 'vowls-find-declaration :declaration
+;;;###autoload (autoload 'vowls-find-declaration "vowls-xref" "Show the declaration of the symbol at point." t)
+(vowls--define-location-command vowls-find-declaration :declaration
                                 :textDocument/declaration
                                 "Show the declaration of the symbol at point.")
 

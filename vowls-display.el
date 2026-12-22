@@ -39,22 +39,26 @@
 (defcustom vowls-semantic-tokens t
   "Non-nil means paint the buffers with the semantic tokens of the servers."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-inlay-hints t
   "Non-nil means show the inlay hints of the servers."
   :type 'boolean
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-display-idle-time 0.3
   "Seconds of idle time after a change before tokens and hints are asked again."
   :type 'number
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defcustom vowls-max-file-watches 1000
   "Maximum number of directories watched for the servers."
   :type 'natnum
-  :group 'vowls)
+  :group 'vowls
+  :package-version '(vowls . "0.2.0"))
 
 (defface vowls-inlay-hint '((t :inherit shadow :height 0.9))
   "Face of inlay hints."
