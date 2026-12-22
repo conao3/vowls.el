@@ -7,3 +7,5 @@
 /result-*
 /.claude-dev
 /test-out/
+__pycache__/
+*.pyc

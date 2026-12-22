@@ -51,7 +51,7 @@ y=add
   "Wait until PREDICATE returns non-nil, at most SECONDS; return its value."
   (let ((deadline (+ (float-time) seconds)) value)
     (while (and (not (setq value (funcall predicate))) (< (float-time) deadline))
-      (if vow--jobs-head (vow--drain) (accept-process-output nil 0.05)))
+      (accept-process-output nil 0.05))
     value))
 
 (defun vowls-integration--run ()

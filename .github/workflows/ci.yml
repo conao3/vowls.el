@@ -12,6 +12,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     continue-on-error: ${{ matrix.allow_failure == true }}
     strategy:
       fail-fast: false
@@ -28,8 +29,13 @@ jobs:
         with:
           version: ${{ matrix.emacs_version }}
       - name: Install keg
+        env:
+          KEG_REV: 0dce43557e0cb78ee32e1448bdfedd53478fed8f
         run: |
-          git clone --depth 1 https://github.com/conao3/keg.el.git "$HOME/.keg"
+          git init "$HOME/.keg"
+          git -C "$HOME/.keg" remote add origin https://github.com/conao3/keg.el.git
+          git -C "$HOME/.keg" fetch --depth 1 origin "$KEG_REV"
+          git -C "$HOME/.keg" checkout --detach FETCH_HEAD
           echo "$HOME/.keg/bin" >> "$GITHUB_PATH"
 
       - name: Run checks
@@ -37,7 +43,11 @@ jobs:
 
   protocol:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.1.1
-      - run: nix develop --command make check-protocol
+      - name: Check flake
+        run: nix flake check
+      - name: Run Nix verification suite
+        run: nix develop --command make version-check check-protocol integration

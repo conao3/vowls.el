@@ -51,10 +51,30 @@
 
 (defun vowls-tests--wait-until (predicate &optional seconds)
   "Wait until PREDICATE returns non-nil, at most SECONDS; return its value."
-  (let ((deadline (+ (float-time) (or seconds 10))) value)
+  (let* ((timeout (or seconds 10))
+         (deadline (+ (float-time) timeout))
+         value)
     (while (and (not (setq value (funcall predicate))) (< (float-time) deadline))
       (accept-process-output nil 0.01))
-    value))
+    (or value
+        (funcall predicate)
+        (error "Timed out after %ss waiting for %S" timeout predicate))))
+
+(defun vowls-tests--references-object-p (object target &optional seen)
+  "Return non-nil if OBJECT transitively references TARGET."
+  (let ((seen (or seen (make-hash-table :test #'eq))))
+    (cond
+     ((eq object target) t)
+     ((gethash object seen) nil)
+     ((consp object)
+      (puthash object t seen)
+      (or (vowls-tests--references-object-p (car object) target seen)
+          (vowls-tests--references-object-p (cdr object) target seen)))
+     ((or (vectorp object) (closurep object) (recordp object))
+      (puthash object t seen)
+      (cl-loop for i below (length object)
+               unless (and (byte-code-function-p object) (= i 1))
+               thereis (vowls-tests--references-object-p (aref object i) target seen))))))
 
 (defmacro vowls-tests--with-buffer (contacts text &rest body)
   "Visit a file with TEXT that the servers of CONTACTS manage, and run BODY.
@@ -65,33 +85,48 @@ Point is at the start of the buffer.  The servers are shut down after."
           (vowls-server-programs (list (cons 'text-mode ,contacts)))
           (vowls-semantic-tokens nil)
           (vowls-inlay-hints nil)
-          (buffer nil))
+          (buffer nil)
+          (unhandled nil)
+          (body-ok nil)
+          (vow-unhandled-rejection-function
+           (lambda (vow) (push (vow-value vow) unhandled))))
      (with-temp-file file (insert ,text))
      (unwind-protect
-         (progn
-           (setq buffer (find-file-noselect file))
-           (with-current-buffer buffer
-             (text-mode)
-             (vowls-ensure)
-             (when vowls-tests--wait-for-open
-               (cl-assert (vowls-tests--wait-until
-                           (lambda () (= (length vowls--opened) (length vowls--servers))))))
-             (goto-char (point-min))
-             ,@body))
+         (prog1
+             (progn
+               (setq buffer (find-file-noselect file))
+               (with-current-buffer buffer
+                 (text-mode)
+                 (vowls-ensure)
+                 (when vowls-tests--wait-for-open
+                   (cl-assert (vowls-tests--wait-until
+                               (lambda () (= (length vowls--opened) (length vowls--servers))))))
+                 (goto-char (point-min))
+                 ,@body))
+           (setq body-ok t))
        (unwind-protect
            (when (buffer-live-p buffer)
              (with-current-buffer buffer
                (let ((servers vowls--servers))
                  (unwind-protect
-                     (dolist (server vowls--opened)
-                       (when (vowls-server-ready-p server)
-                         (cl-assert (equal (vowls-tests--server-text server)
-                                           (buffer-substring-no-properties (point-min) (point-max))))))
+                     (when body-ok
+                       (dolist (server vowls--opened)
+                         (when (vowls-server-ready-p server)
+                           (cl-assert (equal (vowls-tests--server-text server)
+                                             (buffer-substring-no-properties (point-min) (point-max)))))))
                    (set-buffer-modified-p nil)
                    (kill-buffer buffer)
                    (dolist (server servers)
                      (ignore-errors (delete-process (jsonrpc--process server))))))))
-         (delete-directory dir t)))))
+         (delete-directory dir t))
+       (accept-process-output nil 0.01)
+       (when body-ok
+         (cl-assert (null unhandled) nil "Unhandled vow rejections: %S" unhandled)
+         (when buffer
+           (let ((leaked (cl-remove-if-not
+                          (lambda (timer) (vowls-tests--references-object-p timer buffer))
+                          (append timer-list timer-idle-list))))
+             (cl-assert (null leaked) nil "Leaked timers referencing buffer: %S" leaked)))))))
 
 (defun vowls-tests--server-text (server)
   "Return the text of the current buffer as SERVER sees it."
@@ -103,7 +138,7 @@ Point is at the start of the buffer.  The servers are shut down after."
   (vowls-tests--wait (vowls-request server 'fake/log nil)))
 
 (defun vowls-tests--sync (encoding)
-  "Edit a buffer with wide characters and return whether a server with ENCODING agrees."
+  "Edit a buffer with wide characters and check server sync for ENCODING."
   (vowls-tests--with-buffer (list (vowls-tests--contact :encoding encoding))
       "a😀b\nあいう\n"
     (let ((server (car vowls--servers)))
@@ -240,17 +275,14 @@ Point is at the start of the buffer.  The servers are shut down after."
   (list :label label :sortText (or sort label)))
 
 (defun vowls-tests--complete (configs input)
-  "Complete INPUT with servers of CONFIGS; return (ELAPSED-FIRST CANDIDATES REQUESTS).
-ELAPSED-FIRST is how long the first capf call took, CANDIDATES the
-candidates once the answers arrived, and REQUESTS the number of
-completion requests each server received after typing one more
-character."
+  "Complete INPUT with servers of CONFIGS; return (CANDIDATES REQUESTS).
+CANDIDATES are the candidates once the answers arrived, and REQUESTS
+the number of completion requests each server received after typing
+one more character."
   (vowls-tests--with-buffer (mapcar (lambda (c) (apply #'vowls-tests--contact c)) configs)
       ""
     (insert input)
-    (let* ((t0 (float-time))
-           (capf (vowls-completion-at-point))
-           (elapsed (- (float-time) t0)))
+    (let ((capf (vowls-completion-at-point)))
       (vowls-tests--wait-until
        (lambda () (= (length (vowls--session-answers vowls--completion-session))
                      (length vowls--servers))))
@@ -258,39 +290,50 @@ character."
         (insert "e")
         (vowls-completion-at-point)
         ;; An incomplete answer is asked again once typing pauses.
-        (vowls-tests--wait-until (lambda () nil) (* 3 vowls-completion-requery-delay))
+        (when-let* ((timer (vowls--session-timer vowls--completion-session)))
+          (timer-event-handler timer))
         (vowls-tests--wait-until (lambda () (null (vowls--session-inflight vowls--completion-session))))
-        (list elapsed
-              (mapcar #'substring-no-properties candidates)
+        (list (mapcar #'substring-no-properties candidates)
               (mapcar (lambda (s) (cl-count "textDocument/completion"
                                             (plist-get (vowls-tests--log s) :methods)
                                             :test #'equal))
                       vowls--servers))))))
 
 (defun vowls-tests--complete-fast ()
-  "Return non-nil if the first capf call returned without waiting for a slow server."
-  (< (car (vowls-tests--complete
-           (list (list :delays '(:textDocument/completion 0.5)
-                       :completion (vector (vowls-tests--item "fred"))))
-           "fr"))
-     0.1))
+  "Return non-nil if capf returns while a held completion request is in flight."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :hold ["textDocument/completion"]
+                                  :completion (vector (vowls-tests--item "fred"))))
+      ""
+    (insert "fr")
+    (let* ((server (car vowls--servers))
+           (capf (vowls-completion-at-point))
+           (nonblocking (and capf
+                             (null (vowls--session-answers vowls--completion-session))
+                             (= (length (vowls--session-inflight vowls--completion-session)) 1))))
+      (vowls-tests--release server "textDocument/completion")
+      (vowls-tests--wait-until
+       (lambda () (= (length (vowls--session-answers vowls--completion-session)) 1)))
+      (and nonblocking
+           (equal (mapcar #'substring-no-properties (all-completions "" (nth 2 capf)))
+                  '("fred"))))))
 
 (cort-deftest vowls/completion
   '((:eq (vowls-tests--complete-fast) t)
     ;; Two servers: candidates of both, sorted by score then sortText.
-    (:equal (nth 1 (vowls-tests--complete
+    (:equal (nth 0 (vowls-tests--complete
                     (list (list :completion (vector (vowls-tests--item "frame" "2")
                                                     (vowls-tests--item "xfr")))
                           (list :completion (vector (vowls-tests--item "fred" "1"))))
                     "fr"))
             '("fred" "frame" "xfr"))
     ;; A complete answer is filtered locally: no new request when typing on.
-    (:equal (nth 2 (vowls-tests--complete
+    (:equal (nth 1 (vowls-tests--complete
                     (list (list :completion (vector (vowls-tests--item "fred"))))
                     "fr"))
             '(1))
     ;; An incomplete answer is asked again for the longer input.
-    (:equal (nth 2 (vowls-tests--complete
+    (:equal (nth 1 (vowls-tests--complete
                     (list (list :incomplete t :completion (vector (vowls-tests--item "fred"))))
                     "fr"))
             '(2))))
@@ -360,14 +403,19 @@ An edit at its start makes them stale.  Point must not move meanwhile."
   "Edit inside the region being formatted; return the text right after the answer."
   (vowls-tests--with-buffer
       (list (vowls-tests--contact
-             :delays '(:textDocument/formatting 0.3)
+             :hold ["textDocument/formatting"]
              :formatting (vector (vowls-tests--edit '(0 . 2) '(0 . 4) " "))))
       "fn  x()\n"
-    (vowls-format-buffer)
-    (goto-char 4)
-    (insert "Z")
-    (vowls-tests--wait-until (lambda () nil) 0.6)
-    (buffer-string)))
+    (let ((server (car vowls--servers)))
+      (vowls-format-buffer)
+      (vowls-tests--wait-until
+       (lambda () (seq-contains-p (plist-get (vowls-tests--log server) :methods)
+                                  "textDocument/formatting")))
+      (goto-char 4)
+      (insert "Z")
+      (vowls-tests--release server "textDocument/formatting")
+      (vowls-tests--wait-until (lambda () vowls--format-retry-timer) 3)
+      (buffer-string))))
 
 (defun vowls-tests--format-content-modified ()
   "Format with a server that drops the first request; return the text."
@@ -636,7 +684,7 @@ Return the number of references and whether the source window stayed selected."
                  t)))))
 
 (defun vowls-tests--format-on-save (late)
-  "Save with `vowls-format-on-save'; when LATE, edit after the formatting was computed.
+  "Save with `vowls-format-on-save'; when LATE, edit after formatting starts.
 Return the saved file and whether the buffer is unmodified."
   (vowls-tests--with-buffer
       (list (vowls-tests--contact :formatting (vector (vowls-tests--edit '(0 . 2) '(0 . 4) " "))))
@@ -885,7 +933,7 @@ When STARTING is non-nil, revert before didOpen."
 
 ;; VOWLS-02
 (defun vowls-tests--workspace-symbol-choice (nth)
-  "Return the candidates and the line of the xref after choosing the NTH workspace symbol."
+  "Return candidates and xref line after choosing the NTH workspace symbol."
   (vowls-tests--with-buffer
       (list (vowls-tests--contact :workspace_symbols [(:name "new" :containerName "A" :line 0)
                                                       (:name "new" :containerName "B" :line 1)]))
@@ -912,7 +960,7 @@ When STARTING is non-nil, revert before didOpen."
 
 ;; VOWLS-01
 (defun vowls-tests--set-visited-file-name ()
-  "Return the document notifications around a change of the visited file of a buffer."
+  "Return document notifications around a change of a buffer's visited file."
   (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
     (let* ((server (car vowls--servers))
            (old (plist-get (vowls-text-document) :uri)))
@@ -1037,7 +1085,7 @@ When EXIT is non-nil, kill the process before it answers."
             (length (and capf (vowls--session-answers vowls--completion-session)))))))
 
 (defun vowls-tests--resolve-on-exit (state &optional multiline)
-  "Complete a candidate with a resolve in STATE and return the buffer and request count.
+  "Complete a candidate with resolve in STATE; return buffer and request count.
 When MULTILINE is non-nil, the completion adds a line above the resolve edit."
   (vowls-tests--with-buffer
       (list (vowls-tests--contact :hold ["completionItem/resolve"]
@@ -1149,7 +1197,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 ;; VOWLS-03
 (defun vowls-tests--eldoc-restore (eldoc)
-  "Return the ElDoc state after `vowls-mode' turns on and off with `eldoc-mode' ELDOC."
+  "Return ElDoc state after `vowls-mode' toggles with `eldoc-mode' ELDOC."
   (let ((eldoc-documentation-strategy #'eldoc-documentation-default))
     (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
       (vowls-mode -1)
@@ -1427,7 +1475,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
     (:equal (vowls-tests--remotely (vowls-tests--remote-unvisited))
             (vowls-tests--both '(("last あ" 5 t) ("あ fred" 2 t) ("7" 4 t))))
     (:equal (vowls-tests--remotely (vowls-tests--remote-watch)) (vowls-tests--both '(3 t)))
-    (:equal (car (vowls-tests--remotely (vowls-tests--remote-commands))) 0)))
+    (:equal (vowls-tests--remotely (vowls-tests--remote-commands)) (vowls-tests--both 0))))
 
 (defun vowls-tests--vow-token ()
   "Return whether a vow token cancels a vowls request and vice versa."
@@ -1798,7 +1846,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (vowls-mode -1))
       (vowls-tests--release server "textDocument/codeAction")
       (let ((log (vowls-tests--log server)))
-        (vowls-tests--wait-until (lambda () (not (equal (buffer-string) "greet"))) 0.1)
+        (vowls-tests--wait (vow-delay 0))
         (list (buffer-string) (length (plist-get log :cancelled)))))))
 
 (cort-deftest vowls/code-action-abandon
@@ -2029,5 +2077,34 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 (cort-deftest vowls/unknown-server-request
   '((:equal (vowls-tests--unknown-server-request) '("2.0" "unknown-request" -32601 nil))))
+
+(defun vowls-tests--harness-catches-rejection ()
+  "Return non-nil if `vowls-tests--with-buffer' fails on an unhandled rejection."
+  (condition-case err
+      (progn
+        (vowls-tests--with-buffer (list (vowls-tests--contact)) "x"
+          (vow-rejected 'injected-unhandled)
+          t)
+        nil)
+    (error
+     (and (string-match-p "Unhandled vow rejections" (error-message-string err)) t))))
+
+(defun vowls-tests--harness-catches-timer ()
+  "Return non-nil if `vowls-tests--with-buffer' fails on a leaked buffer timer."
+  (let (leaked-timer)
+    (unwind-protect
+        (condition-case err
+            (progn
+              (vowls-tests--with-buffer (list (vowls-tests--contact)) "x"
+                (let ((buf (current-buffer)))
+                  (setq leaked-timer (run-at-time 60 nil (lambda () buf)))))
+              nil)
+          (error
+           (and (string-match-p "Leaked timers" (error-message-string err)) t)))
+      (when leaked-timer (cancel-timer leaked-timer)))))
+
+(cort-deftest vowls/harness-sanity
+  '((:eq (vowls-tests--harness-catches-rejection) t)
+    (:eq (vowls-tests--harness-catches-timer) t)))
 
 ;;; vowls-tests.el ends here

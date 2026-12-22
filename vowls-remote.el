@@ -112,34 +112,108 @@ INPUT is sent to it, followed by an empty line."
           reason))))))
 
 (defconst vowls--read-lines-script
-  "while IFS= read -r f && [ -n \"$f\" ]; do IFS= read -r s; printf '\\001\\n'; \
-sed -n \"$s\" \"$f\" 2>/dev/null; echo; done"
-  "Script printing lines of files.
-It reads a file name and a sed program for each file and prints a line
-with a control-a before the output of each of them.")
+  "while IFS= read -r f; do if [ -z \"$f\" ]; then printf '\\002\\n'; continue; fi; \
+IFS= read -r s; printf '\\001\\n'; sed -n \"$s\" \"$f\" 2>/dev/null; echo; done"
+  "Script printing lines of files over a persistent pipe.
+It reads pairs of file name and sed program, prints control-a before each
+file's output, and prints control-b when an empty line ends a batch.")
+
+(defvar vowls--remote-readers (make-hash-table :test #'equal)
+  "Map remote prefixes to persistent line-reader state plists.")
+
+(defun vowls--parse-remote-lines (output files)
+  "Parse `vowls--read-lines-script' OUTPUT for FILES."
+  (let ((lines (split-string output "\n"))
+        (remaining (copy-sequence files))
+        result)
+    (while lines
+      (let ((line (pop lines)))
+        (cond ((equal line "\1") (push (list (car (pop remaining))) result))
+              ((string-match-p "\\`[0-9]+\\'" line)
+               (push (cons (1- (string-to-number line))
+                           (string-remove-suffix "\r" (or (pop lines) "")))
+                     (cdar result))))))
+    (mapcar (lambda (cell) (cons (car cell) (nreverse (cdr cell)))) (nreverse result))))
+
+(defun vowls--ensure-remote-reader (remote)
+  "Return the persistent line-reader state for REMOTE, starting it if needed."
+  (let ((state (gethash remote vowls--remote-readers)))
+    (if (and state (process-live-p (plist-get state :process)))
+        state
+      (let* ((default-directory (concat remote "/"))
+             (entry (list :process nil :output "" :queue nil))
+             (proc
+              (vowls--make-process
+               :name (format "vowls-reader %s" remote)
+               :buffer nil
+               :noquery t
+               :connection-type 'pipe
+               :coding 'no-conversion
+               :command (list "/bin/sh" "-c" vowls--read-lines-script)
+               :filter
+               (lambda (_proc chunk)
+                 (let ((buf (concat (plist-get entry :output)
+                                    (if (multibyte-string-p chunk)
+                                        (encode-coding-string chunk 'no-conversion)
+                                      chunk)))
+                       pos)
+                   (while (setq pos (string-match "\2\r?\n" buf))
+                     (let ((end (match-end 0))
+                           (raw (substring buf 0 pos))
+                           (req (pop (plist-get entry :queue))))
+                       (setq buf (substring buf end))
+                       (when req
+                         (condition-case err
+                             (funcall (nth 1 req)
+                                      (vowls--parse-remote-lines
+                                       (decode-coding-string raw 'utf-8-unix)
+                                       (nth 0 req)))
+                           (error (funcall (nth 2 req) err))))))
+                   (plist-put entry :output buf)))
+               :sentinel
+               (lambda (p _event)
+                 (unless (process-live-p p)
+                   (when (eq (gethash remote vowls--remote-readers) entry)
+                     (remhash remote vowls--remote-readers))
+                   (let ((queue (plist-get entry :queue)))
+                     (plist-put entry :queue nil)
+                     (dolist (req queue)
+                       (funcall (nth 2 req)
+                                '(vowls-remote-failed "Remote reader exited")))))))))
+        (plist-put entry :process proc)
+        (puthash remote entry vowls--remote-readers)
+        entry))))
+
+(defun vowls--stop-remote-reader (remote)
+  "Stop the persistent line-reader process for REMOTE."
+  (when-let* ((entry (gethash remote vowls--remote-readers)))
+    (remhash remote vowls--remote-readers)
+    (let ((proc (plist-get entry :process)))
+      (when (process-live-p proc)
+        (ignore-errors (process-send-eof proc))
+        (ignore-errors (delete-process proc))))))
 
 (defun vowls--remote-lines (files)
   "Return a vow for the lines of FILES, files on one remote host.
 FILES is a list of (FILE . LINES) with zero-based line numbers.  The
 vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
-  (vow-then
-   (vowls--remote-run
-    (concat (file-remote-p (caar files)) "/")
-    vowls--read-lines-script
-    (mapconcat (pcase-lambda (`(,file . ,lines))
-                 (format "%s\n%s\n" (file-local-name file)
-                         (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
-                                    (sort (delete-dups (copy-sequence lines)) #'<) ";")))
-               files))
-   (lambda (output)
-     (let ((lines (split-string output "\n")) result)
-       (while lines
-         (let ((line (pop lines)))
-           (cond ((equal line "\1") (push (list (car (pop files))) result))
-                 ((string-match-p "\\`[0-9]+\\'" line)
-                  (push (cons (1- (string-to-number line)) (string-remove-suffix "\r" (pop lines)))
-                        (cdar result))))))
-       (mapcar (lambda (cell) (cons (car cell) (nreverse (cdr cell)))) result)))))
+  (let* ((remote (file-remote-p (caar files)))
+         (entry (vowls--ensure-remote-reader remote))
+         (proc (plist-get entry :process))
+         (payload
+          (concat
+           (mapconcat (pcase-lambda (`(,file . ,lines))
+                        (format "%s\n%s" (file-local-name file)
+                                (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
+                                           (sort (delete-dups (copy-sequence lines)) #'<) ";")))
+                      files "\n")
+           "\n\n")))
+    (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))
+      (plist-put entry :queue
+                 (nconc (plist-get entry :queue)
+                        (list (list files resolve reject))))
+      (process-send-string proc (encode-coding-string payload 'utf-8-unix))
+      vow)))
 
 (defconst vowls--watch-script
   "set --; while IFS= read -r d && [ -n \"$d\" ]; do set -- \"$@\" \"$d\"; done

@@ -461,6 +461,10 @@ Call `vowls-forget-partial-result-token' when the request is done."
       (vowls--drain-server-queue server)
       (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited status)
       (setf (vowls-server-buffers server) nil)
+      (when-let* ((remote (vowls-server-remote server)))
+        (unless (cl-some (lambda (s) (equal (vowls-server-remote s) remote))
+                         (vowls-servers))
+          (vowls--stop-remote-reader remote)))
       (force-mode-line-update t))))
 
 (defun vowls--server-key (project contact)
@@ -502,6 +506,8 @@ LANGUAGE-ID is the LSP language of the documents."
                :client-capabilities (plist-get plist :clientCapabilities)
                :initialization-options (plist-get plist :initializationOptions)))
         (puthash key server vowls--server-table)
+        (when-let* ((remote (vowls-server-remote server)))
+          (vowls--ensure-remote-reader remote))
         (vowls--initialize server)
         server))))
 

@@ -6,6 +6,8 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     keg.url = "github:conao3/keg.el";
+    elsmith.url = "github:conao3/rust-elsmith/28cbfa1edea4514b905fc7644b3377342db69eff";
+    elsmith.inputs.nixpkgs.follows = "nixpkgs";
     touchstone.url = "github:conao3/rust-lsp-touchstone/b47561b63e0826ef1fb095f0a3bf8d619eb6d637";
     touchstone.inputs.nixpkgs.follows = "nixpkgs";
     vow = {
@@ -46,6 +48,8 @@
                   "test-out"
                   "bench"
                   ".claude-dev"
+                  ".github"
+                  "docs"
                   "images"
                 ]);
             };
@@ -92,6 +96,8 @@
           };
         in
         {
+          checks.default = pkg;
+
           packages.default = pkgs.writeShellApplication {
             name = "vowls";
             text = ''exec ${emacsWithPackage}/bin/emacs -Q --eval "(require 'vowls)" "$@"'';
@@ -107,9 +113,11 @@
             packages = [
               emacs
               pkgs.gnumake
+              pkgs.jq
               pkgs.python3
               pkgs.ruff
               pkgs.ty
+              inputs.elsmith.packages.${system}.default
               inputs.keg.packages.${system}.default
               inputs.touchstone.packages.${system}.default
             ];
