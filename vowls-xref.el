@@ -232,7 +232,7 @@ PARAMS-FUNCTION returns the params of each attempt."
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql vowls)))
   "Return the symbol at point, keeping point in a text property."
   (let ((thing (or (thing-at-point 'symbol t) "")))
-    (propertize thing 'vowls-point (point-marker))))
+    (propertize thing 'vowls-point (point))))
 
 (defun vowls--wait (vow seconds)
   "Return the value of VOW within SECONDS while no input arrives, or `timeout'.
@@ -244,10 +244,13 @@ Return `input' when input arrived first."
 
 (defun vowls--xref-at (identifier feature method)
   "Return the xrefs of IDENTIFIER for FEATURE with METHOD, waiting a little."
-  (let* ((marker (get-text-property 0 'vowls-point identifier))
+  (let* ((pos (and (> (length identifier) 0)
+                   (get-text-property 0 'vowls-point identifier)))
          (token (vowls-token-create))
          (vow (save-excursion
-                (when marker (goto-char marker))
+                (when (and (integer-or-marker-p pos)
+                           (<= (point-min) pos (point-max)))
+                  (goto-char pos))
                 (vowls--request-all
                  feature method
                  (lambda (server)

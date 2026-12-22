@@ -79,6 +79,7 @@ It is called with no arguments and redraws the completion UI."
   "Candidates of one completion field."
   buffer
   (beg nil :documentation "Marker at the start of the field.")
+  (end nil :documentation "Marker at the end of the field, when after point.")
   (start-input "" :documentation "Input when the session started.")
   (answers nil :documentation "Alist of (SERVER . ANSWER) of the latest answers.")
   (inflight nil :documentation "Alist of (SERVER . TOKEN) of requests in flight.")
@@ -265,9 +266,12 @@ STRING and POINT give the input, used to highlight the candidates."
                                     (vowls--trigger-kind input server))))
                     :token token)
      (lambda (result)
-       (when (vowls--session-live-p session)
+       (if (not (vowls--session-live-p session))
+           (vowls-release-snapshot version buffer)
          (with-current-buffer buffer
            (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
+           (when-let* ((old (alist-get server (vowls--session-answers session))))
+             (vowls-release-snapshot (vowls--answer-version old) buffer))
            (let* ((items (if (vectorp result) result (plist-get result :items)))
                   (incomplete (and (listp result) (eq (plist-get result :isIncomplete) t)))
                   (now (or (vowls--session-input session) ""))
@@ -290,6 +294,7 @@ STRING and POINT give the input, used to highlight the candidates."
                                                   vowls--completion-visible)))
                (funcall vowls-completion-refresh-function))))))
      (lambda (reason)
+       (vowls-release-snapshot version buffer)
        (when (vowls--session-live-p session)
          (with-current-buffer buffer
            (setf (alist-get server (vowls--session-inflight session) nil 'remove) nil)
@@ -402,8 +407,14 @@ seconds without typing, or at once when NOW is non-nil."
   (dolist (entry (vowls--session-inflight session))
     (vowls-token-cancel (cdr entry)))
   (setf (vowls--session-inflight session) nil)
+  (let ((buffer (vowls--session-buffer session)))
+    (dolist (entry (vowls--session-answers session))
+      (vowls-release-snapshot (vowls--answer-version (cdr entry)) buffer)))
   (when-let* ((resolve (vowls--session-first-answer session)))
     (funcall resolve nil))
+  (when-let* ((end (vowls--session-end session)))
+    (set-marker end nil)
+    (setf (vowls--session-end session) nil))
   (set-marker (vowls--session-beg session) nil))
 
 
@@ -505,7 +516,10 @@ FIELD-END defaults to point.  ANSWER records the original request line."
                      (if answer (vowls--completion-region range server answer)
                        (vowls-lsp-range-to-region range server))))
          (beg (or (car region) start))
-         (end (or (cdr region) field-end (point))))
+         (end (or (cdr region)
+                  (and field-end
+                       (if (markerp field-end) (marker-position field-end) field-end))
+                  (point))))
     (goto-char beg)
     (delete-region beg end)
     (if (and snippet (fboundp 'yas-expand-snippet))
@@ -533,14 +547,17 @@ FIELD-END defaults to point.  ANSWER records the original request line."
                        (vowls-server-capable-p server :completionProvider :resolveProvider)))
               ;; Apply the edits that resolving brings when they arrive,
               ;; moved over the typing since.
-              (let ((version (or version (vowls-snapshot))))
+              (let ((version (if version (vowls-retain-snapshot version) (vowls-snapshot))))
                 (vowls-ignore-cancelled
-                 (vow-then (vowls--completion-resolve candidate (vowls--session-resolved session))
-                           (lambda (r)
-                             (when-let* ((late (plist-get r :additionalTextEdits)))
-                               (when (buffer-live-p buffer)
-                                 (with-current-buffer buffer
-                                   (vowls-apply-text-edits late server version)))))))))))
+                 (vow-finally
+                  (vow-then (vowls--completion-resolve candidate (vowls--session-resolved session))
+                            (lambda (r)
+                              (when-let* ((late (plist-get r :additionalTextEdits)))
+                                (when (buffer-live-p buffer)
+                                  (with-current-buffer buffer
+                                    (vowls-apply-text-edits late server version))))))
+                  (lambda ()
+                    (vowls-release-snapshot version buffer))))))))
           (when-let* ((command (plist-get resolved :command)))
             (vowls-ignore-cancelled
              (vowls--execute-command server (plist-get command :command)
@@ -585,21 +602,30 @@ arrive."
                   (vow-wait-while-no-input vow vowls-completion-wait)
                 ((vow-interrupted vow-timeout) nil))
             (setf (vowls--session-first-answer session) nil))))
-      (list beg (point) (vowls--completion-table session)
-            :annotation-function #'vowls--completion-annotation
-            :company-kind #'vowls--completion-kind
-            :company-doc-buffer (vowls--completion-doc-buffer session)
-            :company-deprecated
-            (lambda (c)
-              (let ((item (get-text-property 0 'vowls-item c)))
-                (or (eq (plist-get item :deprecated) t)
-                    (seq-contains-p (plist-get item :tags) 1))))
-            :exit-function (vowls--completion-exit session
-                                                    (when (< (point) end) (copy-marker end t)))
-            ;; After a trigger character, complete whatever the length
-            ;; of the input, as Eglot and lsp-mode do.
-            :company-prefix-length (and (vowls--after-trigger-p beg) t)
-            :exclusive 'no))))
+      (let ((end-marker (vowls--session-end session)))
+        (if (< (point) end)
+            (if end-marker
+                (set-marker end-marker end)
+              (setq end-marker (copy-marker end t))
+              (setf (vowls--session-end session) end-marker))
+          (when end-marker
+            (set-marker end-marker nil)
+            (setq end-marker nil)
+            (setf (vowls--session-end session) nil)))
+        (list beg (point) (vowls--completion-table session)
+              :annotation-function #'vowls--completion-annotation
+              :company-kind #'vowls--completion-kind
+              :company-doc-buffer (vowls--completion-doc-buffer session)
+              :company-deprecated
+              (lambda (c)
+                (let ((item (get-text-property 0 'vowls-item c)))
+                  (or (eq (plist-get item :deprecated) t)
+                      (seq-contains-p (plist-get item :tags) 1))))
+              :exit-function (vowls--completion-exit session end-marker)
+              ;; After a trigger character, complete whatever the length
+              ;; of the input, as Eglot and lsp-mode do.
+              :company-prefix-length (and (vowls--after-trigger-p beg) t)
+              :exclusive 'no)))))
 
 
 ;;; Corfu

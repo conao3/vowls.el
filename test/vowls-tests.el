@@ -117,7 +117,7 @@ Point is at the start of the buffer.  The servers are shut down after."
                    (set-buffer-modified-p nil)
                    (kill-buffer buffer)
                    (dolist (server servers)
-                     (ignore-errors (delete-process (jsonrpc--process server))))))))
+                     (ignore-errors (delete-process (vowls--server-process server))))))))
          (delete-directory dir t))
        (accept-process-output nil 0.01)
        (when body-ok
@@ -1019,7 +1019,7 @@ When EXIT is non-nil, kill the process before it answers."
         (vowls-server-when-ready bad (lambda () (error "Test queue callback")))
         (let ((request (vow-all-settled (list (vowls-request bad 'fake/log nil))))
               (all (vowls--request-all :hover :textDocument/hover #'vowls-position-params)))
-          (if exit (delete-process (jsonrpc--process bad))
+          (if exit (delete-process (vowls--server-process bad))
             (vowls-tests--release bad "initialize"))
           (list (car (plist-get (car (vowls-tests--wait request)) :reason))
                 (eq good (caar (vowls-tests--wait all)))
@@ -1068,7 +1068,7 @@ When EXIT is non-nil, kill the process before it answers."
               (vowls-mode -1)
               (vowls-tests--release server "initialize")
               (plist-get (vowls-tests--log server) :opened))
-          (delete-process (jsonrpc--process server)))))))
+          (delete-process (vowls--server-process server)))))))
 
 (cort-deftest vowls/startup
   '((:equal (vowls-tests--startup-failure nil) '(vowls-server-exited t exited nil 0 nil vowls-server-exited))
@@ -1607,7 +1607,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                 (vowls-ensure)
                 (cl-assert (equal vowls--opened (list server))))
               (puthash key (list (- (float-time) 61)) vowls--reconnect-attempts)
-              (delete-process (jsonrpc--process server))
+              (delete-process (vowls--server-process server))
               (insert "x")
               (cl-assert (vowls-tests--wait-until
                           (lambda () (and vowls--opened (not (memq server vowls--opened)))) 3))
@@ -1623,7 +1623,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                                   (eq replacement (car vowls--opened))))
                      (synced (equal (vowls-tests--server-text replacement) "xabc\n"))
                      (reported (and (vowls-tests--wait-until #'flymake-diagnostics 2) t)))
-                (delete-process (jsonrpc--process replacement))
+                (delete-process (vowls--server-process replacement))
                 (cl-assert (vowls-tests--wait-until
                             (lambda () (eq (vowls-server-status replacement) 'exited)) 2))
                 (let ((limited (and (= (length (gethash key vowls--reconnect-attempts)) 1)
@@ -1642,7 +1642,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
         (vowls--reconnect-attempts (make-hash-table :test #'equal)))
     (vowls-tests--with-buffer (list (vowls-tests--contact)) "abc\n"
       (let ((server (car vowls--servers)))
-        (if intentional (vowls-server-shutdown server) (delete-process (jsonrpc--process server)))
+        (if intentional (vowls-server-shutdown server) (delete-process (vowls--server-process server)))
         (cl-assert (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2))
         (hash-table-count vowls--reconnect-attempts)))))
 
@@ -1679,8 +1679,8 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                       (with-current-buffer other
                         (and vowls-mode (equal vowls--opened (list keep)))))))
           (when (buffer-live-p other) (kill-buffer other))
-          (when (process-live-p (jsonrpc--process old))
-            (delete-process (jsonrpc--process old))))))))
+          (when (process-live-p (vowls--server-process old))
+            (delete-process (vowls--server-process old))))))))
 
 (cort-deftest vowls/change-servers
   '((:equal (vowls-tests--change-servers) '(t "original edit" t ("hint") "other" t))))
@@ -1690,7 +1690,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
   (vowls-tests--with-buffer
       (list (vowls-tests--contact :name "first") (vowls-tests--contact :name "second"))
       "abc"
-    (cl-loop for getter in (list (lambda (server) (process-buffer (jsonrpc--process server)))
+    (cl-loop for getter in (list (lambda (server) (process-buffer (vowls--server-process server)))
                                  #'jsonrpc-stderr-buffer #'jsonrpc-events-buffer)
              collect (let ((buffers (mapcar getter vowls--servers)))
                        (and (cl-every #'buffer-live-p buffers)
@@ -1703,7 +1703,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
   "Return non-nil if shutdown stops a server which ignores exit."
   (vowls-tests--with-buffer (list (vowls-tests--contact :ignore_exit t)) "abc"
     (let* ((server (car vowls--servers))
-           (process (jsonrpc--process server)))
+           (process (vowls--server-process server)))
       (vowls-server-shutdown server)
       (and (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 4)
            (not (process-live-p process))))))
@@ -1791,7 +1791,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
       (vowls--semantic-request)
       (cl-assert (vowls-tests--wait-until (lambda () (plist-get vowls--semantic :data)) 2))
       (let ((server (car vowls--servers)))
-        (delete-process (jsonrpc--process server))
+        (delete-process (vowls--server-process server))
         (cl-assert (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 2))
         (plist-get vowls--semantic :data)))))
 
@@ -2209,7 +2209,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
             (let ((s vowls--servers))
               (set-buffer-modified-p nil)
               (kill-buffer unrelated-buf)
-              (dolist (srv s) (ignore-errors (delete-process (jsonrpc--process srv)))))))
+              (dolist (srv s) (ignore-errors (delete-process (vowls--server-process srv)))))))
         (delete-directory unrelated-dir t)))))
 
 (defun vowls-tests--full-format-preserves-positions ()
@@ -2388,5 +2388,260 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
               (nil ("textDocument/didOpen" "textDocument/didClose"))))
     (:equal (vowls-tests--unvisited-cleanup-and-ontype)
             '((nil 0 nil nil) "fn main() {\n    "))))
+
+;;; Batch 3 regression tests (P-12 to P-15)
+
+(defun vowls-tests--dir-locals-configuration ()
+  "Verify dir-local `eglot-workspace-configuration' and `scopeUri' lookup."
+  (let* ((proj-dir (make-temp-file "vowls-dirloc-" t))
+         (sub-dir (expand-file-name "sub" proj-dir))
+         (root-file (expand-file-name "test.txt" proj-dir))
+         (sub-file (expand-file-name "child.txt" sub-dir))
+         (vowls-workspace-configuration nil)
+         (vowls-server-programs (list (cons 'text-mode (list (vowls-tests--contact)))))
+         buf)
+    (make-directory sub-dir t)
+    (with-temp-file (expand-file-name ".dir-locals.el" proj-dir)
+      (insert "((text-mode . ((eglot-workspace-configuration . (:fake (:root 1 :nested (:flag t)))))))"))
+    (with-temp-file (expand-file-name ".dir-locals.el" sub-dir)
+      (insert "((text-mode . ((eglot-workspace-configuration . (:fake (:root 2 :nested (:flag :json-false)))))))"))
+    (with-temp-file root-file (insert "hello\n"))
+    (with-temp-file sub-file (insert "sub\n"))
+    (unwind-protect
+        (progn
+          (setq buf (find-file-noselect root-file))
+          (with-current-buffer buf
+            (text-mode)
+            (vowls-ensure)
+            (cl-assert (vowls-tests--wait-until (lambda () vowls--opened)))
+            (let* ((server (car vowls--servers))
+                   (id "cfg-1")
+                   (items (vector (list :section "fake.root")
+                                  (list :scopeUri (vowls-path-to-uri sub-file)
+                                        :section "fake.root")
+                                  (list :scopeUri (vowls-path-to-uri root-file)
+                                        :section "fake.nested.flag")))
+                   reply)
+              (vowls-tests--wait
+               (vowls-request server 'fake/request
+                              (list :id id
+                                    :method "workspace/configuration"
+                                    :params (list :items items))))
+              (cl-assert
+               (vowls-tests--wait-until
+                (lambda ()
+                  (setq reply
+                        (seq-find (lambda (r) (equal (plist-get r :id) id))
+                                  (plist-get (vowls-tests--log server) :responses))))))
+              (let ((configs (plist-get (vowls-tests--log server) :configurations)))
+                (list (and (> (length configs) 0)
+                           (plist-get (aref configs 0) :settings))
+                      (plist-get reply :result))))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (let ((servers vowls--servers))
+            (set-buffer-modified-p nil)
+            (kill-buffer buf)
+            (dolist (s servers)
+              (ignore-errors (delete-process (vowls--server-process s)))))))
+      (delete-directory proj-dir t))))
+
+(defun vowls-tests--process-children (pid)
+  "Return child PIDs of PID read from `/proc', or nil."
+  (when (integerp pid)
+    (let ((children-file (format "/proc/%d/task/%d/children" pid pid)))
+      (when (file-readable-p children-file)
+        (with-temp-buffer
+          (insert-file-contents children-file)
+          (mapcar #'string-to-number (split-string (buffer-string) " " t)))))))
+
+(defun vowls-tests--watch-cleanup ()
+  "Verify remote watch cleans up child processes and polling temp dirs."
+  (let* ((watch-dir (make-temp-file "vowls-watch-dir-" t))
+         (watch-tmp (make-temp-file "vowls-watch-tmp-" t))
+         (bin-dir (make-temp-file "vowls-watch-bin-" t))
+         (server-dummy (make-symbol "watch-srv"))
+         (key-a (cons server-dummy "a"))
+         (key-b (cons server-dummy "b")))
+    (unwind-protect
+        (progn
+          (dolist (tool '("sh" "mktemp" "stat" "find" "awk" "mv" "sleep" "cat" "rm" "kill"))
+            (when-let* ((src (executable-find tool)))
+              (make-symbolic-link src (expand-file-name tool bin-dir) t)))
+          (let* ((proc-a (vowls--remote-watch (list (concat "/vowlsdirect::" watch-dir)) #'ignore))
+                 (pid-a (process-id proc-a))
+                 (kids-a (vowls-tests--wait-until
+                          (lambda () (vowls-tests--process-children pid-a)) 3)))
+            (puthash key-a (list proc-a) vowls--file-watches)
+            (vowls--unregister-watches key-a)
+            (vowls-tests--wait-until
+             (lambda ()
+               (and (not (process-live-p proc-a))
+                    (cl-notany (lambda (p) (file-exists-p (format "/proc/%d" p))) kids-a)))
+             3))
+          (let* ((process-environment
+                  (cons (concat "TMPDIR=" watch-tmp)
+                        (cons (concat "PATH=" bin-dir)
+                              process-environment)))
+                 (proc-b (let ((default-directory watch-dir))
+                           (make-process
+                            :name "vowls-watch-poll"
+                            :buffer nil
+                            :noquery t
+                            :connection-type 'pipe
+                            :coding 'utf-8-unix
+                            :command (list (expand-file-name "sh" bin-dir) "-c" vowls--watch-script)))))
+            (process-send-string proc-b (concat watch-dir "\n\n"))
+            (let* ((created-tmp
+                    (vowls-tests--wait-until
+                     (lambda () (directory-files watch-tmp nil "\\`tmp\\.")) 3))
+                   (pid-b (process-id proc-b))
+                   (kids-b (vowls-tests--wait-until
+                            (lambda () (vowls-tests--process-children pid-b)) 3)))
+              (puthash key-b (list proc-b) vowls--file-watches)
+              (vowls--unregister-watches key-b)
+              (vowls-tests--wait-until
+               (lambda ()
+                 (and (not (process-live-p proc-b))
+                      (null (directory-files watch-tmp nil "\\`tmp\\."))
+                      (cl-notany (lambda (p) (file-exists-p (format "/proc/%d" p))) kids-b)))
+               3)
+              (list (and created-tmp t)
+                    (and kids-b t)
+                    (directory-files watch-tmp nil "\\`tmp\\.")))))
+      (remhash key-a vowls--file-watches)
+      (remhash key-b vowls--file-watches)
+      (delete-directory bin-dir t)
+      (delete-directory watch-tmp t)
+      (delete-directory watch-dir t))))
+
+(defun vowls-tests--lifecycle-and-hook-isolation ()
+  "Verify hook error isolation, output-buffer cleanup and shutdown reconnect."
+  (let ((vowls-autoreconnect 2)
+        (vowls--reconnect-attempts (make-hash-table :test #'equal))
+        (bad-hook (lambda (&rest _) (error "User hook boom"))))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :on_type_formatting []
+               :completion [(:label "fred")]
+               :diagnostics (vector (list :range (vowls-tests--range 0)
+                                          :message "err" :severity 1))))
+        "fr\n"
+      (add-hook 'vowls-server-notification-functions bad-hook)
+      (unwind-protect
+          (let ((first-server (car vowls--servers)))
+            (vowls-tests--wait-until (lambda () vowls--diagnostics) 2)
+            (vowls--on-type-server)
+            (goto-char 3)
+            (vowls-completion-at-point)
+            (vowls-tests--wait-until
+             (lambda () (and vowls--completion-session
+                             (vowls--session-answers vowls--completion-session)))
+             2)
+            (delete-process (vowls--server-process first-server))
+            (let ((cleared-on-crash (and (null vowls--completion-session)
+                                         (null vowls--on-type-triggers)
+                                         (null (assq first-server vowls--diagnostics)))))
+              (let ((log-before vowls--change-log-length))
+                (insert "z")
+                (cl-assert (= vowls--change-log-length log-before))
+                (cl-assert (null vowls--send-timer)))
+              (vowls-tests--wait-until
+               (lambda () (and vowls--opened (not (memq first-server vowls--opened))))
+               3)
+              (let ((pat (format "\\` \\*vowls: .*%s.* output\\*\\'"
+                                 (regexp-quote (file-name-nondirectory
+                                                (directory-file-name dir))))))
+                (dotimes (_ 3)
+                  (vowls-shutdown)
+                  (vowls-tests--wait-until
+                   (lambda ()
+                     (null (cl-remove-if-not
+                            (lambda (b) (string-match-p pat (buffer-name b)))
+                            (buffer-list))))
+                   2)
+                  (vowls-ensure)
+                  (vowls-tests--wait-until (lambda () vowls--opened) 2)))
+              (let ((ver-before vowls--version))
+                (insert "!")
+                (let ((ver-edited vowls--version))
+                  (vowls-shutdown)
+                  (let ((after-shutdown
+                         (list (> vowls--version ver-edited)
+                               (> ver-edited ver-before)
+                               vowls--change-log
+                               vowls--change-log-length
+                               vowls--uri-cache
+                               (hash-table-count vowls--reconnect-attempts)
+                               vowls-mode)))
+                    (vowls-reconnect)
+                    (vowls-tests--wait-until (lambda () (and vowls-mode vowls--opened)) 3)
+                    (list cleared-on-crash after-shutdown (and vowls-mode t)))))))
+        (remove-hook 'vowls-server-notification-functions bad-hook)))))
+
+(defun vowls-tests--markers-timers-exited-and-snapshots ()
+  "Verify marker reuse/free, single timer, server-exited and snapshot release."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact
+             :hold ["textDocument/hover"]
+             :completion [(:label "foobar")]
+             :formatting (vector (vowls-tests--edit '(0 . 0) '(0 . 6) "FOOBAR"))
+             :range_formatting (vector (vowls-tests--edit '(0 . 0) '(0 . 6) "foobar"))))
+      "foobar\n"
+    (let* ((server (car vowls--servers))
+           (ident (xref-backend-identifier-at-point 'vowls))
+           (point-prop (get-text-property 0 'vowls-point ident))
+           (_ (goto-char 3))
+           (_ (vowls-completion-at-point))
+           (session vowls--completion-session)
+           (end-m1 (vowls--session-end session))
+           (_ (vowls-completion-at-point))
+           (end-m2 (vowls--session-end session))
+           (_ (vowls-tests--wait-until (lambda () (vowls--session-answers session)) 2)))
+      (vowls--completion-abandon session)
+      (setq vowls--completion-session nil)
+      (let ((comp-clean (list (eq end-m1 end-m2)
+                              (marker-buffer end-m1)
+                              vowls--snapshots)))
+        (vowls-format-buffer)
+        (vowls-tests--wait-until (lambda () (string-prefix-p "FOOBAR" (buffer-string))) 2)
+        (let ((snap-after-buf vowls--snapshots))
+          (vowls-format-region 1 7)
+          (vowls-tests--wait-until (lambda () (string-prefix-p "foobar" (buffer-string))) 2)
+          (vowls-tests--wait (vow-delay 0))
+          (let ((after-region (list vowls--format-markers vowls--snapshots)))
+            (let* ((tok (vowls-token-create))
+                   (timed (vowls-request server :textDocument/hover
+                                         (vowls-position-params server)
+                                         :token tok :timeout 30)))
+              (vowls-token-cancel tok)
+              (condition-case nil (vowls-tests--wait timed 1) (vowls-cancelled nil))
+              (let ((cont-after-cancel (length (jsonrpc--continuations server)))
+                    (vowls-autoreconnect nil)
+                    (inflight (vowls-request server :textDocument/hover
+                                             (vowls-position-params server))))
+                (vowls-tests--wait-until
+                 (lambda () (= (length (jsonrpc--continuations server)) 1)) 2)
+                (delete-process (vowls--server-process server))
+                (let ((death-reason
+                       (condition-case err
+                           (vowls-tests--wait inflight 2)
+                         (error (car err)))))
+                  (list (integerp point-prop)
+                        comp-clean
+                        snap-after-buf
+                        after-region
+                        cont-after-cancel
+                        death-reason))))))))))
+
+(cort-deftest vowls/batch3-lifecycle
+  '((:equal (vowls-tests--dir-locals-configuration)
+            '((:fake (:root 1 :nested (:flag t))) [1 2 t]))
+    (:equal (vowls-tests--watch-cleanup)
+            '(t t nil))
+    (:equal (vowls-tests--lifecycle-and-hook-isolation)
+            '(t (t t nil 0 nil 0 nil) t))
+    (:equal (vowls-tests--markers-timers-exited-and-snapshots)
+            '(t (t nil nil) nil (nil nil) 0 vowls-server-exited))))
 
 ;;; vowls-tests.el ends here

@@ -796,6 +796,21 @@ Directories are added a few at a time from timers."
         (vowls--watch-directories server key (delete-dups (apply #'append groups))
                                   rules token))))))
 
+(defun vowls--stop-watch-process (process)
+  "Stop watch PROCESS cleanly via EOF and SIGTERM, force-deleting if stuck."
+  (when (process-live-p process)
+    (let ((timer (run-at-time 1.0 nil
+                              (lambda ()
+                                (when (process-live-p process)
+                                  (ignore-errors (delete-process process)))))))
+      (set-process-sentinel
+       process
+       (lambda (proc _event)
+         (unless (process-live-p proc)
+           (cancel-timer timer)))))
+    (ignore-errors (process-send-eof process))
+    (ignore-errors (signal-process process 'TERM))))
+
 (defun vowls--watch-directories (server key dirs rules token)
   "Watch DIRS for SERVER under KEY for changes matching RULES until TOKEN cancels."
   (when (and dirs (vowls-server-live-p server) (not (vow-token-cancelled token)))
@@ -807,7 +822,7 @@ Directories are added a few at a time from timers."
                                 (unless (vow-token-cancelled token)
                                   (vowls--file-changed server (list nil action file) rules))))))
           (if (vow-token-cancelled token)
-              (delete-process process)
+              (vowls--stop-watch-process process)
             (push process (gethash key vowls--file-watches))))
       (vowls--add-watches server key dirs rules token))))
 
@@ -856,7 +871,9 @@ Directories are added a few at a time from timers."
   (remhash key vowls--file-watch-tokens)
   (dolist (d (gethash key vowls--file-watches))
     (ignore-errors
-      (if (processp d) (delete-process d) (file-notify-rm-watch d))))
+      (if (processp d)
+          (vowls--stop-watch-process d)
+        (file-notify-rm-watch d))))
   (remhash key vowls--file-watches))
 
 (defun vowls--watch-notification (server method params)

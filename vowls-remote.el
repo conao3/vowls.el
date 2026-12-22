@@ -217,7 +217,16 @@ vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
       vow)))
 
 (defconst vowls--watch-script
-  "set --; while IFS= read -r d && [ -n \"$d\" ]; do set -- \"$@\" \"$d\"; done
+  "pid=; t=; parent=$$
+cleanup() {
+  trap - EXIT INT TERM HUP PIPE
+  [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null
+  [ -n \"$t\" ] && rm -rf \"$t\"
+}
+on_sig() { cleanup; exit 0; }
+trap cleanup EXIT
+trap on_sig INT TERM HUP PIPE
+set --; while IFS= read -r d && [ -n \"$d\" ]; do set -- \"$@\" \"$d\"; done
 if command -v inotifywait >/dev/null 2>&1; then
 inotifywait -mq -e create,modify,moved_from,moved_to,delete --format '%e %w/%f' \"$@\" </dev/null & pid=$!
 else
@@ -225,12 +234,12 @@ t=$(mktemp -d) || exit 1
 if stat -c %Y / >/dev/null 2>&1; then fmt='-c'; arg='%Y %s %n'; else fmt='-f'; arg='%m %z %N'; fi
 snap() { find \"$@\" -maxdepth 1 -type f -exec stat \"$fmt\" \"$arg\" {} + 2>/dev/null; }
 snap \"$@\" >\"$t/a\"
-( while sleep 2; do snap \"$@\" >\"$t/b\"; awk '{ p = $0; sub(/^[^ ]* [^ ]* /, \"\", p) }
+( spid=; sub_cleanup() { trap - EXIT INT TERM HUP PIPE; [ -n \"$spid\" ] && kill \"$spid\" 2>/dev/null; [ -n \"$t\" ] && rm -rf \"$t\"; exit 0; }; trap sub_cleanup EXIT INT TERM HUP PIPE; while [ -d \"$t\" ] && kill -0 \"$parent\" 2>/dev/null; do sleep 2 >/dev/null 2>&1 & spid=$!; wait \"$spid\" 2>/dev/null; spid=; [ -d \"$t\" ] && kill -0 \"$parent\" 2>/dev/null || break; snap \"$@\" >\"$t/b\"; awk '{ p = $0; sub(/^[^ ]* [^ ]* /, \"\", p) }
 FILENAME == ARGV[1] { old[p] = $0; next }
 { if (!(p in old)) print \"CREATE \" p; else { if (old[p] != $0) print \"MODIFY \" p; delete old[p] } }
 END { for (p in old) print \"DELETE \" p }' \"$t/a\" \"$t/b\"; mv \"$t/b\" \"$t/a\"; done ) </dev/null & pid=$!
 fi
-cat >/dev/null; kill $pid 2>/dev/null; [ -n \"$t\" ] && rm -rf \"$t\""
+cat >/dev/null; cleanup"
   "Script printing the changes of the files in the directories it reads.
 It ends when its input does.")
 

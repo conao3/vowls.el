@@ -343,7 +343,7 @@ END leaves the region before it."
   "Remember the LSP positions of BEG and END before they change.
 An error here would make Emacs drop the hook, so an error only makes
 the next change send the whole document."
-  (when vowls--servers
+  (when (cl-some #'vowls-server-live-p vowls--servers)
     (condition-case err
         (let ((tick (buffer-chars-modified-tick)))
           (if (and vowls--last-tick (/= vowls--last-tick tick))
@@ -368,7 +368,7 @@ the next change send the whole document."
 
 (defun vowls--after-change (beg end old-len)
   "Record the change of OLD-LEN characters at BEG to END."
-  (when vowls--servers
+  (when (cl-some #'vowls-server-live-p vowls--servers)
     (cl-incf vowls--version)
     (let ((tick (buffer-chars-modified-tick)))
       (setq vowls--last-tick tick)
@@ -427,14 +427,13 @@ the next change send the whole document."
 
 (defun vowls--close-document (server)
   "Close the document of the current buffer in SERVER."
-  (when (memq server vowls--opened)
-    (when (jsonrpc-running-p server)
-      (jsonrpc-notify server :textDocument/didClose
-                      (list :textDocument (vowls--opened-text-document))))
-    (setf (vowls-server-buffers server)
-          (delq (current-buffer) (vowls-server-buffers server)))
-    (setq vowls--opened (delq server vowls--opened)
-          vowls--server-versions (assq-delete-all server vowls--server-versions))))
+  (when (and (memq server vowls--opened) (jsonrpc-running-p server))
+    (jsonrpc-notify server :textDocument/didClose
+                    (list :textDocument (vowls--opened-text-document))))
+  (setf (vowls-server-buffers server)
+        (delq (current-buffer) (vowls-server-buffers server)))
+  (setq vowls--opened (delq server vowls--opened)
+        vowls--server-versions (assq-delete-all server vowls--server-versions)))
 
 (defun vowls--did-close ()
   "Close the document of the current buffer in its servers."
@@ -569,18 +568,44 @@ overlaps such a change, and t otherwise."
 (defvar-local vowls--snapshots nil
   "Alist of (VERSION . TEXT) of document texts kept for edits that arrive late.")
 
+(defvar-local vowls--snapshot-counts nil
+  "Alist of (VERSION . COUNT) of active holds on `vowls--snapshots'.")
+
 (defun vowls-snapshot ()
   "Keep the text of the current version and return the version.
-Call this before a request whose answer edits the buffer, so the
-answer can be applied after later changes."
+Call `vowls-release-snapshot' once the request using this snapshot settles."
   (unless (assq vowls--version vowls--snapshots)
     (push (cons vowls--version (save-restriction
                                  (widen)
                                  (buffer-substring-no-properties (point-min) (point-max))))
           vowls--snapshots)
     (when (> (length vowls--snapshots) 4)
-      (setq vowls--snapshots (seq-take vowls--snapshots 4))))
+      (let ((unheld (cl-find-if (lambda (entry)
+                                  (<= (or (alist-get (car entry) vowls--snapshot-counts) 0) 0))
+                                (reverse vowls--snapshots))))
+        (if unheld
+            (setq vowls--snapshots (assq-delete-all (car unheld) vowls--snapshots)
+                  vowls--snapshot-counts (assq-delete-all (car unheld) vowls--snapshot-counts))
+          (setq vowls--snapshots (seq-take vowls--snapshots 4))))))
+  (cl-incf (alist-get vowls--version vowls--snapshot-counts 0))
   vowls--version)
+
+(defun vowls-retain-snapshot (version)
+  "Increment the hold count of snapshot VERSION in the current buffer."
+  (when (assq version vowls--snapshots)
+    (cl-incf (alist-get version vowls--snapshot-counts 0)))
+  version)
+
+(defun vowls-release-snapshot (version &optional buffer)
+  "Release one hold on snapshot VERSION in BUFFER or the current buffer."
+  (let ((buf (or buffer (current-buffer))))
+    (when (and (integerp version) (buffer-live-p buf))
+      (with-current-buffer buf
+        (when-let* ((cell (assq version vowls--snapshot-counts)))
+          (if (> (cl-decf (cdr cell)) 0)
+              nil
+            (setq vowls--snapshot-counts (assq-delete-all version vowls--snapshot-counts)
+                  vowls--snapshots (assq-delete-all version vowls--snapshots))))))))
 
 (defun vowls--text-at-version (version)
   "Return the text of the document at VERSION, or nil if it is not kept."
@@ -593,9 +618,12 @@ answer can be applied after later changes."
   (when vowls--send-timer (cancel-timer vowls--send-timer))
   (when vowls--propertize-timer (cancel-timer vowls--propertize-timer))
   (vowls--invalidate-line-cache)
+  (cl-incf vowls--version)
   (setq vowls--send-timer nil vowls--propertize-timer nil
-        vowls--server-versions nil vowls--snapshots nil vowls--pending-changes nil
-        vowls--before-change nil vowls--sent-snapshot nil vowls--last-tick nil))
+        vowls--server-versions nil vowls--snapshots nil
+        vowls--snapshot-counts nil vowls--pending-changes nil
+        vowls--before-change nil vowls--sent-snapshot nil vowls--last-tick nil
+        vowls--change-log nil vowls--change-log-length 0 vowls--uri-cache nil))
 
 (provide 'vowls-document)
 

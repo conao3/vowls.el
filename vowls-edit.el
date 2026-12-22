@@ -60,6 +60,19 @@ typing is requested again."
 
 (defvar-local vowls--format-retry-timer nil)
 
+(defvar-local vowls--format-markers nil
+  "Cons (BEG . END) of markers tracking an active `vowls-format-region'.")
+
+(defun vowls--clear-format-markers (&optional buffer)
+  "Release `vowls--format-markers' in BUFFER or the current buffer."
+  (let ((buf (or buffer (current-buffer))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when vowls--format-markers
+          (set-marker (car vowls--format-markers) nil)
+          (set-marker (cdr vowls--format-markers) nil)
+          (setq vowls--format-markers nil))))))
+
 (defvar-local vowls--save-format nil
   "(VERSION . EDITS) of the formatting computed for saving.")
 
@@ -88,14 +101,18 @@ typing is requested again."
 (defun vowls--request-format (server &optional beg end)
   "Return a vow for (VERSION . EDITS) of formatting the buffer with SERVER.
 With BEG and END, format that region."
-  (let ((version (vowls-snapshot))
+  (let ((buffer (current-buffer))
+        (version (vowls-snapshot))
         (token (vowls-token-create)))
     (vowls-token-cancel vowls--format-token)
     (setq vowls--format-token token)
     (vow-then (vowls-request server (if beg :textDocument/rangeFormatting :textDocument/formatting)
                              (vowls--formatting-params server beg end)
                              :token token)
-              (lambda (edits) (cons version edits)))))
+              (lambda (edits) (cons version edits))
+              (lambda (reason)
+                (vowls-release-snapshot version buffer)
+                (vow-rejected reason)))))
 
 (defun vowls--retry-format (buffer retry)
   "Call RETRY in BUFFER once typing stops for `vowls-format-idle-time'."
@@ -111,11 +128,16 @@ With BEG and END, format that region."
 
 (defun vowls--apply-format (buffer server answer retry)
   "Apply ANSWER, (VERSION . EDITS) from SERVER, in BUFFER.
-When the edits conflict with typing, call RETRY once typing stops."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (unless (vowls-apply-text-edits (cdr answer) server (car answer))
-        (vowls--retry-format buffer retry)))))
+When the edits conflict with typing, call RETRY once typing stops.
+Return non-nil when a retry was scheduled."
+  (unwind-protect
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (if (vowls-apply-text-edits (cdr answer) server (car answer))
+              nil
+            (vowls--retry-format buffer retry)
+            t)))
+    (vowls-release-snapshot (car answer) buffer)))
 
 (defun vowls--format-failed (buffer retry)
   "Return a rejection handler of a formatting request in BUFFER.
@@ -125,7 +147,9 @@ again with RETRY once typing stops."
     (if (and (eq (car-safe reason) 'vowls-server-error)
              (eql (nth 1 reason) vowls--content-modified)
              (buffer-live-p buffer))
-        (vowls--retry-format buffer retry)
+        (progn
+          (vowls--retry-format buffer retry)
+          'retry)
       (vow-rejected reason))))
 
 (defun vowls-format-buffer ()
@@ -135,6 +159,10 @@ The edits are applied when they arrive; typing goes on meanwhile."
   (let ((server (or (vowls-server-for :formatting)
                     (user-error "[vowls] No server formats this buffer")))
         (buffer (current-buffer)))
+    (when vowls--format-retry-timer
+      (cancel-timer vowls--format-retry-timer)
+      (setq vowls--format-retry-timer nil))
+    (vowls--clear-format-markers)
     (vowls-ignore-cancelled
      (vow-then (vowls--request-format server)
                (lambda (answer)
@@ -144,16 +172,46 @@ The edits are applied when they arrive; typing goes on meanwhile."
 (defun vowls-format-region (beg end)
   "Format the region from BEG to END with its server, without waiting."
   (interactive "r")
-  (let ((server (or (vowls-server-for :range-formatting)
-                    (user-error "[vowls] No server formats regions here")))
-        (buffer (current-buffer))
-        (b (copy-marker beg)) (e (copy-marker end t)))
-    (vowls-ignore-cancelled
-     (vow-then (vowls--request-format server beg end)
-               (lambda (answer)
-                 (vowls--apply-format buffer server answer
-                                      (lambda () (vowls-format-region b e))))
-               (vowls--format-failed buffer (lambda () (vowls-format-region b e)))))))
+  (let* ((server (or (vowls-server-for :range-formatting)
+                     (user-error "[vowls] No server formats regions here")))
+         (buffer (current-buffer))
+         (beg-pos (+ 0 beg))
+         (end-pos (+ 0 end)))
+    (when vowls--format-retry-timer
+      (cancel-timer vowls--format-retry-timer)
+      (setq vowls--format-retry-timer nil))
+    (vowls--clear-format-markers)
+    (let* ((b (copy-marker beg-pos))
+           (e (copy-marker end-pos t))
+           (pair (cons b e))
+           (retrying nil))
+      (setq vowls--format-markers pair)
+      (vowls-ignore-cancelled
+       (vow-finally
+        (vow-then (vowls--request-format server beg-pos end-pos)
+                  (lambda (answer)
+                    (when (vowls--apply-format
+                           buffer server answer
+                           (lambda ()
+                             (when (and (marker-position b) (marker-position e))
+                               (vowls-format-region b e))))
+                      (setq retrying t)))
+                  (lambda (reason)
+                    (when (eq (funcall (vowls--format-failed
+                                        buffer
+                                        (lambda ()
+                                          (when (and (marker-position b) (marker-position e))
+                                            (vowls-format-region b e))))
+                                       reason)
+                              'retry)
+                      (setq retrying t))))
+        (lambda ()
+          (unless retrying
+            (when (and (buffer-live-p buffer)
+                       (eq (buffer-local-value 'vowls--format-markers buffer) pair))
+              (vowls--clear-format-markers buffer))
+            (set-marker b nil)
+            (set-marker e nil))))))))
 
 (defun vowls-format ()
   "Format the active region, or the buffer when no region is active."
@@ -175,12 +233,15 @@ The edits are applied when they arrive; typing goes on meanwhile."
       (vowls-token-cancel vowls--save-format-token)
       (setq vowls--save-format-token token)
       (vowls-ignore-cancelled
-       (vow-then (vowls-request server :textDocument/formatting
-                                (vowls--formatting-params server) :token token)
-                 (lambda (edits)
-                   (when (buffer-live-p buffer)
-                     (with-current-buffer buffer
-                       (setq vowls--save-format (cons version edits))))))))))
+       (vow-finally
+        (vow-then (vowls-request server :textDocument/formatting
+                                 (vowls--formatting-params server) :token token)
+                  (lambda (edits)
+                    (when (buffer-live-p buffer)
+                      (with-current-buffer buffer
+                        (setq vowls--save-format (cons version edits))))))
+        (lambda ()
+          (vowls-release-snapshot version buffer)))))))
 
 (defun vowls--schedule-save-format (&rest _)
   "Compute the formatting for saving once typing stops."
@@ -217,16 +278,18 @@ The edits are applied when they arrive; typing goes on meanwhile."
         (vowls-ignore-cancelled
          (vow-then (vowls--request-format server)
                    (lambda (answer)
-                     (when (buffer-live-p buffer)
-                       (with-current-buffer buffer
-                         (when (equal buffer-file-name file)
-                           (let ((unchanged (eql (buffer-chars-modified-tick) tick)))
-                             (when (and (vowls-apply-text-edits (cdr answer) server (car answer))
-                                        unchanged
-                                        vowls-format-on-save-resave
-                                        (buffer-modified-p))
-                               (let ((vowls--resaving t))
-                                 (save-buffer))))))))))))))
+                     (unwind-protect
+                         (when (buffer-live-p buffer)
+                           (with-current-buffer buffer
+                             (when (equal buffer-file-name file)
+                               (let ((unchanged (eql (buffer-chars-modified-tick) tick)))
+                                 (when (and (vowls-apply-text-edits (cdr answer) server (car answer))
+                                            unchanged
+                                            vowls-format-on-save-resave
+                                            (buffer-modified-p))
+                                   (let ((vowls--resaving t))
+                                     (save-buffer)))))))
+                       (vowls-release-snapshot (car answer) buffer)))))))))
 
 
 ;;; On-type formatting
@@ -405,6 +468,12 @@ request was sent.  Return non-nil if all edits were applied."
                        (vowls-snapshot)
                        (cons buffer-file-name vowls--version)))))
 
+(defun vowls--release-workspace-versions (versions)
+  "Release the snapshots recorded in VERSIONS."
+  (pcase-dolist (`(,file . ,version) versions)
+    (when-let* ((buffer (vowls--file-buffer file)))
+      (vowls-release-snapshot version buffer))))
+
 (defun vowls--handle-apply-edit (server params)
   "Apply the workspace edit SERVER asked for in PARAMS."
   (let ((res (vowls--apply-workspace-edit-1 (plist-get params :edit) server nil)))
@@ -457,12 +526,15 @@ Interactively, ask for a placeholder when the server supports it."
                      (user-error "[vowls] No server renames here")))
          (versions (vowls--workspace-versions server)))
     (vowls-ignore-cancelled
-     (vow-then (vowls-request server :textDocument/rename
-                              (append (vowls-position-params server) (list :newName new-name)))
-               (lambda (edit)
-                 (if edit
-                     (vowls-apply-workspace-edit edit server versions)
-                   (message "[vowls] Nothing to rename")))))))
+     (vow-finally
+      (vow-then (vowls-request server :textDocument/rename
+                               (append (vowls-position-params server) (list :newName new-name)))
+                (lambda (edit)
+                  (if edit
+                      (vowls-apply-workspace-edit edit server versions)
+                    (message "[vowls] Nothing to rename"))))
+      (lambda ()
+        (vowls--release-workspace-versions versions))))))
 
 
 ;;; Code actions
@@ -609,6 +681,7 @@ Interactively, ask for a placeholder when the server supports it."
                         (funcall done-resolve action-vow)))))
                  done-vow))))))
       (lambda ()
+        (vowls--release-workspace-versions versions)
         (when (buffer-live-p buffer)
           (with-current-buffer buffer
             (when (eq vowls--code-action-token token)
@@ -645,6 +718,7 @@ Apply the sole fix or sole preferred fix immediately when it arrives."
   (when vowls--format-retry-timer (cancel-timer vowls--format-retry-timer))
   (when vowls--save-format-timer (cancel-timer vowls--save-format-timer))
   (setq vowls--format-retry-timer nil vowls--save-format-timer nil)
+  (vowls--clear-format-markers)
   (vowls-token-cancel vowls--format-token)
   (vowls-token-cancel vowls--save-format-token))
 

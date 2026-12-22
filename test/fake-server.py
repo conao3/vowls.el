@@ -60,6 +60,7 @@ SAVES = []
 WATCH_CHANGES = []
 ACTION_CONTEXTS = []
 COMMAND_PARAMS = []
+CONFIGURATIONS = []
 RESPONSES = []
 HELD = {method: [] for method in CONFIG.get("hold", [])}
 CANCELLED = set()
@@ -141,6 +142,8 @@ def capabilities():
     }
     if "document_highlights" in CONFIG:
         result["documentHighlightProvider"] = True
+    if "range_formatting" in CONFIG:
+        result["documentRangeFormattingProvider"] = True
     if "on_type_formatting" in CONFIG:
         result["documentOnTypeFormattingProvider"] = {
             "firstTriggerCharacter": "\n",
@@ -217,6 +220,8 @@ def answer(message):
         })}
     if method == "textDocument/formatting":
         return CONFIG.get("formatting", [])
+    if method == "textDocument/rangeFormatting":
+        return CONFIG.get("range_formatting", [])
     if method == "textDocument/onTypeFormatting":
         return CONFIG.get("on_type_formatting", [])
     if method == "textDocument/signatureHelp":
@@ -285,7 +290,8 @@ def answer(message):
         return {"methods": list(LOG), "opened": list(OPENED), "documents": list(DOCUMENT_EVENTS),
                 "cancelled": sorted(CANCELLED),
                 "saves": list(SAVES), "watched": list(WATCH_CHANGES), "actions": list(ACTION_CONTEXTS),
-                "commands": list(COMMAND_PARAMS), "responses": list(RESPONSES)}
+                "commands": list(COMMAND_PARAMS), "configurations": list(CONFIGURATIONS),
+                "responses": list(RESPONSES)}
     if method == "fake/publish":
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
         return None
@@ -372,6 +378,8 @@ def main():
             publish(doc["uri"])
         elif method == "textDocument/didClose":
             DOCS.pop(params["textDocument"]["uri"], None)
+        elif method == "workspace/didChangeConfiguration":
+            CONFIGURATIONS.append(params)
         elif method == "workspace/didChangeWatchedFiles":
             WATCH_CHANGES.extend(params["changes"])
         elif method == "textDocument/didSave":

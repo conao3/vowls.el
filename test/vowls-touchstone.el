@@ -148,7 +148,7 @@
               (vowls-shutdown server)
               (vowls-touchstone--wait (lambda () (eq (vowls-server-status server) 'exited))
                                       "shutdown and exit")
-              (let ((process (jsonrpc--process server)))
+              (let ((process (vowls--server-process server)))
                 (cl-assert (eq (process-status process) 'exit))
                 (cl-assert (zerop (process-exit-status process))))
               (vowls-touchstone--check-record (concat edited source typed)))))
@@ -157,7 +157,7 @@
           (set-buffer-modified-p nil)
           (kill-buffer buffer)))
       (when (and server (jsonrpc-running-p server))
-        (delete-process (jsonrpc--process server)))
+        (delete-process (vowls--server-process server)))
       (delete-directory dir t))))
 
 (vowls-touchstone--run)

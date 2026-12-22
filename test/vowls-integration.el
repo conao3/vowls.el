@@ -115,7 +115,7 @@ y=add
               (let ((servers vowls--servers))
                 (set-buffer-modified-p nil)
                 (kill-buffer buffer)
-                (dolist (s servers) (ignore-errors (delete-process (jsonrpc--process s)))))))
+                (dolist (s servers) (ignore-errors (delete-process (vowls--server-process s)))))))
           (delete-directory dir t)))))
 
 (cort-deftest vowls-integration/ruff-and-ty

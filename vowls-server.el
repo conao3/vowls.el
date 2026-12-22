@@ -55,7 +55,8 @@ A plist whose keys are the sections the servers ask for, such as
 \(:rust-analyzer (:check (:command \"clippy\"))), or a function that
 takes the server and returns one.  When nil, the value of
 `eglot-workspace-configuration' is used."
-  :type '(choice plist function))
+  :type '(choice plist function)
+  :safe (lambda (v) (and (listp v) (not (functionp v)))))
 
 (defcustom vowls-connect-hook nil
   "Hook run in no buffer with the server once it has been initialized."
@@ -126,7 +127,9 @@ RequestCancelled, ServerCancelled or ContentModified."
    (busy :initform nil :accessor vowls-server-busy
          :documentation "Non-nil while the server reports it is not quiescent.")
    (registrations :initform nil :accessor vowls-server-registrations
-                  :documentation "Alist of (ID . STATE) of dynamic registrations."))
+                  :documentation "Alist of (ID . STATE) of dynamic registrations.")
+   (configuration-cache :initform nil :accessor vowls-server--configuration-cache
+                        :documentation "Alist of ((DIRECTORY . MODE) . ENTRY) of dir-locals."))
   :documentation "A connection to one language server.")
 
 (defvar vowls--server-counter 0
@@ -142,6 +145,28 @@ RequestCancelled, ServerCancelled or ContentModified."
   "Alist of (METHOD . FUNCTION) handling requests from servers.
 FUNCTION is called with the server and the params and returns the
 result.")
+
+(defun vowls--server-process (server)
+  "Return the underlying Emacs process of SERVER, or nil."
+  (cond ((fboundp 'jsonrpc--process) (jsonrpc--process server))
+        ((slot-exists-p server '-process) (slot-value server '-process))))
+
+(defun vowls--cancel-continuation (server id)
+  "Remove continuation ID from SERVER in `jsonrpc'."
+  (when (fboundp 'jsonrpc--remove)
+    (jsonrpc--remove server id)))
+
+(defun vowls--run-notification-hook (server method params)
+  "Run `vowls-server-notification-functions' safely for SERVER, METHOD and PARAMS."
+  (run-hook-wrapped
+   'vowls-server-notification-functions
+   (lambda (fn)
+     (condition-case err
+         (funcall fn server method params)
+       (error
+        (message "[vowls] Error in notification hook %S: %s"
+                 fn (error-message-string err))))
+     nil)))
 
 (defun vowls-server-name (server)
   "Return a short name for SERVER."
@@ -306,11 +331,90 @@ Merge nested plists recursively and replace other values, including arrays."
                 value))))
     result))
 
-(defun vowls--workspace-configuration (server)
-  "Return the workspace configuration plist for SERVER."
-  (let ((config (or vowls-workspace-configuration
-                    (bound-and-true-p eglot-workspace-configuration))))
-    (if (functionp config) (funcall config server) config)))
+(defun vowls--server-primary-buffer (server)
+  "Return a live buffer attached to SERVER, or nil."
+  (or (cl-find-if #'buffer-live-p (vowls-server-buffers server))
+      (cl-find-if (lambda (b)
+                    (and (buffer-live-p b)
+                         (memq server (buffer-local-value 'vowls--servers b))))
+                  (buffer-list))))
+
+(defun vowls--dir-local-configuration (server directory mode)
+  "Return cached dir-local settings entry for SERVER, DIRECTORY and MODE."
+  (if (and (vowls-server-remote server) (not enable-remote-dir-locals))
+      'none
+    (let* ((dir (file-name-as-directory directory))
+           (key (cons dir mode))
+           (cached (cdr (assoc key (vowls-server--configuration-cache server)))))
+      (or cached
+          (let ((entry
+                 (with-temp-buffer
+                   (setq default-directory dir
+                         major-mode (or mode 'fundamental-mode))
+                   (condition-case nil
+                       (hack-dir-local-variables-non-file-buffer)
+                     (error nil))
+                   (cond
+                    ((local-variable-p 'vowls-workspace-configuration)
+                     (cons 'vowls vowls-workspace-configuration))
+                    ((local-variable-p 'eglot-workspace-configuration)
+                     (cons 'eglot (bound-and-true-p eglot-workspace-configuration)))
+                    (t 'none)))))
+            (push (cons key entry) (vowls-server--configuration-cache server))
+            entry)))))
+
+(defun vowls--workspace-configuration (server &optional scope-uri)
+  "Return the workspace configuration plist for SERVER and optional SCOPE-URI."
+  (let* ((root (file-name-as-directory
+                (vowls--project-root (vowls-server-project server))))
+         (scope-path (and (stringp scope-uri)
+                          (vowls-uri-to-path scope-uri server)))
+         (primary (vowls--server-primary-buffer server))
+         (target-buf (if scope-uri
+                         (and scope-path (vowls--file-buffer scope-path))
+                       primary))
+         (mode (cond (target-buf (buffer-local-value 'major-mode target-buf))
+                     (primary (buffer-local-value 'major-mode primary))
+                     (t 'fundamental-mode)))
+         (dir (cond
+               (target-buf (buffer-local-value 'default-directory target-buf))
+               (scope-path
+                (if (or (directory-name-p scope-path)
+                        (equal (directory-file-name scope-path)
+                               (directory-file-name root))
+                        (and (not (file-remote-p scope-path))
+                             (file-directory-p scope-path)))
+                    (file-name-as-directory scope-path)
+                  (or (file-name-directory scope-path) root)))
+               (t root)))
+         (dir-entry nil)
+         (dir-lookup (lambda ()
+                       (or dir-entry
+                           (setq dir-entry
+                                 (vowls--dir-local-configuration server dir mode)))))
+         (config
+          (cond
+           ((and target-buf
+                 (local-variable-p 'vowls-workspace-configuration target-buf))
+            (buffer-local-value 'vowls-workspace-configuration target-buf))
+           ((eq (car-safe (funcall dir-lookup)) 'vowls)
+            (cdr dir-entry))
+           ((default-value 'vowls-workspace-configuration))
+           ((and target-buf
+                 (local-variable-p 'eglot-workspace-configuration target-buf))
+            (buffer-local-value 'eglot-workspace-configuration target-buf))
+           ((eq (car-safe (funcall dir-lookup)) 'eglot)
+            (cdr dir-entry))
+           ((and (default-boundp 'eglot-workspace-configuration)
+                 (default-value 'eglot-workspace-configuration))))))
+    (if (functionp config)
+        (if (and target-buf (buffer-live-p target-buf))
+            (with-current-buffer target-buf (funcall config server))
+          (with-temp-buffer
+            (setq default-directory dir
+                  major-mode mode)
+            (funcall config server)))
+      config)))
 
 (defun vowls--configuration-section (config section)
   "Return the value of SECTION, a dotted string, in CONFIG."
@@ -325,21 +429,20 @@ Merge nested plists recursively and replace other values, including arrays."
   "Answer the request METHOD with PARAMS from SERVER."
   (pcase method
     ('workspace/configuration
-     (let ((config (vowls--workspace-configuration server)))
-       (vconcat (mapcar (lambda (item)
-                          (vowls--configuration-section config (plist-get item :section)))
-                        (plist-get params :items)))))
+     (vconcat (mapcar (lambda (item)
+                        (vowls--configuration-section
+                         (vowls--workspace-configuration server (plist-get item :scopeUri))
+                         (plist-get item :section)))
+                      (plist-get params :items))))
     ('window/workDoneProgress/create nil)
     ('client/unregisterCapability
      (seq-doseq (reg (or (plist-get params :unregisterations)
                          (plist-get params :unregistrations)))
-       (run-hook-with-args 'vowls-server-notification-functions
-                           server 'vowls/unregister reg))
+       (vowls--run-notification-hook server 'vowls/unregister reg))
      nil)
     ('client/registerCapability
      (dolist (reg (append (plist-get params :registrations) nil))
-       (run-hook-with-args 'vowls-server-notification-functions
-                           server 'vowls/register reg))
+       (vowls--run-notification-hook server 'vowls/register reg))
      nil)
     ('workspace/workspaceFolders
      (vector (list :uri (vowls-path-to-uri (vowls--project-root (vowls-server-project server)))
@@ -349,7 +452,7 @@ Merge nested plists recursively and replace other values, including arrays."
      nil)
     ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh
          'workspace/diagnostic/refresh 'workspace/codeLens/refresh)
-     (run-hook-with-args 'vowls-server-notification-functions server method params)
+     (vowls--run-notification-hook server method params)
      nil)
     (_
      (if-let* ((handler (alist-get method vowls-server-request-handlers)))
@@ -400,7 +503,7 @@ Call `vowls-forget-partial-result-token' when the request is done."
     ('experimental/serverStatus
      (setf (vowls-server-busy server) (not (eq (plist-get params :quiescent) t)))
      (force-mode-line-update t)))
-  (run-hook-with-args 'vowls-server-notification-functions server method params))
+  (vowls--run-notification-hook server method params))
 
 (defun vowls--start-process (name command)
   "Start the server process NAME running COMMAND."
@@ -448,7 +551,7 @@ Call `vowls-forget-partial-result-token' when the request is done."
        (when (eq (vowls-server-status server) 'starting)
          (message "[%s] initialize failed: %s" (jsonrpc-name server) (plist-get err :message))
          (when (jsonrpc-running-p server)
-           (delete-process (jsonrpc--process server)))
+           (delete-process (vowls--server-process server)))
          (vowls--on-shutdown server)))
      :timeout nil)))
 
@@ -465,8 +568,15 @@ Call `vowls-forget-partial-result-token' when the request is done."
         (when (eq (gethash key vowls--server-table) server)
           (remhash key vowls--server-table)))
       (vowls--drain-server-queue server)
-      (run-hook-with-args 'vowls-server-notification-functions server 'vowls/exited status)
+      (vowls--run-notification-hook server 'vowls/exited status)
       (setf (vowls-server-buffers server) nil)
+      (when-let* ((stderr-buf (jsonrpc-stderr-buffer server))
+                  (stderr-proc (get-buffer-process stderr-buf)))
+        (ignore-errors (delete-process stderr-proc)))
+      (when-let* ((proc (vowls--server-process server))
+                  (out-buf (process-buffer proc)))
+        (when (buffer-live-p out-buf)
+          (kill-buffer out-buf)))
       (when-let* ((remote (vowls-server-remote server)))
         (unless (cl-some (lambda (s) (equal (vowls-server-remote s) remote))
                          (vowls-servers))
@@ -522,7 +632,7 @@ LANGUAGE-ID is the LSP language of the documents."
   (when (vowls-server-live-p server)
     (setf (vowls-server-status server) 'shutdown
           (vowls-server--shutdown-timer server)
-          (run-at-time 3 nil #'delete-process (jsonrpc--process server)))
+          (run-at-time 3 nil #'delete-process (vowls--server-process server)))
     (vowls--drain-server-queue server)
     (let ((exit (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))))
       (jsonrpc-async-request server :shutdown :jsonrpc-omit
@@ -545,9 +655,11 @@ The documents of the current buffer use it to send pending changes.")
   "Send METHOD with PARAMS to SERVER and return a vow for the result.
 The vow is fulfilled with the result.  It is rejected with
 \(vowls-server-error CODE MESSAGE) when the server answers with an
-error, with (vowls-cancelled METHOD) when TOKEN is cancelled, and with
-\(vowls-timeout METHOD) after TIMEOUT seconds.  The request waits until
-SERVER is ready.  Nothing waits on the main thread."
+error, with (vowls-server-exited NAME) when SERVER is not ready or
+exits before answering, with (vowls-cancelled METHOD) when TOKEN is
+cancelled, and with (vowls-timeout METHOD) after TIMEOUT seconds.
+The request waits until SERVER is ready.  Nothing waits on the main
+thread."
   (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers))
               (buffer (current-buffer)))
     (if (and token (vowls-token-cancelled token))
@@ -557,7 +669,9 @@ SERVER is ready.  Nothing waits on the main thread."
         (cl-labels
             ((finish ()
                (setq done t)
-               (when timer (cancel-timer timer))
+               (when timer
+                 (cancel-timer timer)
+                 (setq timer nil))
                (setf (vowls-server--queue server) (delq send (vowls-server--queue server)))
                (vowls-token--remove token cancel))
              (fail (reason)
@@ -566,7 +680,7 @@ SERVER is ready.  Nothing waits on the main thread."
                  (funcall reject reason)))
              (cancel-remote ()
                (when id
-                 (jsonrpc--remove server id)
+                 (vowls--cancel-continuation server id)
                  (when (jsonrpc-running-p server)
                    (ignore-errors (jsonrpc-notify server :$/cancelRequest (list :id id))))))
              (expire ()
@@ -582,25 +696,28 @@ SERVER is ready.  Nothing waits on the main thread."
                           (when (buffer-live-p buffer)
                             (with-current-buffer buffer
                               (run-hook-with-args 'vowls-before-request-functions server)))
-                          (let ((remaining (and deadline (- deadline (float-time)))))
-                            (cond
-                             (done nil)
-                             ((and remaining (<= remaining 0)) (expire))
-                             (t
-                              (when timer (cancel-timer timer) (setq timer nil))
-                              (setq id
-                                    (car (jsonrpc-async-request
-                                          server method params
-                                          :success-fn (lambda (result)
-                                                        (unless done
-                                                          (finish)
-                                                          (funcall resolve result)))
-                                          :error-fn (lambda (err)
-                                                      (fail (list 'vowls-server-error
-                                                                  (plist-get err :code)
-                                                                  (plist-get err :message))))
-                                          :timeout remaining
-                                          :timeout-fn #'expire)))))))
+                          (cond
+                           (done nil)
+                           ((not (vowls-server-ready-p server))
+                            (fail (list 'vowls-server-exited (vowls-server-name server))))
+                           ((and deadline (<= (- deadline (float-time)) 0))
+                            (expire))
+                           (t
+                            (setq id
+                                  (car (jsonrpc-async-request
+                                        server method params
+                                        :success-fn (lambda (result)
+                                                      (unless done
+                                                        (finish)
+                                                        (funcall resolve result)))
+                                        :error-fn (lambda (err)
+                                                    (fail (if (vowls-server-ready-p server)
+                                                              (list 'vowls-server-error
+                                                                    (plist-get err :code)
+                                                                    (plist-get err :message))
+                                                            (list 'vowls-server-exited
+                                                                  (vowls-server-name server)))))
+                                        :timeout nil))))))
                       (error (fail err))))))
           (setq cancel (lambda ()
                          (unless done

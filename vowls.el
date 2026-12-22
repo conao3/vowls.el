@@ -213,15 +213,19 @@ Servers are in priority order and may still be starting."
            (unless (vowls--server-buffers server)
              (vowls-server-shutdown server))))))))
 
-(defun vowls--detach-server (server)
-  "Remove SERVER and its document state from the current buffer."
-  (setq vowls--servers (delq server vowls--servers))
+(defun vowls--detach-server (server &optional keep-server)
+  "Remove document and feature state of SERVER from the current buffer.
+Keep SERVER in `vowls--servers' when KEEP-SERVER is non-nil."
+  (unless keep-server
+    (setq vowls--servers (delq server vowls--servers)))
   (vowls--close-document server)
   (when-let* ((backend (alist-get server vowls--flymake-backends)))
     (vowls--remove-flymake-backend server backend))
   (vowls--remove-server-display server)
   (vowls--eldoc-cancel)
   (vowls--cancel-code-action)
+  (when (eq (car vowls--on-type-triggers) server)
+    (setq vowls--on-type-triggers nil))
   (when vowls--completion-session
     (vowls--completion-abandon vowls--completion-session)
     (setq vowls--completion-session nil))
@@ -281,9 +285,10 @@ initialize in the background, so this returns at once."
             (when (buffer-live-p buffer)
               (with-current-buffer buffer
                 (when (memq server vowls--servers)
-                  (setq vowls--servers
-                        (delete-dups (mapcar (lambda (s) (if (eq s server) replacement s))
-                                             vowls--servers)))
+                  (let ((order (mapcar (lambda (s) (if (eq s server) replacement s))
+                                       vowls--servers)))
+                    (vowls--detach-server server)
+                    (setq vowls--servers (delete-dups order)))
                   (vowls--diagnostics-setup)
                   (vowls--did-open replacement)
                   (vowls--diagnostics-start replacement))))))
@@ -292,13 +297,13 @@ initialize in the background, so this returns at once."
                 (vowls-server-name server) (error-message-string err))))))
 
 (defun vowls--server-exit-notification (server method status)
-  "Forget SERVER in open documents after METHOD and reconnect if STATUS was ready."
+  "Detach SERVER in open buffers after METHOD and reconnect if STATUS was ready."
   (when (eq method 'vowls/exited)
     (when-let* ((buffers (vowls--server-buffers server)))
       (dolist (buffer buffers)
-        (with-current-buffer buffer
-          (setq vowls--opened (delq server vowls--opened)
-                vowls--server-versions (assq-delete-all server vowls--server-versions))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (vowls--detach-server server t))))
       (when (eq status 'ready)
         (let* ((key (vowls--server-key (vowls-server-project server)
                                       (vowls-server-contact server)))
@@ -317,7 +322,10 @@ initialize in the background, so this returns at once."
 (defun vowls-shutdown (&optional server)
   "Shut SERVER down, or the servers of the current buffer."
   (interactive)
-  (dolist (s (if server (list server) vowls--servers))
+  (dolist (s (if server (list server) (copy-sequence vowls--servers)))
+    (remhash (vowls--server-key (vowls-server-project s)
+                                (vowls-server-contact s))
+             vowls--reconnect-attempts)
     (dolist (buffer (vowls--server-buffers s))
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
@@ -329,12 +337,25 @@ initialize in the background, so this returns at once."
 (defun vowls-reconnect ()
   "Restart the servers of the current buffer."
   (interactive)
-  (let ((buffers (cl-loop for s in vowls--servers append (vowls--server-buffers s))))
+  (let ((buffers (delete-dups
+                  (cons (current-buffer)
+                        (cl-loop for s in vowls--servers
+                                 append (vowls--server-buffers s))))))
     (vowls-shutdown)
-    (run-at-time 0.5 nil
-                 (lambda ()
-                   (dolist (b (delete-dups buffers))
-                     (when (buffer-live-p b) (with-current-buffer b (vowls-ensure))))))))
+    (run-at-time
+     0.5 nil
+     (lambda ()
+       (dolist (b buffers)
+         (when (buffer-live-p b)
+           (with-current-buffer b
+             (when buffer-file-name
+               (let ((root (vowls--project-root
+                            (or (project-current) (cons 'transient default-directory)))))
+                 (maphash (lambda (key _)
+                            (when (equal (car key) root)
+                              (remhash key vowls--reconnect-attempts)))
+                          vowls--reconnect-attempts))
+               (vowls-ensure)))))))))
 
 (provide 'vowls)
 
