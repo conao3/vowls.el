@@ -262,6 +262,7 @@ An empty options object counts as present."
                :executeCommand '(:dynamicRegistration :json-false)
                :semanticTokens '(:refreshSupport t)
                :inlayHint '(:refreshSupport t)
+               :diagnostics '(:refreshSupport t)
                :configuration t
                :workspaceFolders t)
    :textDocument

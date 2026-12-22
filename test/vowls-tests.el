@@ -532,8 +532,44 @@ Return the number of references and whether the source window stayed selected."
   (list :start (list :line line :character (or start 0))
         :end (list :line line :character (or end 1))))
 
+(defun vowls-tests--pull-diagnostics ()
+  "Return what Flymake shows from a pushing and a pulled server.
+Flymake starts once, before the servers are ready.  Return its
+messages, the number of pulls before and after the server asks to
+refresh, and whether vowls declares that it supports refreshing."
+  (let ((vowls-tests--wait-for-open nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :name "push" :diagnostics
+                                    (vector (list :range (vowls-tests--range 0)
+                                                  :message "pushed" :severity 2)))
+              (vowls-tests--contact :name "pull" :delays '(:initialize 0.2)
+                                    :pull_diagnostics
+                                    (vector (list :range (vowls-tests--range 1)
+                                                  :message "pulled" :severity 1))))
+        "x\ny\n"
+      (cl-assert (cl-notany #'vowls-server-ready-p vowls--servers))
+      (flymake-start)
+      (vowls-tests--wait-until (lambda () (= (length (flymake-diagnostics)) 2)))
+      (let ((server (cadr vowls--servers)))
+        (cl-flet ((pulls ()
+                    (cl-count "textDocument/diagnostic"
+                              (plist-get (vowls-tests--log server) :methods) :test #'equal)))
+          (let ((texts (sort (mapcar #'flymake-diagnostic-text (flymake-diagnostics)) #'string<))
+                (before (pulls))
+                (params (vowls-tests--wait (vowls-request server 'fake/initialize nil))))
+            (vowls-tests--wait
+             (vowls-request server 'fake/request
+                            '(:id "refresh" :method "workspace/diagnostic/refresh")))
+            (vowls-tests--wait-until (lambda () (> (pulls) before)))
+            (vowls-tests--wait-until (lambda () (= (length (flymake-diagnostics)) 2)))
+            (list texts before (pulls)
+                  (plist-get (plist-get (plist-get (plist-get params :capabilities) :workspace)
+                                        :diagnostics)
+                             :refreshSupport))))))))
+
 (cort-deftest vowls/diagnostics
   '((:equal (vowls-tests--diagnostics) '(1 2))
+    (:equal (vowls-tests--pull-diagnostics) '(("pulled" "pushed") 1 2 t))
     (:eql (vowls-tests--untrusted-diagnostics) 1)
     (:eq (vowls-tests--inline-diagnostics-teardown) t)))
 
@@ -1032,10 +1068,12 @@ When EXIT is non-nil, kill the process before it answers."
                   (vowls-server-exited (car err)))))))))
 
 (defun vowls-tests--startup-timeout ()
-  "Return timeout and cancellation reasons for queued requests."
+  "Return timeout and cancellation reasons for queued requests.
+Also return the server status and the number of requests left queued."
   (let ((vowls-tests--wait-for-open nil))
     (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["initialize"])) "a"
       (let* ((server (car vowls--servers))
+             (queued (length (vowls-server--queue server)))
              (token (vowls-token-create))
              (results (vow-all-settled (list (vowls-request server 'fake/log nil :timeout 0.02)
                                             (vowls-request server 'fake/log nil :token token)))))
@@ -1043,7 +1081,7 @@ When EXIT is non-nil, kill the process before it answers."
         (list (mapcar (lambda (result) (car (plist-get result :reason)))
                       (vowls-tests--wait results 1))
               (vowls-server-status server)
-              (length (vowls-server--queue server)))))))
+              (- (length (vowls-server--queue server)) queued))))))
 
 (defun vowls-tests--shutdown-during-startup ()
   "Return rejection reasons for requests before and during shutdown."
@@ -1073,7 +1111,7 @@ When EXIT is non-nil, kill the process before it answers."
 (cort-deftest vowls/startup
   '((:equal (vowls-tests--startup-failure nil) '(vowls-server-exited t exited nil 0 nil vowls-server-exited))
     (:equal (vowls-tests--startup-failure t) '(vowls-server-exited t exited nil 0 nil vowls-server-exited))
-    (:equal (vowls-tests--startup-timeout) '((vowls-timeout vowls-cancelled) starting 1))
+    (:equal (vowls-tests--startup-timeout) '((vowls-timeout vowls-cancelled) starting 0))
     (:equal (vowls-tests--shutdown-during-startup) '((vowls-server-exited vowls-server-exited) shutdown 0))
     (:eq (vowls-tests--disable-before-open) [])))
 

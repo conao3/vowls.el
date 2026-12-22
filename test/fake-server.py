@@ -28,6 +28,7 @@ CONFIG is a JSON object:
   references        list of locations
   formatting        list of text edits
   diagnostics       list of diagnostics published after each change
+  pull_diagnostics  list of diagnostics returned by textDocument/diagnostic
   content_modified  list of methods whose first request fails with ContentModified
   partial           true to send references as partial results
   watch             true to register a watcher of **/*.txt after initialization
@@ -142,6 +143,8 @@ def capabilities():
     }
     if "document_highlights" in CONFIG:
         result["documentHighlightProvider"] = True
+    if "pull_diagnostics" in CONFIG:
+        result["diagnosticProvider"] = {"interFileDependencies": True, "workspaceDiagnostics": False}
     if "range_formatting" in CONFIG:
         result["documentRangeFormattingProvider"] = True
     if "on_type_formatting" in CONFIG:
@@ -277,6 +280,8 @@ def answer(message):
         return [{"name": "fred", "kind": 12,
                  "location": {"uri": uri, "range": {"start": {"line": 1, "character": 0},
                                                     "end": {"line": 1, "character": 4}}}}]
+    if method == "textDocument/diagnostic":
+        return {"kind": "full", "items": CONFIG["pull_diagnostics"]}
     if method == "textDocument/documentHighlight":
         return CONFIG["document_highlights"]
     if method == "textDocument/documentSymbol":

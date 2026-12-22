@@ -184,8 +184,12 @@ Servers are in priority order and may still be starting."
         (vowls--xref-setup)
         (vowls--edit-setup)
         (vowls--display-setup)
+        (dolist (server vowls--servers) (vowls--did-open server))
         (flymake-mode 1)
-        (dolist (server vowls--servers) (vowls--did-open server)))
+        ;; Flymake may ask before a server is ready to answer a pull.
+        (dolist (server vowls--servers)
+          (when (eq (vowls-server-status server) 'starting)
+            (vowls--diagnostics-start server t))))
     (remove-hook 'before-change-functions #'vowls--before-change t)
     (remove-hook 'after-change-functions #'vowls--after-change t)
     (remove-hook 'after-save-hook #'vowls--did-save t)

@@ -235,8 +235,10 @@ runs any backend, which would wait for a remote host each time."
         (push (cons server backend) vowls--flymake-backends)
         (add-hook 'flymake-diagnostic-functions backend nil t)))))
 
-(defun vowls--diagnostics-start (server)
-  "Start SERVER's Flymake backend after the current document opens."
+(defun vowls--diagnostics-start (server &optional again)
+  "Start SERVER's Flymake backend after the current document opens.
+When AGAIN is non-nil, start it only if Flymake already started it
+while SERVER was not ready; otherwise Flymake starts it later."
   (let ((buffer (current-buffer)))
     (vowls-server-when-ready
      server
@@ -244,6 +246,8 @@ runs any backend, which would wait for a remote host each time."
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
            (when-let* ((backend (and flymake-mode (memq server vowls--opened)
+                                     (or (not again)
+                                         (alist-get server vowls--flymake-reporters))
                                      (alist-get server vowls--flymake-backends))))
              (flymake--run-backend backend))))))))
 
