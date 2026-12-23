@@ -39,10 +39,28 @@
  'vowls-direct-async '((tramp-direct-async-process . t)))
 (connection-local-set-profiles '(:application vowls) 'vowls-direct-async)
 
+(defun vowls--uri-p (file)
+  "Return non-nil if FILE is a URI rather than a file name.
+A scheme has two or more characters, so Windows drives do not match."
+  (and (stringp file)
+       (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]+:" file)))
+
+(defun vowls--uri-openable-p (uri)
+  "Return non-nil if a handler in `file-name-handler-alist' opens URI.
+Without one, `expand-file-name' takes URI for a relative file name.
+Handlers matching only a suffix, like that of \".gz\", do the same."
+  (let ((default-directory "/"))
+    (vowls--uri-p (expand-file-name uri))))
+
+(defun vowls--file-remote (file)
+  "Return the remote prefix of FILE, or nil for local files and URIs."
+  (and (not (vowls--uri-p file)) (file-remote-p file)))
+
 (defun vowls--file-buffer (file)
-  "Return the buffer visiting FILE, or nil, without asking a remote host."
+  "Return the buffer visiting FILE, or nil, without asking a remote host.
+FILE may also be a URI that a file name handler opens."
   (when file
-    (if (file-remote-p file)
+    (if (or (vowls--uri-p file) (file-remote-p file))
         (cl-find-if (lambda (b)
                       (or (equal (buffer-local-value 'buffer-file-name b) file)
                           (equal (buffer-local-value 'buffer-file-truename b) file)))
@@ -130,15 +148,11 @@ INPUT is sent to it, followed by an empty line."
           reason))))))
 
 (defconst vowls--read-lines-script
-  "c5=$(printf '\\005'); while IFS= read -r f; do if [ -z \"$f\" ]; then printf '\\002\\n'; continue; fi; \
-case \"$f\" in \"$c5\"*) IFS= read -r m; IFS= read -r s; printf '\\001\\n'; \
-unzip -qq -c \"${f#?}\" \"$m\" 2>/dev/null | sed -n \"$s\"; echo;; \
-*) IFS= read -r s; printf '\\001\\n'; sed -n \"$s\" \"$f\" 2>/dev/null; echo;; esac; done"
-  "Script printing lines of files or zip members over a persistent pipe.
-It reads file entries (path and sed program) or archive entries
-starting with control-e plus archive path, escaped member name, and sed
-program, prints control-a before each entry's output, and prints
-control-b when an empty line ends a batch.")
+  "while IFS= read -r f; do if [ -z \"$f\" ]; then printf '\\002\\n'; continue; fi; \
+IFS= read -r s; printf '\\001\\n'; sed -n \"$s\" \"$f\" 2>/dev/null; echo; done"
+  "Script printing lines of files over a persistent pipe.
+It reads pairs of file name and sed program, prints control-a before each
+file's output, and prints control-b when an empty line ends a batch.")
 
 (defvar vowls--remote-readers (make-hash-table :test #'equal)
   "Map remote prefixes to persistent line-reader state plists.")
@@ -216,25 +230,18 @@ control-b when an empty line ends a batch.")
         (ignore-errors (delete-process proc))))))
 
 (defun vowls--remote-lines (files)
-  "Return a vow for the lines of FILES on one remote host.
-FILES is a list of (TARGET . LINES) with zero-based line numbers, where
-TARGET is a remote file path or (ARCHIVE . MEMBER).  The vow is
-fulfilled with a list of (TARGET . ((LINE . TEXT) ...))."
-  (let* ((first (caar files))
-         (remote (file-remote-p (if (consp first) (car first) first)))
+  "Return a vow for the lines of FILES, files on one remote host.
+FILES is a list of (FILE . LINES) with zero-based line numbers.  The
+vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
+  (let* ((remote (file-remote-p (caar files)))
          (entry (vowls--ensure-remote-reader remote))
          (proc (plist-get entry :process))
          (payload
           (concat
-           (mapconcat (pcase-lambda (`(,target . ,lines))
-                        (let ((sed (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
-                                              (sort (delete-dups (copy-sequence lines)) #'<) ";")))
-                          (if (consp target)
-                              (format "\5%s\n%s\n%s"
-                                      (file-local-name (car target))
-                                      (replace-regexp-in-string "[[?*]" "[\\&]" (cdr target))
-                                      sed)
-                            (format "%s\n%s" (file-local-name target) sed))))
+           (mapconcat (pcase-lambda (`(,file . ,lines))
+                        (format "%s\n%s" (file-local-name file)
+                                (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
+                                           (sort (delete-dups (copy-sequence lines)) #'<) ";")))
                       files "\n")
            "\n\n")))
     (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))

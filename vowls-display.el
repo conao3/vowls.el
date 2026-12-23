@@ -839,7 +839,7 @@ When none were fetched yet, wait for them while no input arrives."
                         (vowls-uri-to-path (if (stringp base) base (plist-get base :uri)) server)
                       root))
          (pattern (if (stringp glob) glob (plist-get glob :pattern))))
-    (when (and base-path (stringp pattern))
+    (when (and base-path (not (vowls--uri-p base-path)) (stringp pattern))
       (list (file-name-as-directory base-path)
             (vowls--glob-regexp (if (and (not base) (string-prefix-p "/" pattern))
                                     (string-remove-prefix (file-local-name root) pattern)

@@ -36,9 +36,6 @@
 (require 'xref)
 (require 'vowls-route)
 
-(declare-function archive-zip-extract "arc-mode" (archive name))
-(declare-function vowls--parse-archive-uri "vowls-server" (uri &optional server))
-
 (defcustom vowls-xref-wait 1.0
   "Seconds `xref-find-definitions' waits for the servers while no input arrives."
   :type 'number
@@ -72,170 +69,53 @@ DONE is non-nil when every server has answered.")
           (or (plist-get location :range) vowls--zero-range))))
 
 (defun vowls--normalize-file (file)
-  "Return FILE normalized without contacting a remote host."
-  (when file
-    (if-let* ((remote (file-remote-p file)))
-        (concat remote (expand-file-name (file-local-name file) "/"))
-      (expand-file-name file))))
+  "Return FILE normalized without contacting a remote host.
+Return a URI untouched."
+  (cond
+   ((or (null file) (vowls--uri-p file)) file)
+   ((file-remote-p file)
+    (concat (file-remote-p file) (expand-file-name (file-local-name file) "/")))
+   (t (expand-file-name file))))
 
-(defun vowls--location-target (uri server)
-  "Return the normalized target of URI from SERVER, or nil.
-Return a file path string for `file://' URIs, or a cons (ARCHIVE . MEMBER)
-for `zipfile://' and `jar:file://' URIs."
-  (if-let* ((path (vowls-uri-to-path uri server)))
-      (vowls--normalize-file path)
-    (when-let* ((archive (vowls--parse-archive-uri uri server)))
-      (cons (vowls--normalize-file (car archive)) (cdr archive)))))
-
-(defun vowls--target-remote-p (target)
-  "Return the remote prefix of TARGET, or nil when TARGET is local."
-  (file-remote-p (if (consp target) (car target) target)))
-
-(defvar-local vowls--archive-entry nil
-  "Cons (ARCHIVE . MEMBER) when this buffer shows a read-only archive member.")
-(put 'vowls--archive-entry 'permanent-local t)
-
-(defun vowls--archive-buffer (archive member)
-  "Return the live buffer showing MEMBER of ARCHIVE, or nil."
-  (let ((target (cons (vowls--normalize-file archive) member)))
-    (cl-find-if (lambda (buf)
-                  (equal (buffer-local-value 'vowls--archive-entry buf) target))
-                (buffer-list))))
-
-(defun vowls--target-buffer (target)
-  "Return the live buffer visiting TARGET, or nil."
-  (if (consp target)
-      (vowls--archive-buffer (car target) (cdr target))
-    (vowls--file-buffer target)))
-
-(defun vowls--archive-escape-unzip-member (member)
-  "Escape wildcard characters in MEMBER for `unzip'."
-  (replace-regexp-in-string "[[?*]" "[\\&]" member))
-
-(defun vowls--insert-archive-member (archive member)
-  "Insert MEMBER from zip ARCHIVE into the current buffer.
-Return non-nil on success, nil otherwise."
-  (let ((start (point))
-        (coding-system-for-read 'utf-8)
-        (status nil))
-    (condition-case nil
-        (if-let* ((remote (file-remote-p archive)))
-            (let ((default-directory (or (file-name-directory archive)
-                                         (concat remote "/"))))
-              (setq status
-                    (process-file "unzip" nil '(t nil) nil "-qq" "-c"
-                                  (file-local-name archive)
-                                  (vowls--archive-escape-unzip-member member))))
-          (when (and (file-regular-p archive) (file-readable-p archive))
-            (require 'arc-mode)
-            (let ((inhibit-message t))
-              (setq status (archive-zip-extract archive member)))))
-      (error (setq status nil)))
-    (if (or (eql status 0) (eq status t))
-        t
-      (delete-region start (point))
-      nil)))
-
-(defun vowls--archive-major-mode (member)
-  "Select a major mode for an archive buffer showing MEMBER."
-  (let* ((name (file-name-sans-versions member))
-         (mode (or (let ((case-fold-search nil))
-                     (assoc-default name auto-mode-alist #'string-match))
-                   (let ((case-fold-search t))
-                     (assoc-default name auto-mode-alist #'string-match)))))
-    (if (and (symbolp mode) (fboundp mode))
-        (set-auto-mode-0 mode)
-      (set-auto-mode))))
-
-(defun vowls--open-archive-member (archive member)
-  "Return a read-only buffer showing MEMBER of zip ARCHIVE.
-Reuse an existing live buffer when one is already open."
-  (let ((archive (vowls--normalize-file archive)))
-    (or (vowls--archive-buffer archive member)
-        (let ((buffer (generate-new-buffer
-                       (format "%s (%s)"
-                               (file-name-nondirectory member)
-                               (file-name-nondirectory archive))))
-              (ok nil))
-          (unwind-protect
-              (with-current-buffer buffer
-                (unless (vowls--insert-archive-member archive member)
-                  (user-error "[vowls] Cannot read %s in %s" member archive))
-                (setq default-directory
-                      (or (file-name-directory archive) default-directory))
-                (goto-char (point-min))
-                (condition-case err
-                    (vowls--archive-major-mode member)
-                  (error (message "[vowls] %s" (error-message-string err))))
-                (setq vowls--archive-entry (cons archive member)
-                      buffer-undo-list nil)
-                (set-buffer-modified-p nil)
-                (read-only-mode 1)
-                (setq ok t)
-                buffer)
-            (unless ok
-              (when (buffer-live-p buffer)
-                (kill-buffer buffer))))))))
-
-(cl-defstruct (vowls--archive-location
-               (:constructor vowls--make-archive-location (archive member line column)))
-  "An xref location inside a zip or jar archive.
-LINE is one-based and COLUMN is zero-based."
-  archive member line column)
-
-(cl-defmethod xref-location-group ((location vowls--archive-location))
-  "Return the display group of archive LOCATION."
-  (format "%s::%s"
-          (vowls--archive-location-archive location)
-          (vowls--archive-location-member location)))
-
-(cl-defmethod xref-location-line ((location vowls--archive-location))
-  "Return the one-based line number of archive LOCATION."
-  (vowls--archive-location-line location))
-
-(cl-defmethod xref-location-marker ((location vowls--archive-location))
-  "Return a marker at archive LOCATION, opening a read-only buffer if needed."
-  (pcase-let (((cl-struct vowls--archive-location archive member line column) location))
-    (with-current-buffer (vowls--open-archive-member archive member)
-      (save-restriction
-        (widen)
-        (save-excursion
-          (goto-char (point-min))
-          (ignore-errors
-            (beginning-of-line line)
-            (goto-char (min (line-end-position) (+ (point) column))))
-          (point-marker))))))
-
-(defun vowls--make-xref-location (target line column)
-  "Return an xref location for TARGET at one-based LINE and zero-based COLUMN."
-  (if (consp target)
-      (vowls--make-archive-location (car target) (cdr target) line column)
-    (xref-make-file-location target line column)))
-
-(defun vowls--insert-local-target (target &optional cache)
-  "Insert the contents of local TARGET into the current buffer.
-Use and update CACHE when non-nil.  Return non-nil when text was inserted."
-  (let ((cached (and cache (gethash target cache))))
+(defun vowls--location-file (uri server &optional cache)
+  "Return the normalized file of URI from SERVER, or nil if Emacs cannot open it.
+Remember the project of SERVER for non-file URIs, and report a scheme
+without a file name handler once per CACHE."
+  (let ((file (vowls--normalize-file (vowls-uri-to-path uri server))))
     (cond
-     ((stringp cached)
-      (insert cached)
-      t)
-     ((eq cached 'missing)
-      nil)
-     ((consp target)
-      (if (vowls--insert-archive-member (car target) (cdr target))
-          (progn
-            (when cache (puthash target (buffer-string) cache))
-            t)
-        (when cache (puthash target 'missing cache))
-        nil))
-     ((file-readable-p target)
-      (insert-file-contents target)
-      (when cache (puthash target (buffer-string) cache))
-      t)
+     ((not (vowls--uri-p file)) file)
+     ((vowls--uri-openable-p file)
+      (when server
+        (puthash file (vowls-server-project server) vowls--uri-projects))
+      file)
      (t
-      (when cache (puthash target 'missing cache))
+      (let ((key (cons 'unopenable (substring file 0 (string-search ":" file)))))
+        (unless (and cache (gethash key cache))
+          (when cache (puthash key t cache))
+          (message "[vowls] No file name handler opens %s" file)))
       nil))))
+
+(defun vowls--file-text (file &optional cache)
+  "Return the text of the local FILE, or nil if it cannot be read.
+CACHE, when non-nil, keeps the result."
+  (let ((text (and cache (gethash file cache))))
+    (unless text
+      (setq text
+            (or (ignore-errors
+                  (let ((default-directory "/"))
+                    (and (not (file-remote-p file))
+                         (file-readable-p file)
+                         (with-temp-buffer
+                           ;; A file name handler may make the buffer visit
+                           ;; FILE and rename it, even without VISIT.
+                           (unwind-protect
+                               (progn (insert-file-contents file)
+                                      (buffer-string))
+                             (setq buffer-file-name nil)
+                             (set-buffer-modified-p nil))))))
+                'unreadable))
+      (when cache (puthash file text cache)))
+    (and (stringp text) text)))
 
 (defun vowls--line-text (line)
   "Return the text of the zero-based LINE of the current buffer."
@@ -268,10 +148,9 @@ Use and update CACHE when non-nil.  Return non-nil when text was inserted."
 
 (defun vowls--xrefs-in-file (file entries &optional lines file-cache)
   "Return the xrefs of ENTRIES, a list of (LOCATION . SERVER) all in FILE.
-FILE is a file path string or a cons (ARCHIVE . MEMBER).
 LINES is the list of (LINE . TEXT) read from a remote FILE.
-FILE-CACHE caches unvisited file or archive contents within one search."
-  (let ((buffer (vowls--target-buffer file))
+FILE-CACHE optionally caches unvisited local file contents within one search."
+  (let ((buffer (vowls--file-buffer file))
         (cache (or file-cache vowls--local-file-cache))
         (seen-pos (make-hash-table :test #'equal)))
     (cl-flet ((make ()
@@ -295,24 +174,21 @@ FILE-CACHE caches unvisited file or archive contents within one search."
                                (len (max 0 (min (- end beg) (- (length summary) column)))))
                           (when (> len 0)
                             (add-face-text-property column (+ column len) 'xref-match t summary))
-                          (xref-make-match summary
-                                           (vowls--make-xref-location file (1+ line) column)
-                                           len)))))
+                          (xref-make-match summary (xref-make-file-location file (1+ line) column) len)))))
                   entries))))
       (if buffer
           (with-current-buffer buffer (save-restriction (widen) (make)))
         (with-temp-buffer
-          (if (vowls--target-remote-p file)
+          (if (vowls--file-remote file)
               (vowls--insert-lines lines)
-            (vowls--insert-local-target file cache))
+            (insert (or (vowls--file-text file cache) "")))
           (make))))))
 
 (defun vowls--group-locations (results &optional file-cache)
-  "Return an alist of (TARGET (LOCATION . SERVER) ...) of the RESULTS.
-RESULTS is a list of (SERVER . LOCATIONS).  TARGET is a normalized file
-path or (ARCHIVE . MEMBER).  Duplicates are removed by normalized target
-and character position, caching unvisited local targets in FILE-CACHE
-when non-nil."
+  "Return an alist of (FILE (LOCATION . SERVER) ...) of the RESULTS.
+RESULTS is a list of (SERVER . LOCATIONS).  Duplicates are removed by
+normalized file path and character position, caching unvisited local
+files in FILE-CACHE when non-nil.  Locations Emacs cannot open are left out."
   (let ((files nil)
         (cache (or file-cache vowls--local-file-cache))
         (seen (make-hash-table :test #'equal))
@@ -324,28 +200,24 @@ when non-nil."
                                     ((and (listp locations) (keywordp (car locations))) (list locations))
                                     (t (append locations nil))))
               (let* ((parts (vowls--location-parts location))
-                     (file (vowls--location-target (car parts) server))
+                     (file (vowls--location-file (car parts) server cache))
                      (start (or (plist-get (cdr parts) :start) '(:line 0 :character 0)))
                      (key
                       (when file
-                        (if-let* ((buf (vowls--target-buffer file)))
-                            (with-current-buffer buf
+                        (if-let* ((buffer
+                                   (or (vowls--file-buffer file)
+                                       (gethash file local-bufs)
+                                       (when-let* (((not (vowls--file-remote file)))
+                                                   (text (vowls--file-text file cache))
+                                                   (tmp (generate-new-buffer " *vowls-xref-tmp*")))
+                                         (with-current-buffer tmp (insert text))
+                                         (puthash file tmp local-bufs)))))
+                            (with-current-buffer buffer
                               (cons file (vowls--lsp-line-column start server)))
-                          (let ((tmp (and (not (vowls--target-remote-p file))
-                                          (or (gethash file local-bufs)
-                                              (let ((b (generate-new-buffer " *vowls-xref-tmp*")))
-                                                (if (with-current-buffer b
-                                                      (vowls--insert-local-target file cache))
-                                                    (puthash file b local-bufs)
-                                                  (kill-buffer b)
-                                                  (puthash file 'missing local-bufs)))))))
-                            (if (bufferp tmp)
-                                (with-current-buffer tmp
-                                  (cons file (vowls--lsp-line-column start server)))
-                              (list file
-                                    (and server (vowls-server-position-encoding server))
-                                    (or (plist-get start :line) 0)
-                                    (or (plist-get start :character) 0))))))))
+                          (list file
+                                (and server (vowls-server-position-encoding server))
+                                (or (plist-get start :line) 0)
+                                (or (plist-get start :character) 0))))))
                 (when (and file (not (gethash key seen)))
                   (puthash key t seen)
                   (let ((cell (assoc file files)))
@@ -358,29 +230,27 @@ when non-nil."
     (mapcar (lambda (f) (cons (car f) (nreverse (cdr f)))) (nreverse files))))
 
 (defun vowls--unvisited-remote-groups (groups)
-  "Return the GROUPS whose target is remote and not visited."
+  "Return the GROUPS whose file is remote and not visited."
   (cl-remove-if-not (lambda (group)
-                      (and (vowls--target-remote-p (car group))
-                           (not (vowls--target-buffer (car group)))))
+                      (and (vowls--file-remote (car group)) (not (vowls--file-buffer (car group)))))
                     groups))
 
 (defun vowls--read-remote-groups (groups)
-  "Return a vow for an alist of (TARGET . LINES) of the remote targets in GROUPS."
+  "Return a vow for an alist of (FILE . LINES) of the remote files in GROUPS."
   (vow-then
    (vow-all
     (mapcar (lambda (host)
               (vowls--remote-lines
-               (mapcar (pcase-lambda (`(,target . ,entries))
-                         (cons target
+               (mapcar (pcase-lambda (`(,file . ,entries))
+                         (cons file
                                (cl-loop for (location . _) in entries
                                         for range = (cdr (vowls--location-parts location))
-                                        for start = (or (plist-get range :start)
-                                                        '(:line 0 :character 0))
+                                        for start = (or (plist-get range :start) '(:line 0 :character 0))
                                         for end = (or (plist-get range :end) start)
                                         collect (or (plist-get start :line) 0)
                                         collect (or (plist-get end :line) 0))))
                        (cdr host))))
-            (seq-group-by (lambda (group) (vowls--target-remote-p (car group))) groups)))
+            (seq-group-by (lambda (group) (file-remote-p (car group))) groups)))
    (lambda (answers) (apply #'append (append answers nil)))))
 
 (defun vowls--xrefs-soon (results name &optional file-cache)
@@ -741,20 +611,16 @@ results add them to the list as they come."
   (let* ((location (plist-get sym :location))
          (uri (plist-get location :uri))
          (path (and uri (vowls-uri-to-path uri server)))
-         (archive (and uri (not path) (vowls--parse-archive-uri uri server)))
          (line (plist-get (plist-get (plist-get location :range) :start) :line))
          (container (plist-get sym :containerName)))
     (string-join
      (delq nil (list (plist-get sym :name)
                      (and (stringp container) (not (string-empty-p container)) container)
                      (and uri
-                          (concat (cond
-                                   (path (file-relative-name
-                                          path (project-root (vowls-server-project server))))
-                                   (archive (format "%s::%s"
-                                                    (file-name-nondirectory (car archive))
-                                                    (cdr archive)))
-                                   (t uri))
+                          (concat (if (and path (not (vowls--uri-p path)))
+                                      (file-relative-name
+                                       path (project-root (vowls-server-project server)))
+                                    uri)
                                   (and line (format ":%d" (1+ line)))))))
      "  ")))
 

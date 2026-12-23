@@ -228,50 +228,35 @@ An empty options object counts as present."
   (expand-file-name (project-root project)))
 
 (defun vowls-path-to-uri (path)
-  "Return the file URI of PATH, as the host PATH is on names it."
-  (concat "file://"
-          (url-hexify-string (file-local-name (expand-file-name path)) url-path-allowed-chars)))
+  "Return the file URI of PATH, as the host PATH is on names it.
+Return PATH untouched when it is a URI, which came from a server."
+  (if (vowls--uri-p path)
+      path
+    (concat "file://"
+            (url-hexify-string (file-local-name (expand-file-name path)) url-path-allowed-chars))))
 
 (defun vowls-server-remote (server)
   "Return the remote prefix of the files of SERVER, or nil when they are local."
   (file-remote-p (project-root (vowls-server-project server))))
 
-(defun vowls--decode-uri-path (raw &optional server)
-  "Decode RAW file URI path component for SERVER, or return nil."
-  (when (string-prefix-p "localhost/" raw t)
-    (setq raw (substring raw 9)))
-  (when (string-prefix-p "/" raw)
-    (let ((path (url-unhex-string raw)))
-      (concat (and server (vowls-server-remote server))
-              (decode-coding-string path 'utf-8)))))
-
 (defun vowls-uri-to-path (uri &optional server)
-  "Return the file name of the file URI sent by SERVER, or nil for non-file URIs."
-  (when (and (stringp uri) (string-prefix-p "file://" uri t))
-    (vowls--decode-uri-path (substring uri 7) server)))
+  "Return the file name of URI sent by SERVER.
+Return a URI of another scheme untouched, because the handlers in
+`file-name-handler-alist' may open it, and nil when URI names no file."
+  (cond
+   ((not (vowls--uri-p uri)) nil)
+   ((string-prefix-p "file://" uri t)
+    (let ((rest (substring uri 7)))
+      (when (string-prefix-p "localhost/" rest t)
+        (setq rest (substring rest 9)))
+      (when (string-prefix-p "/" rest)
+        (let ((path (url-unhex-string rest)))
+          (concat (and server (vowls-server-remote server))
+                  (decode-coding-string path 'utf-8))))))
+   (t uri)))
 
-(defun vowls--parse-archive-uri (uri &optional server)
-  "Return (ARCHIVE . MEMBER) for a zipfile or jar URI from SERVER, or nil.
-Supports `zipfile:///path/to.jar::member' and
-`jar:file:///path/to.jar!/member' URIs."
-  (when (stringp uri)
-    (let (rest sep)
-      (cond
-       ((string-prefix-p "zipfile://" uri t)
-        (setq rest (substring uri 10)
-              sep "::"))
-       ((string-prefix-p "jar:file://" uri t)
-        (setq rest (substring uri 11)
-              sep "!/")))
-      (when-let* ((rest)
-                  (pos (string-search sep rest))
-                  (archive (vowls--decode-uri-path (substring rest 0 pos) server))
-                  (raw-member (substring rest (+ pos (length sep))))
-                  (member (replace-regexp-in-string
-                           "\\`/+" ""
-                           (decode-coding-string (url-unhex-string raw-member) 'utf-8))))
-        (unless (string-empty-p member)
-          (cons archive member))))))
+(defvar vowls--uri-projects (make-hash-table :test #'equal)
+  "Map non-file URIs in locations to the project of the server that sent them.")
 
 (defun vowls--command (contact)
   "Return the command list of CONTACT, a list of strings and a plist."
@@ -368,8 +353,13 @@ Merge nested plists recursively and replace other values, including arrays."
     result))
 
 (defun vowls--server-primary-buffer (server)
-  "Return a live buffer attached to SERVER, or nil."
-  (or (cl-find-if #'buffer-live-p (vowls-server-buffers server))
+  "Return a live buffer attached to SERVER, or nil.
+Prefer files of the project to URIs, which are outside of it."
+  (or (cl-find-if (lambda (b)
+                    (and (buffer-live-p b)
+                         (not (vowls--uri-p (buffer-local-value 'buffer-file-name b)))))
+                  (vowls-server-buffers server))
+      (cl-find-if #'buffer-live-p (vowls-server-buffers server))
       (cl-find-if (lambda (b)
                     (and (buffer-live-p b)
                          (memq server (buffer-local-value 'vowls--servers b))))
@@ -403,8 +393,8 @@ Merge nested plists recursively and replace other values, including arrays."
   "Return the workspace configuration plist for SERVER and optional SCOPE-URI."
   (let* ((root (file-name-as-directory
                 (vowls--project-root (vowls-server-project server))))
-         (scope-path (and (stringp scope-uri)
-                          (vowls-uri-to-path scope-uri server)))
+         (scope-path (let ((path (vowls-uri-to-path scope-uri server)))
+                       (and (not (vowls--uri-p path)) path)))
          (primary (vowls--server-primary-buffer server))
          (target-buf (if scope-uri
                          (and scope-path (vowls--file-buffer scope-path))
@@ -413,7 +403,9 @@ Merge nested plists recursively and replace other values, including arrays."
                      (primary (buffer-local-value 'major-mode primary))
                      (t 'fundamental-mode)))
          (dir (cond
-               (target-buf (buffer-local-value 'default-directory target-buf))
+               ((and target-buf
+                     (not (vowls--uri-p (buffer-local-value 'buffer-file-name target-buf))))
+                (buffer-local-value 'default-directory target-buf))
                (scope-path
                 (if (or (directory-name-p scope-path)
                         (equal (directory-file-name scope-path)

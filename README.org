@@ -125,6 +125,17 @@ messages, and =q= to close the window.  Up to
 =vowls-inspector-message-limit= messages (200 by default) are retained
 in memory.
 
+** Locations inside archives
+Servers may return locations that are not =file://= URIs, such as
+=zipfile://= and =jar:file://= from =clojure-lsp=.  vowls passes these URIs
+to Emacs untouched, so a package that adds a handler for them to
+=file-name-handler-alist= opens them, for example
+[[https://elpa.gnu.org/packages/jarchive.html][jarchive]] with =(jarchive-mode)=.  Calling =vowls-ensure= in such a
+buffer attaches it to the project whose server returned the URI.
+Locations without a handler are left out with a message.
+Such handlers read the archive on the local host, also when the server
+runs on a remote one.
+
 ** Language-specific extensions
 Call =(vowls-buffer-servers)= to inspect the servers attached to the
 current buffer in priority order, and =(plist-get (vowls-text-document)

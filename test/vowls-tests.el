@@ -1387,9 +1387,6 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 (require 'tramp)
 
-(when-let* ((unzip (executable-find "unzip")))
-  (add-to-list 'tramp-remote-path (file-name-directory unzip)))
-
 (dolist (method '(("vowlsdirect" (tramp-direct-async ("-c"))) ("vowlstty")))
   (add-to-list 'tramp-methods
                `(,(car method)
@@ -2427,7 +2424,8 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
     (:equal (vowls-tests--code-action-resolve-cancel)
             '(t nil 1 "fred x\n"))
     (:equal (vowls-tests--window-end-and-unvisit-and-uris)
-            '(t t (nil nil "/tmp/demo.txt" "/tmp/demo.txt" nil)
+            '(t t ("https://example.org/a.txt" "untitled:Untitled-1"
+                   "/tmp/demo.txt" "/tmp/demo.txt" nil)
               (nil ("textDocument/didOpen" "textDocument/didClose"))))
     (:equal (vowls-tests--unvisited-cleanup-and-ontype)
             '((nil 0 nil nil) "fn main() {\n    "))))
@@ -3665,186 +3663,6 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                      (buffer-substring-no-properties (point-min) (point-max))))))
     (list kill-res narrow-res toggle-res)))
 
-(defun vowls-tests--make-zip (path entries)
-  "Create zip archive PATH containing ENTRIES, an alist of (MEMBER . TEXT)."
-  (let* ((local-path (file-local-name path))
-         (script
-          "import json, sys, zipfile
-with zipfile.ZipFile(sys.argv[1], 'w') as zf:
-    for name, text in json.loads(sys.argv[2]):
-        zf.writestr(name, text.encode('utf-8'))")
-         (payload (json-serialize (vconcat (mapcar (lambda (e) (vector (car e) (cdr e))) entries)))))
-    (cl-assert (zerop (call-process "python3" nil nil nil "-c" script local-path payload)))))
-
-(defun vowls-tests--archive-uri-parsing ()
-  "Verify zipfile and jar URI parsing while keeping `vowls-uri-to-path' narrow."
-  (list
-   (vowls-uri-to-path "zipfile:///tmp/a.jar::cljs/core.cljc")
-   (vowls-uri-to-path "jar:file:///tmp/a.jar!/cljs/core.cljc")
-   (vowls--parse-archive-uri "zipfile:///tmp/a.jar::cljs/core.cljc")
-   (vowls--parse-archive-uri "zipfile://localhost/tmp/my%20dir/a.jar::pkg/a%20b.cljs")
-   (vowls--parse-archive-uri "jar:file:///tmp/a.jar!/reagent/dom/client.cljs")
-   (vowls--parse-archive-uri "JAR:FILE://LOCALHOST/tmp/a.jar!/%E6%97%A5%E6%9C%AC.cljs")
-   (vowls--parse-archive-uri "zipfile:///tmp/a.jar::/leading/slash.clj")
-   (vowls--parse-archive-uri "zipfile:///tmp/a.jar::")
-   (vowls--parse-archive-uri "jar:file:///tmp/a.jar!/")
-   (vowls--parse-archive-uri "zipfile:///tmp/a.jar")
-   (vowls--parse-archive-uri "zipfile://example.com/tmp/a.jar::a.clj")
-   (vowls--parse-archive-uri "file:///tmp/a.jar")
-   (vowls--parse-archive-uri "https://example.org/a.txt")))
-
-(defun vowls-tests--archive-definition ()
-  "Verify definition jump, buffer reuse, dedup, and errors for jar archives."
-  (let* ((tmp-dir (make-temp-file "vowls-jar-" t))
-         (jar (expand-file-name "demo-1.0.jar" tmp-dir))
-         (member "pkg/core.el")
-         (zip-uri (format "zipfile://%s::%s" (url-hexify-string jar url-path-allowed-chars) member))
-         (jar-uri (format "jar:file://%s!/%s" (url-hexify-string jar url-path-allowed-chars) member))
-         (missing-uri (format "zipfile://%s::missing/file.el"
-                              (url-hexify-string jar url-path-allowed-chars)))
-         (opened-buf nil))
-    (unwind-protect
-        (progn
-          (vowls-tests--make-zip
-           jar
-           (list (cons member
-                       ";; header\n(defun あ-demo ()\n  \"😀\" 'ok)\n")))
-          (let ((loc (list :uri zip-uri
-                           :range '(:start (:line 1 :character 7)
-                                    :end (:line 1 :character 13))))
-                (link (list :targetUri jar-uri
-                            :targetRange '(:start (:line 1 :character 0)
-                                           :end (:line 2 :character 11))
-                            :targetSelectionRange '(:start (:line 1 :character 7)
-                                                    :end (:line 1 :character 13)))))
-            (vowls-tests--with-buffer
-                (list (vowls-tests--contact :references (vector loc)))
-                "demo\n"
-              (let* ((server (car vowls--servers))
-                     (xrefs (xref-backend-definitions 'vowls (xref-backend-identifier-at-point 'vowls)))
-                     (item (car xrefs))
-                     (xref-loc (xref-item-location item))
-                     (summary (xref-item-summary item))
-                     (extract-calls 0)
-                     (orig-extract (symbol-function 'vowls--insert-archive-member))
-                     marker1 marker2 dedup-count label edit-err missing-err stray-bufs)
-                (cl-letf (((symbol-function 'vowls--insert-archive-member)
-                           (lambda (a m)
-                             (cl-incf extract-calls)
-                             (funcall orig-extract a m))))
-                  (setq marker1 (xref-location-marker xref-loc)
-                        opened-buf (marker-buffer marker1))
-                  ;; Second jump via `jar:file://' to the same entry reuses the open buffer.
-                  (let* ((link-xrefs (vowls-tests--wait
-                                      (vowls--xrefs-soon (list (cons server (list link))) "demo")))
-                         (link-loc (xref-item-location (car link-xrefs))))
-                    (setq marker2 (xref-location-marker link-loc))))
-                ;; Deduplicating zipfile:// and jar:file:// pointing to the same location.
-                (setq dedup-count
-                      (length (vowls-tests--wait
-                               (vowls--xrefs-soon (list (cons server (list loc link))) "demo"))))
-                ;; Workspace symbol label formats archive concisely.
-                (setq label
-                      (vowls--workspace-symbol-label
-                       (list :name "あ-demo" :containerName "pkg" :location loc)
-                       server))
-                ;; WorkspaceEdit still rejects archive URIs.
-                (setq edit-err
-                      (null (vowls-apply-workspace-edit
-                             (list :changes (list (intern (concat ":" zip-uri))
-                                                  (vector (vowls-tests--edit '(0 . 0) '(0 . 1) "x"))))
-                             server nil)))
-                ;; Missing member signals user-error and leaves no stray buffer.
-                (let ((before (length (buffer-list)))
-                      (missing-xrefs
-                       (vowls-tests--wait
-                        (vowls--xrefs-soon
-                         (list (cons server
-                                     (list (list :uri missing-uri
-                                                 :range '(:start (:line 0 :character 0)
-                                                          :end (:line 0 :character 1))))))
-                         "missing"))))
-                  (setq missing-err
-                        (condition-case _err
-                            (progn (xref-location-marker (xref-item-location (car missing-xrefs)))
-                                   nil)
-                          (user-error t)))
-                  (setq stray-bufs (- (length (buffer-list)) before)))
-                (with-current-buffer opened-buf
-                  (goto-char marker1)
-                  (list
-                   (length xrefs)
-                   (substring-no-properties summary)
-                   (get-text-property 7 'face summary)
-                   (equal (xref-location-group xref-loc) (format "%s::%s" jar member))
-                   (xref-location-line xref-loc)
-                   (eq opened-buf (marker-buffer marker2))
-                   (= (marker-position marker1) (marker-position marker2))
-                   extract-calls
-                   buffer-read-only
-                   (null buffer-file-name)
-                   (buffer-modified-p)
-                   (and (derived-mode-p 'emacs-lisp-mode) t)
-                   (null vowls-mode)
-                   (line-number-at-pos)
-                   (current-column)
-                   (looking-at-p "あ-demo")
-                   dedup-count
-                   label
-                   edit-err
-                   missing-err
-                   stray-bufs))))))
-      (when (buffer-live-p opened-buf)
-        (kill-buffer opened-buf))
-      (delete-directory tmp-dir t))))
-
-(defun vowls-tests--remote-archive ()
-  "Verify remote archive xref resolution sends zero synchronous TRAMP commands."
-  (let ((count 0))
-    (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\n"
-      (let* ((server (car vowls--servers))
-             (remote-jar (expand-file-name "remote-demo.jar" dir))
-             (local-jar (file-local-name remote-jar))
-             (member "ns/demo.cljs")
-             (uri (format "zipfile://%s::%s"
-                          (url-hexify-string local-jar url-path-allowed-chars)
-                          member))
-             (counter (lambda (&rest _) (cl-incf count)))
-             xrefs)
-        (vowls-tests--make-zip local-jar (list (cons member "(ns ns.demo)\n(defn hi [] \"あ\")\n")))
-        (advice-add 'tramp-send-command :before counter)
-        (unwind-protect
-            (setq xrefs
-                  (vowls-tests--wait
-                   (vowls--xrefs-soon
-                    (list (cons server
-                                (list (list :uri uri
-                                            :range '(:start (:line 1 :character 6)
-                                                     :end (:line 1 :character 8))))))
-                    "hi")))
-          (advice-remove 'tramp-send-command counter))
-        (list count
-              (length xrefs)
-              (substring-no-properties (xref-item-summary (car xrefs)))
-              (xref-location-line (xref-item-location (car xrefs)))
-              (equal (xref-location-group (xref-item-location (car xrefs)))
-                     (format "%s::%s" remote-jar member)))))))
-
-(cort-deftest vowls/archive-xref
-  '((:equal (vowls-tests--archive-uri-parsing)
-            '(nil nil
-              ("/tmp/a.jar" . "cljs/core.cljc")
-              ("/tmp/my dir/a.jar" . "pkg/a b.cljs")
-              ("/tmp/a.jar" . "reagent/dom/client.cljs")
-              ("/tmp/a.jar" . "日本.cljs")
-              ("/tmp/a.jar" . "leading/slash.clj")
-              nil nil nil nil nil nil))
-    (:equal (vowls-tests--archive-definition)
-            '(1 "(defun あ-demo ()" xref-match t 2 t t 1 t t nil t t 2 7 t 1
-              "あ-demo  pkg  demo-1.0.jar::pkg/core.el:2" t t 0))
-    (:equal (vowls-tests--remotely (vowls-tests--remote-archive))
-            (vowls-tests--both '(0 1 "(defn hi [] \"あ\")" 2 t)))))
-
 (cort-deftest vowls/batch6-pbt-and-scenarios
   '((:equal (vowls-tests--pbt-run 20261222 240)
             '(240 t))
@@ -3852,5 +3670,296 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
             '((t "recovered hover")
               (t "middle_done\n" 1 t)
               t))))
+
+;;; Non-file URIs
+
+(defvar vowls-tests--archive nil
+  "Alist of (URI . TEXT) of the members `vowls-tests--archive-handler' opens.")
+
+(defvar vowls-tests--archive-reads 0
+  "Number of reads through `vowls-tests--archive-handler'.")
+
+(defconst vowls-tests--archive-regexp
+  "\\`\\(?:jar:file\\|zipfile\\)://\\(/.*\\.jar\\)\\(?:!\\|::\\)/?\\(.*\\)\\'")
+
+(defun vowls-tests--archive-handler (op &rest args)
+  "Handle the file operation OP with ARGS the way jarchive 0.12.0 does.
+Reading a member makes the buffer visit it and renames the buffer, even
+when the caller did not ask to visit the file."
+  (let* ((uri (car args))
+         (inhibit-file-name-handlers
+          (cons #'vowls-tests--archive-handler
+                (and (eq inhibit-file-name-operation op) inhibit-file-name-handlers)))
+         (inhibit-file-name-operation op))
+    (if (not (and (stringp uri) (string-match vowls-tests--archive-regexp uri)))
+        (apply op args)
+      (let ((jar (match-string 1 uri))
+            (member (match-string 2 uri)))
+        (pcase op
+          ((or 'expand-file-name 'file-truename 'abbreviate-file-name) uri)
+          ('file-name-directory (file-name-directory jar))
+          ('file-name-nondirectory (file-name-nondirectory member))
+          ((or 'file-readable-p 'file-exists-p) t)
+          ((or 'file-writable-p 'file-directory-p 'file-attributes 'file-remote-p
+               'file-symlink-p 'vc-registered 'make-auto-save-file-name)
+           nil)
+          ('get-file-buffer
+           (seq-find (lambda (b) (equal uri (buffer-local-value 'buffer-file-name b)))
+                     (buffer-list)))
+          ('insert-file-contents
+           (cl-incf vowls-tests--archive-reads)
+           (setq buffer-file-name uri)
+           (insert (or (cdr (assoc uri vowls-tests--archive))
+                       (error "No member %s" member)))
+           (goto-char (point-min))
+           (unless (nth 1 args) (set-buffer-modified-p nil))
+           (rename-buffer (format "%s(%s)" (file-name-nondirectory member)
+                                  (file-name-nondirectory jar))
+                          t)
+           (list uri (buffer-size)))
+          (_ (apply op args)))))))
+
+(defmacro vowls-tests--with-archive (members &rest body)
+  "Run BODY with a file name handler that opens MEMBERS, an alist of (URI . TEXT)."
+  (declare (indent 1))
+  `(let ((vowls-tests--archive ,members)
+         (vowls-tests--archive-reads 0)
+         (vowls--uri-projects (make-hash-table :test #'equal))
+         (file-name-handler-alist
+          (cons (cons vowls-tests--archive-regexp #'vowls-tests--archive-handler)
+                file-name-handler-alist)))
+     ,@body))
+
+(defun vowls-tests--uri-location (uri line start end)
+  "Return the location of the characters START to END of LINE of URI."
+  (list :uri uri :range (list :start (list :line line :character start)
+                              :end (list :line line :character end))))
+
+(defun vowls-tests--uri-conversion ()
+  "Convert URIs to file names and back, with and without a handler."
+  (let ((uris '("zipfile:///tmp/a%20b.jar::cljs/core.cljc"
+                "jar:file:///tmp/a.jar!/cljs/core.cljc"
+                "jdt://contents/java.base/java.lang/String.class?=x"
+                "untitled:Untitled-1"))
+        (default-directory "/tmp/"))
+    (list
+     (cl-every (lambda (uri)
+                 (and (equal (vowls-uri-to-path uri) uri)
+                      (equal (vowls-path-to-uri uri) uri)
+                      (equal (vowls--normalize-file uri) uri)))
+               uris)
+     (mapcar #'vowls--uri-openable-p uris)
+     (vowls-tests--with-archive nil (mapcar #'vowls--uri-openable-p uris))
+     ;; Handlers of suffixes do not open URIs.
+     (progn (auto-compression-mode 1)
+            (vowls--uri-openable-p "zipfile:///tmp/a.jar::b.el.gz"))
+     (mapcar #'vowls-uri-to-path
+             '("file:///tmp/a%20b.txt" "FILE://localhost/tmp/a" "file://host/tmp/a"
+               "/tmp/a" "c:/tmp/a" "" nil))
+     (mapcar #'vowls-path-to-uri '("/tmp/a b.txt" "/vowlstty::/tmp/a" "rel.txt"))
+     (mapcar (lambda (file) (and (vowls--uri-p file) t))
+             '("/tmp/zipfile://a" "c:/tmp/a" "/ssh:host:/a" "zipfile:///a")))))
+
+(defun vowls-tests--uri-xref ()
+  "Jump to an archive member through a file name handler and work there."
+  (let* ((uri "zipfile:///nowhere/lib.jar::pkg/core.txt")
+         (loc (vowls-tests--uri-location uri 1 9 11))
+         (vowls-workspace-configuration nil)
+         member-buffer)
+    (vowls-tests--with-archive (list (cons uri "header\n(defn あ😀 [])\n"))
+      (unwind-protect
+          (vowls-tests--with-buffer
+              (list (vowls-tests--contact :references (vector loc loc)))
+              "foo\n"
+            (let* ((server (car vowls--servers))
+                   (source (current-buffer))
+                   (before (mapcar #'buffer-name (buffer-list)))
+                   (item (car (xref-backend-definitions
+                               'vowls (xref-backend-identifier-at-point 'vowls))))
+                   (references (xref-backend-references
+                                'vowls (xref-backend-identifier-at-point 'vowls)))
+                   (location (xref-item-location item))
+                   (leaked (cl-set-difference
+                            (mapcar #'buffer-name (buffer-list)) before :test #'equal))
+                   (reads vowls-tests--archive-reads)
+                   (servers (length (vowls-servers)))
+                   (text-mode-hook '(vowls-ensure))
+                   (marker (xref-location-marker location)))
+              (setq member-buffer (marker-buffer marker))
+              (list
+               (list (substring-no-properties (xref-item-summary item))
+                     (length references)
+                     (equal (xref-location-group location) uri)
+                     (xref-location-line location)
+                     (xref-file-location-column location)
+                     leaked reads)
+               ;; The member joined the server of the source buffer.
+               (with-current-buffer member-buffer
+                 (vowls-tests--wait-until (lambda () vowls--opened))
+                 (list (equal buffer-file-name uri)
+                       buffer-read-only
+                       (line-number-at-pos marker)
+                       (equal vowls--servers (list server))
+                       (= servers (length (vowls-servers)))
+                       (equal (plist-get (vowls-text-document) :uri) uri)
+                       (equal (vowls-tests--server-text server) (buffer-string))
+                       (progn (vowls-ensure) (equal vowls--servers (list server)))))
+               ;; Later answers use the open buffer.
+               (progn
+                 (setq vowls-tests--archive-reads 0)
+                 (list (length (vowls-tests--wait
+                                (vowls--xrefs-soon (list (list server loc)) "foo")))
+                       vowls-tests--archive-reads
+                       (eq (vowls--file-buffer uri) member-buffer)))
+               ;; Settings come from the project, not from the archive.
+               (list (eq (vowls--server-primary-buffer server) source)
+                     (let (directories)
+                       (cl-letf (((symbol-function 'vowls--dir-local-configuration)
+                                  (lambda (_ directory _) (push directory directories) 'none)))
+                         (vowls--workspace-configuration server uri))
+                       (equal directories (list (file-name-as-directory dir)))))
+               (vowls--watch-rule server dir
+                                  (list :globPattern (list :baseUri uri :pattern "*")))
+               (progn
+                 (vowls--diagnostics-notification
+                  server 'textDocument/publishDiagnostics
+                  (list :uri uri
+                        :diagnostics
+                        (vector (list :range (plist-get loc :range) :message "bad"))))
+                 (vowls--process-pending-diagnostics)
+                 (with-current-buffer member-buffer
+                   (length (alist-get server vowls--diagnostics))))
+               (vowls--workspace-symbol-label (list :name "core" :location loc) server)
+               ;; Edits of an open or closed member change nothing.
+               (let ((buffers (length (buffer-list)))
+                     (inhibit-message t))
+                 (list
+                  (mapcar
+                   (lambda (target)
+                     (vowls-apply-workspace-edit
+                      (list :documentChanges
+                            (vector
+                             (list :textDocument (list :uri (vowls-path-to-uri file))
+                                   :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 3) "bar")))
+                             (list :textDocument (list :uri target)
+                                   :edits (vector (vowls-tests--edit '(0 . 0) '(0 . 1) "x")))))
+                      server nil))
+                   (list uri "zipfile:///nowhere/lib.jar::closed.txt"))
+                  (buffer-string)
+                  (- (length (buffer-list)) buffers))))))
+        (when (buffer-live-p member-buffer) (kill-buffer member-buffer))))))
+
+(defun vowls-tests--uri-remote ()
+  "Look up a member for a remote server; the handler opens it on this host."
+  (let* ((uri "zipfile:///nowhere/lib.jar::pkg/core.txt")
+         (loc (vowls-tests--uri-location uri 1 0 4))
+         (count 0)
+         (counter (lambda (&rest _) (cl-incf count)))
+         member-buffer)
+    (vowls-tests--with-archive (list (cons uri "header\nbody\n"))
+      (unwind-protect
+          (vowls-tests--with-buffer (list (vowls-tests--contact)) "foo\n"
+            (let ((server (car vowls--servers))
+                  (servers (length (vowls-servers)))
+                  xrefs)
+              (advice-add 'tramp-send-command :before counter)
+              (unwind-protect
+                  (setq xrefs (vowls-tests--wait
+                               (vowls--xrefs-soon (list (list server loc)) "foo")))
+                (advice-remove 'tramp-send-command counter))
+              (setq member-buffer
+                    (marker-buffer (xref-location-marker (xref-item-location (car xrefs)))))
+              (with-current-buffer member-buffer
+                (text-mode)
+                (vowls-ensure)
+                (vowls-tests--wait-until (lambda () vowls--opened))
+                (list count
+                      (substring-no-properties (xref-item-summary (car xrefs)))
+                      (equal vowls--servers (list server))
+                      (= servers (length (vowls-servers)))
+                      (equal (vowls-tests--server-text server) (buffer-string))))))
+        (when (buffer-live-p member-buffer) (kill-buffer member-buffer))))))
+
+(defun vowls-tests--uri-unreadable ()
+  "Return the lines and leaked buffers of locations whose reads fail."
+  (vowls-tests--with-archive nil
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "foo\n"
+      (let* ((server (car vowls--servers))
+             (uri "jar:file:///nowhere/lib.jar!/gone.txt")
+             (before (buffer-list))
+             (xrefs (vowls-tests--wait
+                     (vowls--xrefs-soon
+                      (list (list server
+                                  (vowls-tests--uri-location uri 2 0 1)
+                                  (vowls-tests--uri-location uri 5 0 1)))
+                      "foo"))))
+        (list (mapcar (lambda (x) (xref-location-line (xref-item-location x))) xrefs)
+              vowls-tests--archive-reads
+              (cl-set-difference (buffer-list) before))))))
+
+(defun vowls-tests--uri-without-handler ()
+  "Look up and visit non-file URIs that no file name handler opens."
+  (let* ((uri "zipfile:///nowhere/lib.jar::pkg/core.txt")
+         (loc (vowls-tests--uri-location uri 1 0 1))
+         (vowls--uri-projects (make-hash-table :test #'equal))
+         (messages nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact :references (vector loc)))
+        "foo\n"
+      (let* ((server (car vowls--servers))
+             (before (buffer-list))
+             (servers (length (vowls-servers)))
+             (local (vowls-tests--uri-location (vowls-path-to-uri file) 0 0 3)))
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format &rest args) (push (apply #'format format args) messages))))
+          (list
+           (xref-backend-definitions 'vowls (xref-backend-identifier-at-point 'vowls))
+           (length messages)
+           ;; The other locations of an answer stay.
+           (mapcar (lambda (xref)
+                     (equal (xref-location-group (xref-item-location xref)) file))
+                   (vowls-tests--wait
+                    (vowls--xrefs-soon (list (list server loc local loc)) "foo")))
+           (length messages)
+           (vowls-apply-workspace-edit
+            (list :changes (list (intern (concat ":" uri))
+                                 (vector (vowls-tests--edit '(0 . 0) '(0 . 0) "x"))))
+            server nil)
+           (cl-set-difference (buffer-list) before)
+           (hash-table-count vowls--uri-projects)
+           ;; A buffer of a URI that no server sent starts no server.
+           (with-temp-buffer
+             (setq buffer-file-name uri)
+             (unwind-protect
+                 (progn
+                   (setq major-mode 'text-mode)
+                   (vowls-ensure)
+                   (list vowls--servers
+                         (= servers (length (vowls-servers)))
+                         (condition-case err (vowls-ensure t)
+                           (user-error (cadr err)))))
+               (setq buffer-file-name nil)))))))))
+
+(cort-deftest vowls/non-file-uris
+  '((:equal (vowls-tests--uri-conversion)
+            '(t (nil nil nil nil) (0 0 nil nil) nil
+              ("/tmp/a b.txt" "/tmp/a" nil nil nil nil nil)
+              ("file:///tmp/a%20b.txt" "file:///tmp/a" "file:///tmp/rel.txt")
+              (nil nil nil t)))
+    (:equal (vowls-tests--uri-xref)
+            '(("(defn あ😀 [])" 1 t 2 8 nil 2)
+              (t t 2 t t t t t)
+              (1 0 t)
+              (t t)
+              nil
+              1
+              "core  zipfile:///nowhere/lib.jar::pkg/core.txt:2"
+              ((nil nil) "foo\n" 0)))
+    (:equal (vowls-tests--remotely (vowls-tests--uri-remote))
+            (vowls-tests--both '(0 "body" t t t)))
+    (:equal (vowls-tests--uri-unreadable) '((3 6) 1 nil))
+    (:equal (vowls-tests--uri-without-handler)
+            '(nil 1 (t) 2 nil nil 0
+              (nil t "[vowls] No server sent zipfile:///nowhere/lib.jar::pkg/core.txt")))))
 
 ;;; vowls-tests.el ends here

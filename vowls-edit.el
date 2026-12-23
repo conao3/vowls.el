@@ -365,7 +365,9 @@ When OPENED-OUT is a cons cell, store newly visited buffers in its car."
     (pcase-dolist (`(,uri ,version ,edits) (nreverse changes))
       (let* ((file (vowls-uri-to-path uri server))
              (open (and file (vowls--file-buffer file))))
-        (unless file
+        (unless (and file
+                     (or (not (vowls--uri-p file))
+                         (and (vowls--uri-openable-p file) (file-writable-p file))))
           (error "Unsupported document URI: %s" uri))
         (when (and (integerp version)
                    (not (and open (= version (buffer-local-value 'vowls--version open)))))

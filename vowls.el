@@ -271,22 +271,38 @@ Keep SERVER in `vowls--servers' when KEEP-SERVER is non-nil."
     (setq vowls--completion-session nil))
   (force-mode-line-update))
 
+(defun vowls--buffer-project ()
+  "Return the project of the file of the current buffer.
+A buffer visiting a non-file URI, like a member of an archive, belongs
+to the project whose server sent the URI, or to none when it is unknown."
+  (if (vowls--uri-p buffer-file-name)
+      (gethash buffer-file-name vowls--uri-projects)
+    (or (project-current) (cons 'transient default-directory))))
+
 ;;;###autoload
 (defun vowls-ensure (&optional interactive)
   "Attach the configured servers to the current buffer.
 Close the document on replaced servers.  New servers start and
 initialize in the background, so this returns at once.  When
-INTERACTIVE is non-nil, signal `user-error' if no server can attach."
+INTERACTIVE is non-nil, signal `user-error' if no server can attach.
+A buffer visiting a non-file URI joins the project of the server that
+sent it, and gets no server when none did."
   (interactive "p")
   (if (not buffer-file-name)
       (when interactive
         (user-error "[vowls] Buffer %s is not visiting a file" (buffer-name)))
-    (let* ((project (or (project-current) (cons 'transient default-directory)))
-           (found (vowls--lookup major-mode project)))
+    (let* ((project (vowls--buffer-project))
+           (found (and project
+                       (let ((default-directory (if (vowls--uri-p buffer-file-name)
+                                                    (vowls--project-root project)
+                                                  default-directory)))
+                         (vowls--lookup major-mode project)))))
       (if (null (cdr found))
           (when interactive
-            (user-error "[vowls] No server program for %s; check `vowls-server-programs'"
-                        major-mode))
+            (if project
+                (user-error "[vowls] No server program for %s; check `vowls-server-programs'"
+                            major-mode)
+              (user-error "[vowls] No server sent %s" buffer-file-name)))
         (setq vowls--language-id (car found))
         (let* ((first-error nil)
                (servers
@@ -404,9 +420,9 @@ INTERACTIVE is non-nil, signal `user-error' if no server can attach."
        (dolist (b buffers)
          (when (buffer-live-p b)
            (with-current-buffer b
-             (when buffer-file-name
-               (let ((root (vowls--project-root
-                            (or (project-current) (cons 'transient default-directory)))))
+             (when-let* ((buffer-file-name)
+                         (project (vowls--buffer-project)))
+               (let ((root (vowls--project-root project)))
                  (maphash (lambda (key _)
                             (when (equal (car key) root)
                               (remhash key vowls--reconnect-attempts)))
