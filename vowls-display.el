@@ -700,22 +700,30 @@ changed, is sent again once Emacs is idle."
   (dolist (server vowls--servers)
     (vowls--remove-server-display server)))
 
+(defun vowls--refresh-server-display (server)
+  "Ask for the tokens and hints of the buffers of SERVER again."
+  (dolist (buffer (vowls-server-buffers server))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer (vowls--schedule-display)))))
+
 (defun vowls--display-notification (server method params)
-  "Update tokens and hints based on METHOD and PARAMS from SERVER."
+  "Update tokens and hints when METHOD and PARAMS say SERVER is quiescent."
   (when (and (eq method 'experimental/serverStatus) (eq (plist-get params :quiescent) t))
-    (setq method 'workspace/inlayHint/refresh))
-  (pcase method
+    (vowls--refresh-server-display server)))
+
+(defun vowls--display-event (server event _data)
+  "Update or remove tokens and hints of SERVER because of EVENT."
+  (pcase event
     ('vowls/exited
      (dolist (buffer (vowls-server-buffers server))
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
            (vowls--remove-server-display server)))))
     ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh)
-     (dolist (buffer (vowls-server-buffers server))
-       (when (buffer-live-p buffer)
-         (with-current-buffer buffer (vowls--schedule-display)))))))
+     (vowls--refresh-server-display server))))
 
 (add-hook 'vowls-server-notification-functions #'vowls--display-notification)
+(add-hook 'vowls--server-event-functions #'vowls--display-event)
 
 
 ;;; Imenu
@@ -851,7 +859,7 @@ When none were fetched yet, wait for them while no input arrives."
   (let ((args '("ls-files" "--cached" "--others" "--exclude-standard")))
     (vow-then
      (if (vowls-server-remote server)
-         (vowls--remote-run directory (string-join (cons "git" args) " ") "")
+         (vowls--remote-run directory (string-join (cons "git" args) " ") "" t)
        (apply #'vow-process "git" "-C" directory args))
      (lambda (output)
        (cons directory
@@ -957,9 +965,9 @@ Directories are added a few at a time from timers."
         (file-notify-rm-watch d))))
   (remhash key vowls--file-watches))
 
-(defun vowls--watch-notification (server method params)
-  "Handle registrations and the exit of SERVER for METHOD with PARAMS."
-  (pcase method
+(defun vowls--watch-event (server event params)
+  "Handle registrations and the exit of SERVER for EVENT with PARAMS."
+  (pcase event
     ('vowls/register
      (when (equal (plist-get params :method) "workspace/didChangeWatchedFiles")
        (vowls--register-watches server (plist-get params :id)
@@ -970,7 +978,7 @@ Directories are added a few at a time from timers."
      (maphash (lambda (key _) (when (eq (car key) server) (vowls--unregister-watches key)))
               vowls--file-watches))))
 
-(add-hook 'vowls-server-notification-functions #'vowls--watch-notification)
+(add-hook 'vowls--server-event-functions #'vowls--watch-event)
 
 
 ;;; Setup

@@ -638,9 +638,11 @@ Interactively, ask for a placeholder when the server supports it."
         (mapcar (lambda (server)
                   (cons server (vowls-request server :textDocument/codeAction
                                               (vowls--code-action-params server beg end quickfix)
-                                              :token token)))
+                                              :token token :timeout vowls-merge-timeout)))
                 servers))
        (lambda (settled)
+         (pcase-dolist (`(,server . ,result) settled)
+           (vowls--report-timeout server (plist-get result :reason)))
          (when (and (buffer-live-p buffer)
                     (eq (current-buffer) buffer) (= (point) point)
                     (or (not window) (eq (selected-window) window))

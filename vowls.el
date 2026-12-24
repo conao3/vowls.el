@@ -56,8 +56,7 @@
 
 (defvar eglot-server-programs)
 
-(defcustom vowls-server-programs
-  '((emacs-lisp-mode . ("elsmith" "server" "run-server")))
+(defcustom vowls-server-programs nil
   "Servers for each major mode, in the format of `eglot-server-programs'.
 Each element is (MODES . CONTACTS).  MODES is a major mode, a list of
 them, or (MODE :language-id ID).  CONTACTS is one contact, a list of
@@ -68,7 +67,8 @@ recursively into the default client capabilities, with contact values
 taking precedence), `:vowls-features' (the features to ask the
 server for) and `:vowls-priority' (larger is asked first for features
 one server answers).  Major modes missing here use
-`eglot-server-programs'."
+`eglot-server-programs'.  Contacts that ask for a TCP connection,
+like (\"localhost\" 8080) or one with `:autoport', are skipped."
   :type '(alist :key-type sexp :value-type sexp)
   :group 'vowls
   :package-version '(vowls . "0.2.0"))
@@ -202,8 +202,13 @@ Servers are in priority order and may still be starting."
               vowls--servers ",")
    "]"))
 
+(defvar-local vowls--flymake-enabled nil
+  "Non-nil if `vowls-mode' enabled `flymake-mode' in the current buffer.")
+
 (define-minor-mode vowls-mode
   "Minor mode for buffers whose documents vowls keeps in its servers.
+Use `vowls-ensure' to start it: that command finds and attaches the
+servers, and this mode alone attaches none.
 \\{vowls-mode-map}"
   :lighter (:eval (vowls--mode-line))
   :keymap vowls-mode-map
@@ -221,6 +226,8 @@ Servers are in priority order and may still be starting."
         (vowls--edit-setup)
         (vowls--display-setup)
         (dolist (server vowls--servers) (vowls--did-open server))
+        (unless (bound-and-true-p flymake-mode)
+          (setq vowls--flymake-enabled t))
         (flymake-mode 1)
         ;; Flymake may ask before a server is ready to answer a pull.
         (dolist (server vowls--servers)
@@ -239,7 +246,10 @@ Servers are in priority order and may still be starting."
     (vowls--display-teardown)
     (vowls--did-close)
     (vowls--document-teardown)
-    (setq vowls--servers nil)))
+    (when vowls--flymake-enabled
+      (flymake-mode -1))
+    (setq vowls--servers nil
+          vowls--flymake-enabled nil)))
 
 (defun vowls--buffer-killed ()
   "Close the document of the current buffer and shut idle servers down."
@@ -368,9 +378,9 @@ sent it, and gets no server when none did."
        (message "[vowls] Reconnecting %s failed (%s). Use M-x vowls-reconnect"
                 (vowls-server-name server) (error-message-string err))))))
 
-(defun vowls--server-exit-notification (server method status)
-  "Detach SERVER in open buffers after METHOD and reconnect if STATUS was ready."
-  (when (eq method 'vowls/exited)
+(defun vowls--server-exit-event (server event status)
+  "Detach SERVER in open buffers after EVENT and reconnect if STATUS was ready."
+  (when (eq event 'vowls/exited)
     (when-let* ((buffers (vowls--server-buffers server)))
       (dolist (buffer buffers)
         (when (buffer-live-p buffer)
@@ -389,7 +399,7 @@ sent it, and gets no server when none did."
             (message "[vowls] %s exited. Use M-x vowls-reconnect"
                      (vowls-server-name server))))))))
 
-(add-hook 'vowls-server-notification-functions #'vowls--server-exit-notification)
+(add-hook 'vowls--server-event-functions #'vowls--server-exit-event)
 
 (defun vowls-shutdown (&optional server)
   "Shut SERVER down, or the servers of the current buffer."
@@ -428,6 +438,135 @@ sent it, and gets no server when none did."
                               (remhash key vowls--reconnect-attempts)))
                           vowls--reconnect-attempts))
                (vowls-ensure)))))))))
+
+
+;;; Status
+
+(defvar-local vowls-status--source nil
+  "Buffer whose servers and routes the status buffer shows.")
+
+(defvar-keymap vowls-status-mode-map
+  :doc "Keymap of `vowls-status-mode'."
+  :parent (make-composed-keymap button-buffer-map special-mode-map))
+
+(define-derived-mode vowls-status-mode special-mode "Vowls Status"
+  "Major mode showing the servers of vowls and the features they answer."
+  (setq-local revert-buffer-function #'vowls-status--refresh)
+  (setq header-line-format " g Refresh  RET Open log  q Quit"))
+
+(defun vowls-status--insert-field (name value)
+  "Insert a line with the field NAME and VALUE."
+  (insert (propertize (format "  %-10s" name) 'face 'shadow) value "\n"))
+
+(defun vowls-status--insert-logs (buffers)
+  "Insert buttons opening the live ones of the log BUFFERS."
+  (let ((buffers (seq-filter #'buffer-live-p buffers)))
+    (if (null buffers)
+        (insert "none")
+      (dolist (buffer buffers)
+        (unless (eq buffer (car buffers)) (insert "  "))
+        (insert-text-button
+         (if (string-suffix-p " stderr*" (buffer-name buffer)) "[stderr]" "[events]")
+         'follow-link t
+         'help-echo (buffer-name buffer)
+         'action (lambda (_)
+                   (if (buffer-live-p buffer)
+                       (pop-to-buffer buffer)
+                     (user-error "[vowls] The log buffer is gone"))))))
+    (insert "\n")))
+
+(defun vowls-status--insert-server (server)
+  "Insert the state of SERVER."
+  (let ((info (vowls-server-info server)))
+    (insert (propertize (vowls-server-name server) 'face 'bold) "\n")
+    (vowls-status--insert-field
+     "Status" (string-join
+               (delq nil (list (symbol-name (vowls-server-status server))
+                               (and (vowls-server-busy server) "busy")
+                               (cdar (vowls-server-progress server))))
+               ", "))
+    (when info
+      (vowls-status--insert-field
+       "Server" (string-join (delq nil (list (plist-get info :name) (plist-get info :version)))
+                             " ")))
+    (vowls-status--insert-field
+     "Project" (abbreviate-file-name (vowls--project-root (vowls-server-project server))))
+    (vowls-status--insert-field
+     "Encoding" (if (eq (vowls-server-status server) 'starting)
+                    "not negotiated"
+                  (symbol-name (vowls-server-position-encoding server))))
+    (vowls-status--insert-field
+     "Features" (if-let* ((features (vowls-server-features server)))
+                    (mapconcat #'symbol-name features " ")
+                  "all"))
+    (vowls-status--insert-field "Priority" (format "%s" (vowls-server-priority server)))
+    (vowls-status--insert-field "Buffers" (format "%d" (length (vowls--server-buffers server))))
+    (insert (propertize (format "  %-10s" "Logs") 'face 'shadow))
+    (vowls-status--insert-logs (vowls--server-log-buffers server))))
+
+(defun vowls-status--insert-routes (source)
+  "Insert the servers answering each feature in the buffer SOURCE."
+  (insert "\n" (propertize (format "Routing in %s" (buffer-name source)) 'face 'bold) "\n")
+  (pcase-dolist (`(,feature . ,_) vowls-feature-capabilities)
+    (let ((servers (with-current-buffer source (vowls--feature-route feature))))
+      (insert (format "  %-22s" feature)
+              (if servers
+                  (mapconcat #'vowls-server-name servers ", ")
+                (propertize "none" 'face 'shadow))
+              "\n"))))
+
+(defun vowls-status--refresh (&rest _)
+  "Redraw the status buffer."
+  (let* ((source (and (buffer-live-p vowls-status--source) vowls-status--source))
+         (attached (and source (buffer-local-value 'vowls--servers source)))
+         (servers (append attached (seq-difference (vowls-servers) attached #'eq)))
+         (shown (mapcan #'vowls--server-log-buffers (copy-sequence servers)))
+         (inhibit-read-only t)
+         (position (point))
+         failed)
+    (erase-buffer)
+    (unless servers
+      (insert "No servers.  Use M-x vowls-ensure in a file to start them.\n"))
+    (dolist (server servers)
+      (unless (eq server (car servers)) (insert "\n"))
+      (vowls-status--insert-server server))
+    (when attached
+      (vowls-status--insert-routes source))
+    (maphash (lambda (key buffers)
+               (when-let* ((buffers (seq-difference (seq-filter #'buffer-live-p buffers)
+                                                    shown #'eq)))
+                 (push (cons key buffers) failed)))
+             vowls--exited-buffers)
+    (when failed
+      (insert "\n" (propertize "Logs of failed servers" 'face 'bold) "\n")
+      (pcase-dolist (`((,root . ,contact) . ,buffers) failed)
+        (insert (format "  %s in %s  " (file-name-nondirectory (car contact))
+                        (abbreviate-file-name root)))
+        (vowls-status--insert-logs buffers)))
+    (goto-char (min position (point-max)))))
+
+;;;###autoload
+(defun vowls-status ()
+  "Show the running servers and which of them answer the current buffer."
+  (interactive)
+  (let ((source (current-buffer))
+        (buffer (get-buffer-create "*Vowls Status*")))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'vowls-status-mode)
+        (vowls-status-mode))
+      (unless (eq source buffer)
+        (setq vowls-status--source source))
+      (vowls-status--refresh))
+    (pop-to-buffer buffer)))
+
+(defun vowls-unload-function ()
+  "Stop vowls in all buffers for `unload-feature'."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (bound-and-true-p vowls-mode) (vowls-mode -1))))
+  (mapc #'vowls-server-shutdown (vowls-servers))
+  (remove-hook 'vowls--server-event-functions #'vowls--server-exit-event)
+  nil)
 
 (provide 'vowls)
 

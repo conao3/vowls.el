@@ -1247,6 +1247,8 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
     (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
       (vowls-mode -1)
       (kill-local-variable 'eldoc-documentation-strategy)
+      ;; `eldoc-mode' stays off in buffers without a source of documentation.
+      (add-hook 'eldoc-documentation-functions #'ignore nil t)
       (eldoc-mode (if eldoc 1 -1))
       (vowls-mode 1)
       (let ((during (list (local-variable-p 'eldoc-documentation-strategy) (and eldoc-mode t))))
@@ -1375,8 +1377,7 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
 
 (cort-deftest vowls/setup
   '((:equal (vowls-tests--eglot-fallback) '(("text" ("custom")) 0 "rust" t))
-    (:equal (vowls--lookup 'emacs-lisp-mode nil)
-            '("emacs-lisp" ("elsmith" "server" "run-server")))
+    (:eq (default-value 'vowls-server-programs) nil)
     (:equal (vowls--contacts (lambda () '("zero")) 'project) '(("zero")))
     (:equal (vowls--contacts (lambda (&optional interactive)
                                (list (if interactive "interactive" "one"))) 'project) '(("one")))
@@ -3670,6 +3671,309 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
             '((t "recovered hover")
               (t "middle_done\n" 1 t)
               t))))
+
+;;; Status, exits, timeouts and contacts
+
+(defun vowls-tests--log-buffer-count (directory)
+  "Return the number of log buffers of servers for the project DIRECTORY."
+  (let ((name (regexp-quote (file-name-nondirectory (directory-file-name directory)))))
+    (cl-count-if (lambda (buffer)
+                   (string-match-p (format "\\` ?\\*vowls: .*%s.* \\(stderr\\|events\\)\\*\\'" name)
+                                   (buffer-name buffer)))
+                 (buffer-list))))
+
+(defun vowls-tests--status ()
+  "Return what the status buffer shows for two servers, and its stderr button."
+  (vowls-tests--with-buffer
+      (list (append (vowls-tests--contact :name "first" :encoding "utf-8")
+                    '(:vowls-features (:hover :definition)))
+            (append (vowls-tests--contact :name "second") '(:vowls-priority 2)))
+      "fred\n"
+    (pcase-let ((`(,second ,first) vowls--servers))
+      (cl-flet ((route (feature)
+                  (save-excursion
+                    (goto-char (point-min))
+                    (re-search-forward (format "^  %s +\\(.*\\)$" feature))
+                    (match-string-no-properties 1))))
+        (save-window-excursion
+          (unwind-protect
+              (progn
+                (vowls-status)
+                (let ((text (buffer-string))
+                      (names (mapcar #'vowls-server-name (list second first))))
+                  (list (and (string-match-p "Status +ready" text)
+                             (string-match-p "Encoding +utf-8" text)
+                             (string-match-p "Encoding +utf-16" text)
+                             (string-match-p "Features +:hover :definition" text)
+                             (string-match-p "Features +all" text)
+                             t)
+                        (equal (route :hover) (string-join names ", "))
+                        (equal (route :formatting) (car names))
+                        (route :type-definition)
+                        (progn
+                          (goto-char (point-min))
+                          (search-forward "[stderr]")
+                          (push-button (match-beginning 0))
+                          (eq (current-buffer) (jsonrpc-stderr-buffer second))))))
+            (when-let* ((buffer (get-buffer "*Vowls Status*")))
+              (kill-buffer buffer))))))))
+
+(defun vowls-tests--exit-buffers ()
+  "Return the log buffer counts after a shutdown, a crash and a second crash.
+Also return whether the status buffer lists the logs of the crash."
+  (let ((vowls-autoreconnect nil))
+    (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
+      (let ((counts nil) (listed nil))
+        (cl-flet ((stop (function)
+                    (let ((server (car vowls--servers)))
+                      (funcall function server)
+                      (vowls-tests--wait-until
+                       (lambda () (eq (vowls-server-status server) 'exited)) 5)
+                      (accept-process-output nil 0.05)
+                      (push (vowls-tests--log-buffer-count dir) counts)))
+                  (start ()
+                    (vowls-ensure)
+                    (vowls-tests--wait-until (lambda () vowls--opened) 5)))
+          (unwind-protect
+              (progn
+                (stop #'vowls-shutdown)
+                (start)
+                (stop (lambda (server) (delete-process (vowls--server-process server))))
+                (let ((stderr (jsonrpc-stderr-buffer (car vowls--servers))))
+                  (save-window-excursion
+                    (vowls-status)
+                    (setq listed (and (string-match-p "Status +exited" (buffer-string)) t))
+                    (kill-buffer))
+                  (start)
+                  (stop (lambda (server) (delete-process (vowls--server-process server))))
+                  (list (nreverse counts) listed (buffer-live-p stderr))))
+            (maphash (lambda (_ buffers) (mapc #'kill-buffer (seq-filter #'buffer-live-p buffers)))
+                     vowls--exited-buffers)
+            (clrhash vowls--exited-buffers)))))))
+
+(defun vowls-tests--exit-stderr ()
+  "Return whether the last standard error of a server that failed is kept."
+  (let ((vowls-tests--wait-for-open nil)
+        (contact (list "/bin/sh" "-c" "echo last words >&2; exit 3")))
+    (vowls-tests--with-buffer (list contact) "a\n"
+      (let ((server (car vowls--servers)))
+        (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 5)
+        (let ((buffer (get-buffer (format "*%s stderr*" (vowls-server-name server)))))
+          (unwind-protect
+              (with-current-buffer buffer
+                (vowls-tests--wait-until
+                 (lambda () (equal (buffer-string) "last words\n")) 2))
+            (kill-buffer buffer)))))))
+
+(defun vowls-tests--initialize-timeout ()
+  "Return the state of a server that does not answer initialize in time."
+  (let ((vowls-tests--wait-for-open nil)
+        (vowls-initialize-timeout 0.3))
+    (vowls-tests--with-buffer (list (vowls-tests--contact :hold ["initialize"])) "a\n"
+      (let* ((server (car vowls--servers))
+             (request (vow-all-settled (list (vowls-request server 'fake/log nil)))))
+        (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 5)
+        (list (process-live-p (vowls--server-process server))
+              (car (plist-get (car (vowls-tests--wait request)) :reason)))))))
+
+(cort-deftest vowls/server-lifecycle
+  '((:equal (vowls-tests--exit-buffers) '((0 2 2) t nil))
+    (:eq (vowls-tests--exit-stderr) t)
+    (:equal (vowls-tests--initialize-timeout) '(nil vowls-server-exited))))
+
+(defun vowls-tests--partial-definition (fast-locations)
+  "Ask two servers for a definition, one of which does not answer.
+The other answers with FAST-LOCATIONS.  Return the number of xrefs, or
+the error, and the number of requests cancelled in the slow server."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :name "slow" :hold ["textDocument/definition"])
+            (vowls-tests--contact :name "fast" :references fast-locations))
+      "fred\n"
+    (let* ((slow (car vowls--servers))
+           (vowls-xref-wait 0.5)
+           (vowls-merge-timeout 1)
+           (shown 'nothing))
+      (cl-letf (((symbol-function 'xref-show-xrefs) (lambda (&rest _) (setq shown 'xrefs))))
+        (let ((result (condition-case nil
+                          (length (xref-backend-definitions
+                                   'vowls (xref-backend-identifier-at-point 'vowls)))
+                        (user-error 'still-searching))))
+          (vowls-tests--wait-until
+           (lambda () (not (seq-empty-p (plist-get (vowls-tests--log slow) :cancelled)))) 5)
+          (vowls-tests--wait (vow-delay 0.05))
+          (list result shown (length (plist-get (vowls-tests--log slow) :cancelled))))))))
+
+(defun vowls-tests--code-action-timeout ()
+  "Return the text after a quick fix while another server does not answer."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :name "slow" :hold ["textDocument/codeAction"])
+            (vowls-tests--contact :name "fast" :quickfixes [(:title "fixed")]))
+      "fred x\n"
+    (let ((vowls-merge-timeout 0.3))
+      (save-window-excursion
+        (switch-to-buffer (current-buffer))
+        (vowls-code-action-quickfix (point) (point))
+        (vowls-tests--wait-until (lambda () (string-prefix-p "fixed" (buffer-string))) 5)
+        (buffer-string)))))
+
+(cort-deftest vowls/slow-server
+  '((:equal (vowls-tests--partial-definition (vector (vowls-tests--location 0))) '(1 nothing 1))
+    ;; Without a definition in hand, the search goes on until the timeout.
+    (:equal (vowls-tests--partial-definition []) '(still-searching nothing 1))
+    (:equal (vowls-tests--code-action-timeout) "fixed x\n")))
+
+(defun vowls-tests--tcp-contacts ()
+  "Return how TCP contacts are refused and whether others still start."
+  (let ((messages nil))
+    (cl-letf* ((show (symbol-function 'message))
+               ((symbol-function 'message)
+                (lambda (format &rest args)
+                  (when format (push (apply #'format format args) messages))
+                  (apply show format args))))
+      (vowls-tests--with-buffer
+          (list '("localhost" 1234) '("server" "--port" :autoport) (vowls-tests--contact))
+          "a\n"
+        (let ((servers (length vowls--servers))
+              (vowls-server-programs '((text-mode . ("localhost" 1234)))))
+          (list servers
+                (cl-count-if (lambda (m) (string-match-p "TCP contacts are not supported yet" m))
+                             messages)
+                (condition-case err
+                    (vowls-ensure t)
+                  (user-error (and (string-match-p "TCP contacts" (error-message-string err))
+                                   t)))))))))
+
+(cort-deftest vowls/tcp-contacts
+  '((:equal (vowls-tests--tcp-contacts) '(1 2 t))))
+
+(defun vowls-tests--server-events ()
+  "Return the names the public and the internal hook see for some events."
+  (let* ((public nil) (internal nil)
+         (see-public (lambda (_server name _params) (cl-pushnew name public)))
+         (see-internal (lambda (_server name _params) (cl-pushnew name internal)))
+         (vowls-autoreconnect nil))
+    (add-hook 'vowls-server-notification-functions see-public)
+    (add-hook 'vowls--server-event-functions see-internal)
+    (unwind-protect
+        (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
+          (let* ((server (car vowls--servers))
+                 (partial nil)
+                 (token (vowls-partial-result-token
+                         (lambda (_server value) (setq partial value)))))
+            (dolist (message
+                     `((:id "r1" :method "client/registerCapability"
+                        :params (:registrations [(:id "x" :method "none")]))
+                       (:id "r2" :method "client/unregisterCapability"
+                        :params (:unregisterations [(:id "x" :method "none")]))
+                       (:id "r3" :method "workspace/inlayHint/refresh")
+                       (:method "$/progress" :params (:token ,token :value [1]))
+                       (:method "custom/event" :params (:a 1))))
+              (vowls-tests--wait (vowls-request server 'fake/request message)))
+            (vowls-tests--wait-until (lambda () (memq 'custom/event public)) 5)
+            (vowls-forget-partial-result-token token)
+            (delete-process (vowls--server-process server))
+            (vowls-tests--wait-until (lambda () (memq 'vowls/exited internal)) 5)
+            (list (sort public #'string<) (sort internal #'string<)
+                  partial (vowls-server-progress server))))
+      (remove-hook 'vowls-server-notification-functions see-public)
+      (remove-hook 'vowls--server-event-functions see-internal))))
+
+(defun vowls-tests--log-messages ()
+  "Return the shown messages and whether a log message is in the stderr buffer."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
+    (let ((server (car vowls--servers)) (shown nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args) (push (apply #'format format args) shown))))
+        (dolist (type '(4 5 3))
+          (vowls-tests--wait
+           (vowls-request server 'fake/request
+                          (list :method "window/showMessage"
+                                :params (list :type type :message (format "text %d" type))))))
+        (vowls-tests--wait-until (lambda () (cl-some (lambda (m) (string-search "text 3" m)) shown))
+                                 5))
+      (list (length (seq-filter (lambda (m) (string-search "text" m)) shown))
+            (with-current-buffer (jsonrpc-stderr-buffer server) (buffer-string))))))
+
+(cort-deftest vowls/server-events
+  '((:equal (vowls-tests--server-events)
+            '(($/progress custom/event)
+              (vowls/exited vowls/register vowls/unregister workspace/inlayHint/refresh)
+              [1] nil))
+    (:equal (vowls-tests--log-messages) '(1 "text 4\ntext 5\n"))))
+
+(defun vowls-tests--flymake-mode ()
+  "Return `flymake-mode' after `vowls-mode', when it was off and on before."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n"
+    (let ((during flymake-mode))
+      (vowls-mode -1)
+      (let ((off flymake-mode))
+        (flymake-mode 1)
+        (vowls-ensure)
+        (vowls-tests--wait-until (lambda () vowls--opened) 5)
+        (vowls-mode -1)
+        (prog1 (list during off flymake-mode)
+          (flymake-mode -1))))))
+
+(defun vowls-tests--flymake-advice ()
+  "Return whether Flymake is advised for a local, a remote and no file."
+  (cl-flet ((advised () (and (advice-member-p #'vowls--flymake-run-backend 'flymake--run-backend)
+                             t)))
+    (vowls-diagnostics-unload-function)
+    (unwind-protect
+        (list (progn (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n" t) (advised))
+              (progn (ignore (vowls-tests--remotely
+                              (vowls-tests--with-buffer (list (vowls-tests--contact)) "a\n" t)))
+                     (advised))
+              (progn (vowls-diagnostics-unload-function) (advised))
+              (memq #'vowls--diagnostics-event vowls--server-event-functions))
+      (add-hook 'vowls-server-notification-functions #'vowls--diagnostics-notification)
+      (add-hook 'vowls--server-event-functions #'vowls--diagnostics-event))))
+
+(cort-deftest vowls/flymake-mode
+  '((:equal (vowls-tests--flymake-mode) '(t nil t))
+    (:equal (vowls-tests--flymake-advice) '(nil t nil nil))))
+
+(defun vowls-tests--tty-queue ()
+  "Return the output of a process on a tty that gets input before it is ready.
+Check that starting it and sending to it does not wait."
+  (let* ((default-directory (concat "/vowlstty::" temporary-file-directory))
+         (tramp-verbose 1)
+         (output "")
+         (process (vowls--make-process
+                   :name "vowls-tty-queue" :buffer nil :connection-type 'pipe
+                   :coding 'no-conversion
+                   :command (list "/bin/sh" "-c" "while IFS= read -r l; do echo \"<$l>\"; done")
+                   :filter (lambda (_ string) (setq output (concat output string)))))
+         (pending (process-get process 'vowls-tty-pending)))
+    (unwind-protect
+        (progn
+          (dolist (line '("one\n" "two\n" "three\n"))
+            (vowls--process-send process line))
+          (let ((queued (length (process-get process 'vowls-tty-queue))))
+            (vowls-tests--wait-until (lambda () (string-search "<three>" output)) 10)
+            (vowls--process-send process "four\n")
+            (vowls-tests--wait-until (lambda () (string-search "<four>" output)) 10)
+            (list pending queued (process-get process 'vowls-tty-pending)
+                  (split-string output "[\r\n]+" t))))
+      (delete-process process))))
+
+(defun vowls-tests--remote-eof ()
+  "Return the output of commands that read their input to its end.
+The login shell of the direct test method may complain first."
+  (let ((directory (concat vowls-tests--remote temporary-file-directory)))
+    (mapcar (lambda (input)
+              (let ((output (vowls-tests--wait
+                             (vowls--remote-run directory "printf '<'; cat; printf '>'" input t))))
+                (substring output (string-search "<" output))))
+            '("あ\nb" ""))))
+
+(cort-deftest vowls/remote-tty
+  '((:equal (vowls-tests--tty-queue) '(t 3 nil ("<one>" "<two>" "<three>" "<four>")))
+    (:equal (vowls-tests--remotely (vowls-tests--remote-eof))
+            (vowls-tests--both '("<あ\nb>" "<>")))))
+
+(cort-deftest vowls/status
+  '((:equal (vowls-tests--status) '(t t t "none" t))))
 
 ;;; Non-file URIs
 

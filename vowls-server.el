@@ -65,6 +65,13 @@ takes the server and returns one.  When nil, the value of
   :group 'vowls
   :package-version '(vowls . "0.2.0"))
 
+(defcustom vowls-initialize-timeout 30
+  "Seconds a server has to answer the initialize request.
+A server that takes longer is stopped.  Nil waits without a limit."
+  :type '(choice (const :tag "No limit" nil) number)
+  :group 'vowls
+  :package-version '(vowls . "0.3.0"))
+
 (defcustom vowls-connect-hook nil
   "Hook run in no buffer with the server once it has been initialized."
   :type 'hook
@@ -147,8 +154,21 @@ RequestCancelled, ServerCancelled or ContentModified."
 (defvar vowls--server-table (make-hash-table :test #'equal)
   "Map (PROJECT-ROOT . CONTACT) to the `vowls-server' started for them.")
 
+(defvar vowls--exited-buffers (make-hash-table :test #'equal)
+  "Map (PROJECT-ROOT . CONTACT) to the log buffers of its last failed server.")
+
 (defvar vowls-server-notification-functions nil
-  "Abnormal hook called with (SERVER METHOD PARAMS) for every notification.")
+  "Abnormal hook called with (SERVER METHOD PARAMS) for every notification.
+METHOD is the symbol of an LSP notification SERVER sent, such as
+`textDocument/publishDiagnostics'.")
+
+(defvar vowls--server-event-functions nil
+  "Abnormal hook called with (SERVER EVENT DATA) for the events of vowls itself.
+EVENT is one of:
+- `vowls/exited': SERVER exited, and DATA is its status before that;
+- `vowls/register' and `vowls/unregister': DATA is a dynamic registration;
+- the method of a refresh request from SERVER, like
+  `workspace/inlayHint/refresh', with its params as DATA.")
 
 (defvar vowls-server-request-handlers nil
   "Alist of (METHOD . FUNCTION) handling requests from servers.
@@ -165,17 +185,33 @@ result.")
   (when (fboundp 'jsonrpc--remove)
     (jsonrpc--remove server id)))
 
-(defun vowls--run-notification-hook (server method params)
-  "Run `vowls-server-notification-functions' safely for SERVER, METHOD and PARAMS."
+(defun vowls--run-server-hook (hook server name data)
+  "Call the functions of HOOK with SERVER, NAME and DATA.
+An error in one of them does not keep the others from running."
   (run-hook-wrapped
-   'vowls-server-notification-functions
+   hook
    (lambda (fn)
      (condition-case err
-         (funcall fn server method params)
+         (funcall fn server name data)
        (error
-        (message "[vowls] Error in notification hook %S: %s"
-                 fn (error-message-string err))))
+        (message "[vowls] Error in %s from %S: %s" hook fn (error-message-string err))))
      nil)))
+
+(defun vowls--run-event-hook (server event data)
+  "Run `vowls--server-event-functions' for SERVER, EVENT and DATA."
+  (vowls--run-server-hook 'vowls--server-event-functions server event data))
+
+(cl-defmethod initialize-instance :after ((server vowls-server) _slots)
+  "Let SERVER wait for its tty again, because `jsonrpc' replaced the filter."
+  (let ((process (vowls--server-process server)))
+    (when (process-get process 'vowls-tty-pending)
+      (vowls--await-tty process))))
+
+(cl-defmethod jsonrpc-connection-send :around ((server vowls-server) &rest args)
+  "Send the message ARGS once the process of SERVER can take input."
+  (vowls--when-process-ready
+   (vowls--server-process server)
+   (lambda () (apply #'cl-call-next-method server args))))
 
 (defun vowls-server-name (server)
   "Return a short name for SERVER."
@@ -229,7 +265,8 @@ An empty options object counts as present."
 
 (defun vowls-path-to-uri (path)
   "Return the file URI of PATH, as the host PATH is on names it.
-Return PATH untouched when it is a URI, which came from a server."
+Return PATH untouched when it is a URI, which came from a server.
+Drive letters of Windows are not supported."
   (if (vowls--uri-p path)
       path
     (concat "file://"
@@ -242,7 +279,8 @@ Return PATH untouched when it is a URI, which came from a server."
 (defun vowls-uri-to-path (uri &optional server)
   "Return the file name of URI sent by SERVER.
 Return a URI of another scheme untouched, because the handlers in
-`file-name-handler-alist' may open it, and nil when URI names no file."
+`file-name-handler-alist' may open it, and nil when URI names no file.
+Windows URIs like \"file:///c:/\" are not supported."
   (cond
    ((not (vowls--uri-p uri)) nil)
    ((string-prefix-p "file://" uri t)
@@ -466,11 +504,11 @@ Prefer files of the project to URIs, which are outside of it."
     ('client/unregisterCapability
      (seq-doseq (reg (or (plist-get params :unregisterations)
                          (plist-get params :unregistrations)))
-       (vowls--run-notification-hook server 'vowls/unregister reg))
+       (vowls--run-event-hook server 'vowls/unregister reg))
      nil)
     ('client/registerCapability
      (dolist (reg (append (plist-get params :registrations) nil))
-       (vowls--run-notification-hook server 'vowls/register reg))
+       (vowls--run-event-hook server 'vowls/register reg))
      nil)
     ('workspace/workspaceFolders
      (vector (list :uri (vowls-path-to-uri (vowls--project-root (vowls-server-project server)))
@@ -480,7 +518,7 @@ Prefer files of the project to URIs, which are outside of it."
      nil)
     ((or 'workspace/semanticTokens/refresh 'workspace/inlayHint/refresh
          'workspace/diagnostic/refresh 'workspace/codeLens/refresh)
-     (vowls--run-notification-hook server method params)
+     (vowls--run-event-hook server method params)
      nil)
     (_
      (if-let* ((handler (alist-get method vowls-server-request-handlers)))
@@ -504,15 +542,34 @@ Call `vowls-forget-partial-result-token' when the request is done."
   "Stop passing the values of the partial result TOKEN."
   (remhash token vowls--partial-result-handlers))
 
+(defun vowls--log-message (server text)
+  "Add TEXT to the standard error buffer of SERVER."
+  (when-let* ((buffer (jsonrpc-stderr-buffer server))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (let* ((inhibit-read-only t)
+             (process (get-buffer-process buffer))
+             ;; Standard error goes on at the mark of its process.
+             (mark (and process (process-mark process))))
+        (save-excursion
+          (goto-char (or (and mark (marker-position mark)) (point-max)))
+          (unless (bolp) (insert "\n"))
+          (insert text "\n")
+          (when mark (set-marker mark (point) buffer)))))))
+
 (defun vowls--handle-notification (server method params)
   "Handle the notification METHOD with PARAMS from SERVER."
-  (when-let* (((eq method '$/progress))
-              (handler (gethash (plist-get params :token) vowls--partial-result-handlers)))
-    (funcall handler server (plist-get params :value))
-    (setq method 'vowls/partial-result))
   (pcase method
     ('window/showMessage
-     (message "[%s] %s" (vowls-server-name server) (plist-get params :message)))
+     (let ((text (plist-get params :message)))
+       ;; Log (4) and Debug (5) messages are not for the echo area.
+       (if (memql (plist-get params :type) '(4 5))
+           (vowls--log-message server text)
+         (message "[%s] %s" (vowls-server-name server) text))))
+    ((and '$/progress
+          (let (and handler (pred identity))
+            (gethash (plist-get params :token) vowls--partial-result-handlers)))
+     (funcall handler server (plist-get params :value)))
     ('$/progress
      (let* ((token (plist-get params :token))
             (value (plist-get params :value))
@@ -531,7 +588,7 @@ Call `vowls-forget-partial-result-token' when the request is done."
     ('experimental/serverStatus
      (setf (vowls-server-busy server) (not (eq (plist-get params :quiescent) t)))
      (force-mode-line-update t)))
-  (vowls--run-notification-hook server method params))
+  (vowls--run-server-hook 'vowls-server-notification-functions server method params))
 
 (defun vowls--start-process (name command)
   "Start the server process NAME running COMMAND."
@@ -543,8 +600,18 @@ Call `vowls-forget-partial-result-token' when the request is done."
    :noquery t
    :stderr (get-buffer-create (format "*%s stderr*" name))))
 
+(defun vowls--initialize-failed (server reason)
+  "Stop SERVER, which did not initialize because of REASON."
+  (when (eq (vowls-server-status server) 'starting)
+    (message "[%s] initialize failed: %s (See buffer *%s stderr*)"
+             (jsonrpc-name server) reason (jsonrpc-name server))
+    (when (jsonrpc-running-p server)
+      (delete-process (vowls--server-process server)))
+    (vowls--on-shutdown server)))
+
 (defun vowls--initialize (server)
-  "Send initialize to SERVER and make it ready when it answers."
+  "Send initialize to SERVER and make it ready when it answers.
+Stop SERVER when it takes longer than `vowls-initialize-timeout'."
   (let ((root (vowls--project-root (vowls-server-project server))))
     (jsonrpc-async-request
      server :initialize
@@ -575,34 +642,61 @@ Call `vowls-forget-partial-result-token' when the request is done."
          (run-hook-with-args 'vowls-connect-hook server)
          (force-mode-line-update t)))
      :error-fn
-     (lambda (err)
-       (when (eq (vowls-server-status server) 'starting)
-         (message "[%s] initialize failed: %s (See buffer *%s stderr*)"
-                  (jsonrpc-name server) (plist-get err :message)
-                  (jsonrpc-name server))
-         (when (jsonrpc-running-p server)
-           (delete-process (vowls--server-process server)))
-         (vowls--on-shutdown server)))
-     :timeout nil)))
+     (lambda (err) (vowls--initialize-failed server (plist-get err :message)))
+     :timeout-fn
+     (lambda ()
+       (vowls--initialize-failed
+        server (format "no answer in %s seconds" vowls-initialize-timeout)))
+     :timeout vowls-initialize-timeout)))
+
+(defun vowls--server-log-buffers (server)
+  "Return the live standard error and events buffers of SERVER."
+  (seq-filter #'buffer-live-p
+              (list (jsonrpc-stderr-buffer server)
+                    ;; `jsonrpc-events-buffer' would create a missing one.
+                    (get-buffer (format "*%s events*" (jsonrpc-name server))))))
+
+(defun vowls--dispose-log-buffers (server key failed)
+  "Kill the log buffers of SERVER, started for KEY.
+When FAILED is non-nil, keep them in place of those of the server for
+KEY that failed before."
+  (let* ((buffers (vowls--server-log-buffers server))
+         (stderr (jsonrpc-stderr-buffer server))
+         (process (and (buffer-live-p stderr) (get-buffer-process stderr))))
+    (when process
+      (set-process-sentinel process #'ignore)
+      (if failed
+          ;; Let the last words of the server arrive.  A child it left
+          ;; behind may keep the pipe open, so do not wait for its end.
+          (run-at-time 1 nil #'delete-process process)
+        (delete-process process)))
+    (when failed
+      (mapc (lambda (buffer) (when (buffer-live-p buffer) (kill-buffer buffer)))
+            (gethash key vowls--exited-buffers))
+      (puthash key buffers vowls--exited-buffers)
+      ;; `jsonrpc' hides the buffer; show it to those who look for the cause.
+      (when (buffer-live-p stderr)
+        (with-current-buffer stderr
+          (rename-buffer (string-remove-prefix " " (buffer-name)) t))))
+    (unless failed (mapc #'kill-buffer buffers))))
 
 (defun vowls--on-shutdown (server)
-  "Forget SERVER, whose process has exited."
-  (let ((status (vowls-server-status server)))
+  "Forget SERVER, whose process has exited.
+Its log buffers stay only when it was not asked to exit."
+  (let ((status (vowls-server-status server))
+        (key (vowls--server-key (vowls-server-project server)
+                                (vowls-server-contact server))))
     (unless (eq status 'exited)
       (when-let* ((timer (vowls-server--shutdown-timer server)))
         (cancel-timer timer))
       (setf (vowls-server-status server) 'exited
             (vowls-server--shutdown-timer server) nil)
-      (let ((key (vowls--server-key (vowls-server-project server)
-                                    (vowls-server-contact server))))
-        (when (eq (gethash key vowls--server-table) server)
-          (remhash key vowls--server-table)))
+      (when (eq (gethash key vowls--server-table) server)
+        (remhash key vowls--server-table))
       (vowls--drain-server-queue server)
-      (vowls--run-notification-hook server 'vowls/exited status)
+      (vowls--run-event-hook server 'vowls/exited status)
       (setf (vowls-server-buffers server) nil)
-      (when-let* ((stderr-buf (jsonrpc-stderr-buffer server))
-                  (stderr-proc (get-buffer-process stderr-buf)))
-        (ignore-errors (delete-process stderr-proc)))
+      (vowls--dispose-log-buffers server key (memq status '(starting ready)))
       (when-let* ((proc (vowls--server-process server))
                   (out-buf (process-buffer proc)))
         (when (buffer-live-p out-buf)
@@ -649,6 +743,11 @@ Call `vowls-forget-partial-result-token' when the request is done."
                        feat contact)
                :warning))))))))
 
+(defun vowls--tcp-contact-p (contact)
+  "Return non-nil if CONTACT asks for a TCP connection, as Eglot allows.
+Such a contact is (HOST PORT ...) or has `:autoport' in its arguments."
+  (or (integerp (cadr contact)) (memq :autoport contact)))
+
 (defun vowls-server-start (project contact &optional language-id)
   "Return the server for PROJECT and CONTACT, starting it if needed.
 CONTACT is a list of the program and its arguments, followed by an
@@ -657,6 +756,8 @@ plist overrides individual fields of the default client capabilities.
 LANGUAGE-ID is the LSP language of the documents."
   (let* ((key (vowls--server-key project contact))
          (server (gethash key vowls--server-table)))
+    (when (vowls--tcp-contact-p contact)
+      (user-error "[vowls] TCP contacts are not supported yet: %S" contact))
     (if (vowls-server-live-p server)
         server
       (let* ((command (vowls--command contact))

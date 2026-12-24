@@ -55,6 +55,12 @@
   "Alist of (FEATURE . CAPABILITY): the server capability each feature needs.
 A capability of t means every server may provide the feature.")
 
+(defconst vowls--single-server-features
+  '(:formatting :range-formatting :on-type-formatting :rename :semantic-tokens
+    :document-symbol :document-highlight)
+  "Features asked of one server, the one with the highest priority.
+The answers of all servers are merged for the others.")
+
 (defun vowls-server-supports (server feature)
   "Return non-nil if SERVER is asked for FEATURE."
   (let ((capability (alist-get feature vowls-feature-capabilities))
@@ -81,6 +87,16 @@ it, so requests wait for them."
   "Return the server of the current buffer with the highest priority for FEATURE."
   (car (cl-remove-if-not (lambda (s) (and (vowls-server-ready-p s) (vowls-server-supports s feature)))
                          vowls--servers)))
+
+(defun vowls--feature-route (feature)
+  "Return the servers of the current buffer that answer FEATURE now."
+  (let ((servers (cl-remove-if-not
+                  (lambda (server)
+                    (and (vowls-server-ready-p server) (vowls-server-supports server feature)))
+                  vowls--servers)))
+    (if (memq feature vowls--single-server-features)
+        (seq-take servers 1)
+      servers)))
 
 (defun vowls--sort-servers (servers)
   "Return SERVERS sorted by priority, highest first, keeping their order otherwise."

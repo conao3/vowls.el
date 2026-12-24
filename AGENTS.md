@@ -4,8 +4,8 @@
 
 ## Layout
 
-- `vowls.el`: entry point, `vowls-mode`, `vowls-ensure`, server lookup, and automatic reconnection.
-- `vowls-server.el`: JSON-RPC server connection lifecycle, initialization, configuration, and `vow`-based async requests.
+- `vowls.el`: entry point, `vowls-mode`, `vowls-ensure`, server lookup, automatic reconnection, and the `vowls-status` viewer.
+- `vowls-server.el`: JSON-RPC server connection lifecycle, initialization and its timeout, log buffer retention, configuration, and `vow`-based async requests.
 - `vowls-document.el`: document synchronization, UTF-8/16/32 position conversion, versioned change log, and late edit mapping.
 - `vowls-route.el`: capability table (`vowls-feature-capabilities`) and priority-based multi-server routing.
 - `vowls-diagnostics.el`: per-server Flymake backends for push (`publishDiagnostics`) and pull (`textDocument/diagnostic`) diagnostics.
@@ -14,7 +14,7 @@
 - `vowls-edit.el`: `WorkspaceEdit` application, rename, code actions, and buffer/range/on-type/on-save formatting.
 - `vowls-display.el`: asynchronous ElDoc hover and signature help, document highlights, semantic tokens (full and delta), inlay hints, `imenu`, and file watches.
 - `vowls-inspector.el`: ring-buffered JSON-RPC traffic recorder (`vowls-inspector-record-mode`) and interactive viewer (`vowls-inspector`).
-- `vowls-remote.el`: asynchronous TRAMP process spawning, persistent remote line reader, and remote directory watching without blocking TRAMP round-trips.
+- `vowls-remote.el`: asynchronous TRAMP process spawning, input queued until a remote tty is ready, persistent remote line reader, and remote directory watching without blocking TRAMP round-trips.
 - `test/fake-server.py`: configurable Python mock language server used by the unit test suite.
 - `test/vowls-tests.el`: unit, regression, TRAMP (`vowlsdirect` / `vowlstty`), and property-based tests written with `cort` (does not `provide` a feature, as MELPA requires).
 - `test/vowls-integration.el`: integration tests running real `ruff` and `ty` servers simultaneously on a Python buffer.
@@ -64,5 +64,7 @@ nix develop --command make check-protocol
 ## Conventions
 
 - Prefix every package symbol with `vowls-` (or `vowls--` for internal symbols).
+- Send input to processes from `vowls--make-process` with `vowls--process-send`, because a remote tty may not be ready yet.
+- Run LSP notifications through `vowls-server-notification-functions` and events of vowls itself through `vowls--server-event-functions`.
 - Keep the lower bound of `Package-Requires` in the CI matrix. The lower bound is the latest stable Emacs release when the package was created (`31.1`).
 - When a workflow or any `uses:` line changes, run `gh actions-lock` and commit `.github/workflows/actions.lock` together with the workflow.

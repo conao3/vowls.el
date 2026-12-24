@@ -22,7 +22,9 @@
 
 ;; The xref backend `vowls' answers definitions within
 ;; `vowls-xref-wait' seconds while no input arrives, because xref
-;; expects the answer at once.  `vowls-find-references' does not wait:
+;; expects the answer at once.  When only some of the servers have
+;; answered by then, their definitions are shown and the other requests
+;; are cancelled.  `vowls-find-references' does not wait:
 ;; it shows the list buffer at once with a searching message, keeps the
 ;; source window selected, and fills the list when the answers arrive.
 ;; The request is sent again when the server drops it because the
@@ -37,10 +39,20 @@
 (require 'vowls-route)
 
 (defcustom vowls-xref-wait 1.0
-  "Seconds `xref-find-definitions' waits for the servers while no input arrives."
+  "Seconds `xref-find-definitions' waits for the servers while no input arrives.
+After that, it uses the definitions of the servers that answered."
   :type 'number
   :group 'vowls
   :package-version '(vowls . "0.2.0"))
+
+(defcustom vowls-merge-timeout 30
+  "Seconds to wait for each server when the answers of several are merged.
+A server that takes longer is left out of definitions, code actions
+and workspace symbols.  Nil waits without a limit.  References have
+no limit, because their list opens before the answers arrive."
+  :type '(choice (const :tag "No limit" nil) number)
+  :group 'vowls
+  :package-version '(vowls . "0.3.0"))
 
 (defcustom vowls-references-select nil
   "Non-nil means select the window of the references list.
@@ -292,13 +304,21 @@ The files are read one at a time, letting other work run in between."
 (defconst vowls--max-content-modified-retries 3
   "Maximum number of retries when a server drops a request with ContentModified.")
 
-(vow-defun vowls--request-all (feature method params-function &optional token)
+(defun vowls--report-timeout (server reason)
+  "Say that SERVER is left out when REASON, a rejection reason, is a timeout."
+  (when (eq (car-safe reason) 'vowls-timeout)
+    (message "[vowls] %s left out: %s" (vowls-server-name server) (vowls-error-message reason))))
+
+(vow-defun vowls--request-all (feature method params-function &optional token timeout on-answer)
   "Ask every server for FEATURE with METHOD and return a vow for the answers.
 PARAMS-FUNCTION is called with each server and returns the params.
 The vow is fulfilled with a list of (SERVER . RESULT) of the servers
 that answered.  A request the server dropped because the document
-changed is sent again.  TOKEN cancels the requests."
+changed is sent again.  TOKEN cancels the requests, and a server that
+does not answer within TIMEOUT seconds is left out.  ON-ANSWER is
+called with each server and its result as soon as it answers."
   (let ((buffer (current-buffer))
+        (deadline (and timeout (+ (float-time) timeout)))
         (marker (point-marker))
         (on-retry vowls--on-request-retry)
         (servers (vowls-servers-for feature)))
@@ -310,35 +330,43 @@ changed is sent again.  TOKEN cancels the requests."
              (vow-await
               (vow-all-settled
                (mapcar (lambda (server)
-                         (vowls--request-retrying
-                          buffer server method
-                          (lambda ()
-                            (unless (buffer-live-p buffer)
-                              (signal 'vowls-cancelled (list method)))
-                            (vowls--flush-server-buffers (list server))
-                            (with-current-buffer buffer
-                              (save-excursion
-                                (goto-char marker)
-                                (funcall params-function server))))
-                          token on-retry))
+                         (vow-then
+                          (vowls--request-retrying
+                           buffer server method
+                           (lambda ()
+                             (unless (buffer-live-p buffer)
+                               (signal 'vowls-cancelled (list method)))
+                             (vowls--flush-server-buffers (list server))
+                             (with-current-buffer buffer
+                               (save-excursion
+                                 (goto-char marker)
+                                 (funcall params-function server))))
+                           token on-retry nil deadline)
+                          (lambda (result)
+                            (when on-answer (funcall on-answer server result))
+                            result)))
                        servers)))
              for server in servers
+             do (vowls--report-timeout server (plist-get result :reason))
              when (eq (plist-get result :status) 'fulfilled)
              collect (cons server (plist-get result :value)))
           (vow-buffer-killed nil))
       (set-marker marker nil))))
 
-(defun vowls--request-retrying (buffer server method params-function token &optional on-retry attempt)
+(defun vowls--request-retrying (buffer server method params-function token
+                                       &optional on-retry attempt deadline)
   "Send METHOD to SERVER in BUFFER, retrying up to 3 times on ContentModified.
 PARAMS-FUNCTION returns the params of each attempt, cancelled by TOKEN.
-ON-RETRY, when non-nil, is called with SERVER before retry ATTEMPT."
+ON-RETRY, when non-nil, is called with SERVER before retry ATTEMPT.
+All attempts together time out at DEADLINE, a float time."
   (let ((tries (or attempt 0)))
     (if (not (buffer-live-p buffer))
         (vow-rejected (list 'vowls-cancelled method))
       (condition-case err
           (vow-catch
            (with-current-buffer buffer
-             (vowls-request server method (funcall params-function) :token token))
+             (vowls-request server method (funcall params-function) :token token
+                            :timeout (and deadline (max 0 (- deadline (float-time))))))
            (lambda (reason)
              (if (and (< tries vowls--max-content-modified-retries)
                       (buffer-live-p buffer)
@@ -353,7 +381,7 @@ ON-RETRY, when non-nil, is called with SERVER before retry ATTEMPT."
                         (vow-rejected (list 'vowls-cancelled method))
                       (when on-retry (funcall on-retry server))
                       (vowls--request-retrying buffer server method params-function
-                                               token on-retry (1+ tries)))))
+                                               token on-retry (1+ tries) deadline))))
                (vow-rejected reason))))
         (error (vow-rejected err))))))
 
@@ -377,8 +405,23 @@ Return `input' when input arrived first."
     (vow-timeout 'timeout)
     (vow-interrupted 'input)))
 
+(defun vowls--partial-xrefs (answers identifier cache)
+  "Return the xrefs of IDENTIFIER in ANSWERS, an alist of (SERVER . RESULT).
+Return nil when there are none or they cannot be read in
+`vowls-xref-wait' seconds, and `input' when input arrives before.
+CACHE keeps the text of the files read."
+  (let ((xrefs (vowls--wait
+                (vowls--xrefs-soon
+                 (cl-loop for server in vowls--servers
+                          when (assq server answers) collect it)
+                 identifier cache)
+                vowls-xref-wait)))
+    (unless (eq xrefs 'timeout) xrefs)))
+
 (defun vowls--xref-at (identifier feature method)
-  "Return the xrefs of IDENTIFIER for FEATURE with METHOD, waiting a little."
+  "Return the xrefs of IDENTIFIER for FEATURE with METHOD, waiting a little.
+When only some servers answered in time, return the xrefs of those,
+unless FEATURE is `:references', whose list would look complete."
   (let* ((pos (and (> (length identifier) 0)
                    (get-text-property 0 'vowls-point identifier)))
          (buffer (current-buffer))
@@ -386,6 +429,9 @@ Return `input' when input arrived first."
          (window-buf (window-buffer window))
          (tick (buffer-chars-modified-tick))
          (token (vowls-token-create))
+         (merge (not (eq feature :references)))
+         (cache (make-hash-table :test #'equal))
+         (answers nil)
          (vow (save-excursion
                 (when (and (integer-or-marker-p pos)
                            (<= (point-min) pos (point-max)))
@@ -396,11 +442,18 @@ Return `input' when input arrived first."
                    (if (eq feature :references)
                        (append (vowls-position-params server) '(:context (:includeDeclaration t)))
                      (vowls-position-params server)))
-                 token)))
-         (shown (vow-then vow (lambda (r) (vowls--xrefs-soon r identifier))))
+                 token (and merge vowls-merge-timeout)
+                 (and merge (lambda (server result) (push (cons server result) answers))))))
+         (shown (vow-then vow (lambda (r) (vowls--xrefs-soon r identifier cache))))
          (handed-off nil)
          (xrefs (unwind-protect
                     (let ((res (vowls--wait shown vowls-xref-wait)))
+                      (when (and (eq res 'timeout) answers)
+                        (let ((partial (vowls--partial-xrefs answers identifier cache)))
+                          (when partial
+                            (setq res partial)
+                            (unless (eq partial 'input)
+                              (message "[vowls] Not waiting for the other servers")))))
                       (when (eq res 'timeout)
                         (setq handed-off t))
                       res)
@@ -444,7 +497,7 @@ Return `input' when input arrived first."
          (shown
           (vow-then (vowls--request-all :workspace-symbol :workspace/symbol
                                         (lambda (_) (list :query pattern))
-                                        token)
+                                        token vowls-merge-timeout)
                     (lambda (results)
                       (vowls--xrefs-soon
                        (mapcar (lambda (r)
@@ -657,7 +710,8 @@ results add them to the list as they come."
               (with-current-buffer buffer
                 (vowls-ignore-cancelled
                  (vow-then (vowls--request-all :workspace-symbol :workspace/symbol
-                                               (lambda (_) (list :query input)) new)
+                                               (lambda (_) (list :query input))
+                                               new vowls-merge-timeout)
                            (lambda (results)
                              (when (eq (cadr vowls--workspace-symbol-state) new)
                                (setcdr (cdr vowls--workspace-symbol-state)

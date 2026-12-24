@@ -122,13 +122,13 @@ files too."
 (defun vowls--flymake-run-backend (orig backend &rest args)
   "Call ORIG, `flymake--run-backend', with BACKEND and ARGS.
 Flymake looks at the file to learn whether it is trusted before it
-runs any backend, which would wait for a remote host each time."
+runs any backend, which would wait for a remote host each time.
+This is advice that `vowls--diagnostics-setup' adds for the first
+remote file."
   (if (and buffer-file-name (file-remote-p buffer-file-name)
            (rassq backend vowls--flymake-backends))
       (let ((untrusted-content t)) (apply orig backend args))
     (apply orig backend args)))
-
-(advice-add 'flymake--run-backend :around #'vowls--flymake-run-backend)
 
 (defun vowls--flymake-backend-function (server)
   "Return the function of the Flymake backend of SERVER."
@@ -223,17 +223,20 @@ runs any backend, which would wait for a remote host each time."
 
 (defun vowls--diagnostics-notification (server method params)
   "Queue the diagnostics in PARAMS of METHOD from SERVER."
-  (pcase method
-    ('textDocument/publishDiagnostics
-     (when (vowls--diagnostics-enabled-p server)
-       (let* ((key (cons server (plist-get params :uri)))
-              (version (plist-get params :version))
-              (queued (plist-get (gethash key vowls--pending-diagnostics) :version)))
-         (unless (and (integerp queued) (integerp version) (< version queued))
-           (puthash key params vowls--pending-diagnostics)
-           (unless vowls--diagnostics-timer
-             (setq vowls--diagnostics-timer
-                   (run-at-time 0 nil #'vowls--process-pending-diagnostics)))))))
+  (when (and (eq method 'textDocument/publishDiagnostics)
+             (vowls--diagnostics-enabled-p server))
+    (let* ((key (cons server (plist-get params :uri)))
+           (version (plist-get params :version))
+           (queued (plist-get (gethash key vowls--pending-diagnostics) :version)))
+      (unless (and (integerp queued) (integerp version) (< version queued))
+        (puthash key params vowls--pending-diagnostics)
+        (unless vowls--diagnostics-timer
+          (setq vowls--diagnostics-timer
+                (run-at-time 0 nil #'vowls--process-pending-diagnostics)))))))
+
+(defun vowls--diagnostics-event (server event _data)
+  "Discard the diagnostics of SERVER when EVENT makes them stale."
+  (pcase event
     ('vowls/exited
      (remhash server vowls--pushing-servers)
      (maphash (lambda (key _) (when (eq (car key) server)
@@ -255,9 +258,19 @@ runs any backend, which would wait for a remote host each time."
            (when (bound-and-true-p flymake-mode) (flymake-start))))))))
 
 (add-hook 'vowls-server-notification-functions #'vowls--diagnostics-notification)
+(add-hook 'vowls--server-event-functions #'vowls--diagnostics-event)
+
+(defun vowls-diagnostics-unload-function ()
+  "Undo the global changes of vowls-diagnostics for `unload-feature'."
+  (advice-remove 'flymake--run-backend #'vowls--flymake-run-backend)
+  (remove-hook 'vowls-server-notification-functions #'vowls--diagnostics-notification)
+  (remove-hook 'vowls--server-event-functions #'vowls--diagnostics-event)
+  nil)
 
 (defun vowls--diagnostics-setup ()
   "Add a Flymake backend for each diagnostics server of the current buffer."
+  (when (vowls--file-remote buffer-file-name)
+    (advice-add 'flymake--run-backend :around #'vowls--flymake-run-backend))
   (dolist (server vowls--servers)
     (when (and (vowls--diagnostics-enabled-p server)
                (not (assq server vowls--flymake-backends)))

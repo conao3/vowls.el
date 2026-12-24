@@ -79,7 +79,9 @@ A tty would change the bytes and mix standard error into the output."
           tramp-methods))
 
 (defun vowls--make-process (&rest args)
-  "Call `make-process' with ARGS, on the host of `default-directory'."
+  "Call `make-process' with ARGS, on the host of `default-directory'.
+Send input to the process with `vowls--process-send', because the tty
+of a remote one may not be ready yet."
   (unless (plist-member args :noquery)
     (setq args (plist-put args :noquery t)))
   (if (not (file-remote-p default-directory))
@@ -100,47 +102,87 @@ A tty would change the bytes and mix standard error into the output."
                        (cl-loop for (key value) on args by #'cddr
                                 unless (memq key '(:command :file-handler))
                                 nconc (list key value)))))
-          (when tty (vowls--wait-for-tty process))
+          (when tty (vowls--await-tty process))
           process)))))
 
-(defun vowls--wait-for-tty (process)
-  "Wait until PROCESS has set its tty up; input sent earlier may get lost."
-  (let ((filter (process-filter process))
-        (output "")
-        (deadline (+ (float-time) 10)))
-    (unwind-protect
-        (progn
-          (set-process-filter process
-                              (lambda (_ string)
-                                (setq output (concat output string))))
-          (while (and (process-live-p process)
-                      (not (string-search "\6" output))
-                      (< (float-time) deadline))
-            (accept-process-output process 0.1)))
-      (set-process-filter process filter))
-    (when-let* ((pos (string-search "\6" output)))
-      (let ((rest (substring output (1+ pos))))
-        (unless (string-empty-p rest)
-          (cond
-           ((functionp filter)
-            (funcall filter process rest))
-           ((buffer-live-p (process-buffer process))
-            (with-current-buffer (process-buffer process)
-              (save-excursion
-                (goto-char (process-mark process))
-                (insert rest)
-                (set-marker (process-mark process) (point)))))))))))
+(defconst vowls--tty-timeout 30
+  "Seconds a remote process has to set its tty up before it is deleted.")
 
-(defun vowls--remote-run (directory script input)
+(defun vowls--await-tty (process)
+  "Hold the input and output of PROCESS until its tty is set up.
+PROCESS prints control-f once the tty is raw; input sent earlier may
+get lost.  Nothing waits for it: `vowls--when-process-ready' queues the
+input, and a filter drops the output up to control-f and then puts the
+filter of PROCESS back.  Call this again after replacing the filter."
+  (unless (process-get process 'vowls-tty-pending)
+    (process-put process 'vowls-tty-pending t)
+    (process-put process 'vowls-tty-output "")
+    (process-put process 'vowls-tty-timer
+                 (run-at-time vowls--tty-timeout nil
+                              (lambda ()
+                                (when (process-live-p process)
+                                  (delete-process process))))))
+  (unless (eq (process-filter process) #'vowls--tty-filter)
+    (process-put process 'vowls-tty-filter (process-filter process))
+    (set-process-filter process #'vowls--tty-filter)))
+
+(defun vowls--tty-filter (process string)
+  "Look for the end of the tty setup of PROCESS in its output STRING."
+  (let* ((output (concat (process-get process 'vowls-tty-output) string))
+         (pos (string-search "\6" output)))
+    (process-put process 'vowls-tty-output output)
+    (when pos
+      (let ((filter (process-get process 'vowls-tty-filter))
+            (rest (substring output (1+ pos)))
+            (timer (process-get process 'vowls-tty-timer)))
+        (when timer (cancel-timer timer))
+        (process-put process 'vowls-tty-output nil)
+        (set-process-filter process filter)
+        (unless (string-empty-p rest)
+          (funcall filter process rest))
+        ;; Input sent while the queue runs joins its end, so the order stays.
+        (while-let ((queue (process-get process 'vowls-tty-queue)))
+          (process-put process 'vowls-tty-queue (cdr queue))
+          (condition-case err
+              (funcall (car queue))
+            (error (message "[vowls] Sending to %s failed: %s"
+                            (process-name process) (error-message-string err)))))
+        (process-put process 'vowls-tty-pending nil)))))
+
+(defun vowls--when-process-ready (process function)
+  "Call FUNCTION, which sends input to PROCESS, once PROCESS can take it."
+  (if (process-get process 'vowls-tty-pending)
+      (process-put process 'vowls-tty-queue
+                   (append (process-get process 'vowls-tty-queue) (list function)))
+    (funcall function)))
+
+(defun vowls--process-send (process string)
+  "Send STRING to PROCESS once its tty is set up."
+  (vowls--when-process-ready process (lambda () (process-send-string process string))))
+
+(defun vowls--remote-run (directory script input &optional eof)
   "Run the shell SCRIPT in the remote DIRECTORY and return a vow for its output.
-INPUT is sent to it, followed by an empty line."
-  (let ((default-directory directory))
+INPUT is sent to it, followed by an empty line.  When EOF is non-nil,
+the standard input of SCRIPT ends after INPUT instead."
+  (let* ((default-directory directory)
+         (input (encode-coding-string input 'utf-8-unix))
+         (size (length input)))
     (vow-catch
-     (vow-process-run (list "/bin/sh" "-c" script)
-                      :make-process #'vowls--make-process
-                      :coding 'no-conversion :decode 'utf-8-unix :stderr nil
-                      :input (concat (encode-coding-string input 'utf-8-unix) "\n")
-                      :eof nil)
+     (vow-process-run
+      ;; A raw tty passes control-d as a byte, so the shell ends the input.
+      (cond ((not eof) (list "/bin/sh" "-c" script))
+            ((zerop size) (list "/bin/sh" "-c" "exec /bin/sh -c \"$1\" </dev/null" "sh" script))
+            (t (list "/bin/sh" "-c" "head -c \"$1\" | /bin/sh -c \"$2\""
+                     "sh" (number-to-string size) script)))
+      :make-process
+      (lambda (&rest args)
+        (let ((process (apply #'vowls--make-process args)))
+          (unless (and eof (zerop size))
+            (condition-case err
+                (vowls--process-send process (if eof input (concat input "\n")))
+              (error (when (process-live-p process) (signal (car err) (cdr err))))))
+          process))
+      :coding 'no-conversion :decode 'utf-8-unix :stderr nil)
      (lambda (reason)
        (vow-rejected
         (if (eq (car-safe reason) 'vow-process-failed)
@@ -248,7 +290,7 @@ vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
       (plist-put entry :queue
                  (nconc (plist-get entry :queue)
                         (list (list files resolve reject))))
-      (process-send-string proc (encode-coding-string payload 'utf-8-unix))
+      (vowls--process-send proc (encode-coding-string payload 'utf-8-unix))
       vow)))
 
 (defconst vowls--watch-script
@@ -304,7 +346,7 @@ name of each change."
                        (funcall function action
                                 (concat remote (replace-regexp-in-string
                                                 "//+" "/" (match-string 2 line)))))))))))))
-    (process-send-string
+    (vowls--process-send
      process (concat (mapconcat (lambda (d) (directory-file-name (file-local-name d)))
                                 directories "\n")
                      "\n\n"))
