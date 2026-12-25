@@ -3929,6 +3929,22 @@ the error, and the number of requests cancelled in the slow server."
       (add-hook 'vowls-server-notification-functions #'vowls--diagnostics-notification)
       (add-hook 'vowls--server-event-functions #'vowls--diagnostics-event))))
 
+(defun vowls-tests--display-unload ()
+  "Return the display functions on the global hooks before and after unloading."
+  (cl-flet ((hooked ()
+              (list (and (memq #'vowls--display-notification
+                               vowls-server-notification-functions)
+                         t)
+                    (and (memq #'vowls--display-event vowls--server-event-functions) t)
+                    (and (memq #'vowls--watch-event vowls--server-event-functions) t))))
+    (let ((vowls-server-notification-functions
+           (copy-sequence vowls-server-notification-functions))
+          (vowls--server-event-functions (copy-sequence vowls--server-event-functions)))
+      (list (hooked) (vowls-display-unload-function) (hooked)))))
+
+(cort-deftest vowls/display-unload
+  '((:equal (vowls-tests--display-unload) '((t t t) nil (nil nil nil)))))
+
 (cort-deftest vowls/flymake-mode
   '((:equal (vowls-tests--flymake-mode) '(t nil t))
     (:equal (vowls-tests--flymake-advice) '(nil t nil nil))))
@@ -3967,8 +3983,46 @@ The login shell of the direct test method may complain first."
                 (substring output (string-search "<" output))))
             '("あ\nb" ""))))
 
+(defun vowls-tests--tty-timer (stop)
+  "Return the state of the tty timer before and after a process ends early.
+The process never reports a ready tty.  Call STOP with it to end it."
+  (let* ((process (make-process :name "vowls-tty-timer" :buffer nil :noquery t
+                                :connection-type 'pipe :command '("cat")))
+         (timer (progn (vowls--await-tty process)
+                       (process-get process 'vowls-tty-timer)))
+         (before (and (memq timer timer-list) t)))
+    (unwind-protect
+        (progn
+          (funcall stop process)
+          (vowls-tests--wait-until (lambda () (not (memq timer timer-list))) 5)
+          (list before (process-live-p process) (and (memq timer timer-list) t)
+                (process-get process 'vowls-tty-timer)))
+      (delete-process process)
+      (cancel-timer timer))))
+
+(defun vowls-tests--tty-default-filter (filter)
+  "Return the buffer text of a process whose filter before the tty was FILTER."
+  (with-temp-buffer
+    (let ((process (make-process :name "vowls-tty-filter" :buffer (current-buffer)
+                                 :noquery t :connection-type 'pipe :command '("cat"))))
+      (unwind-protect
+          (progn
+            (vowls--await-tty process)
+            (process-put process 'vowls-tty-filter filter)
+            (vowls--tty-filter process "noise")
+            (vowls--tty-filter process "\6text")
+            (list (buffer-string) (process-get process 'vowls-tty-pending)))
+        (set-process-sentinel process #'ignore)
+        (delete-process process)))))
+
 (cort-deftest vowls/remote-tty
   '((:equal (vowls-tests--tty-queue) '(t 3 nil ("<one>" "<two>" "<three>" "<four>")))
+    (:equal (vowls-tests--tty-timer #'process-send-eof) '(t nil nil nil))
+    (:equal (vowls-tests--tty-timer #'delete-process) '(t nil nil nil))
+    (:equal (vowls-tests--tty-timer #'vowls--stop-watch-process) '(t nil nil nil))
+    (:equal (mapcar #'vowls-tests--tty-default-filter
+                    (list nil t #'internal-default-process-filter))
+            '(("text" nil) ("text" nil) ("text" nil)))
     (:equal (vowls-tests--remotely (vowls-tests--remote-eof))
             (vowls-tests--both '("<あ\nb>" "<>")))))
 

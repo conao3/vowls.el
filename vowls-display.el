@@ -896,7 +896,9 @@ Directories are added a few at a time from timers."
        process
        (lambda (proc _event)
          (unless (process-live-p proc)
-           (cancel-timer timer)))))
+           (cancel-timer timer))))
+      (when (process-get process 'vowls-tty-pending)
+        (vowls--await-tty process)))
     (ignore-errors (process-send-eof process))
     (ignore-errors (signal-process process 'TERM))))
 
@@ -979,6 +981,13 @@ Directories are added a few at a time from timers."
               vowls--file-watches))))
 
 (add-hook 'vowls--server-event-functions #'vowls--watch-event)
+
+(defun vowls-display-unload-function ()
+  "Undo the global changes of vowls-display for `unload-feature'."
+  (remove-hook 'vowls-server-notification-functions #'vowls--display-notification)
+  (remove-hook 'vowls--server-event-functions #'vowls--display-event)
+  (remove-hook 'vowls--server-event-functions #'vowls--watch-event)
+  nil)
 
 
 ;;; Setup

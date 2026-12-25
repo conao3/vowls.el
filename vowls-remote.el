@@ -113,7 +113,8 @@ of a remote one may not be ready yet."
 PROCESS prints control-f once the tty is raw; input sent earlier may
 get lost.  Nothing waits for it: `vowls--when-process-ready' queues the
 input, and a filter drops the output up to control-f and then puts the
-filter of PROCESS back.  Call this again after replacing the filter."
+filter of PROCESS back.  Call this again after replacing the filter or
+the sentinel."
   (unless (process-get process 'vowls-tty-pending)
     (process-put process 'vowls-tty-pending t)
     (process-put process 'vowls-tty-output "")
@@ -122,9 +123,21 @@ filter of PROCESS back.  Call this again after replacing the filter."
                               (lambda ()
                                 (when (process-live-p process)
                                   (delete-process process))))))
+  (add-function :before (process-sentinel process) #'vowls--tty-sentinel)
   (unless (eq (process-filter process) #'vowls--tty-filter)
     (process-put process 'vowls-tty-filter (process-filter process))
     (set-process-filter process #'vowls--tty-filter)))
+
+(defun vowls--tty-cancel-timer (process)
+  "Cancel the timer that limits the tty setup of PROCESS."
+  (when-let* ((timer (process-get process 'vowls-tty-timer)))
+    (cancel-timer timer)
+    (process-put process 'vowls-tty-timer nil)))
+
+(defun vowls--tty-sentinel (process _event)
+  "Stop waiting for the tty of PROCESS once PROCESS has exited."
+  (unless (process-live-p process)
+    (vowls--tty-cancel-timer process)))
 
 (defun vowls--tty-filter (process string)
   "Look for the end of the tty setup of PROCESS in its output STRING."
@@ -133,13 +146,14 @@ filter of PROCESS back.  Call this again after replacing the filter."
     (process-put process 'vowls-tty-output output)
     (when pos
       (let ((filter (process-get process 'vowls-tty-filter))
-            (rest (substring output (1+ pos)))
-            (timer (process-get process 'vowls-tty-timer)))
-        (when timer (cancel-timer timer))
+            (rest (substring output (1+ pos))))
+        (vowls--tty-cancel-timer process)
         (process-put process 'vowls-tty-output nil)
         (set-process-filter process filter)
         (unless (string-empty-p rest)
-          (funcall filter process rest))
+          ;; The default filter inserts into the buffer of PROCESS, if any.
+          (funcall (if (functionp filter) filter #'internal-default-process-filter)
+                   process rest))
         ;; Input sent while the queue runs joins its end, so the order stays.
         (while-let ((queue (process-get process 'vowls-tty-queue)))
           (process-put process 'vowls-tty-queue (cdr queue))
