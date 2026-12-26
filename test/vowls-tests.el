@@ -26,6 +26,7 @@
 ;;; Code:
 
 (require 'cort)
+(require 'ert)
 (require 'vowls)
 
 (defvar vowls-tests--dir
@@ -2489,13 +2490,16 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
       (delete-directory proj-dir t))))
 
 (defun vowls-tests--process-children (pid)
-  "Return child PIDs of PID read from `/proc', or nil."
+  "Return child PIDs of PID, or nil."
   (when (integerp pid)
     (let ((children-file (format "/proc/%d/task/%d/children" pid pid)))
-      (when (file-readable-p children-file)
-        (with-temp-buffer
-          (insert-file-contents children-file)
-          (mapcar #'string-to-number (split-string (buffer-string) " " t)))))))
+      (if (file-readable-p children-file)
+          (with-temp-buffer
+            (insert-file-contents children-file)
+            (mapcar #'string-to-number (split-string (buffer-string) " " t)))
+        (cl-loop for child in (list-system-processes)
+                 when (eql pid (alist-get 'ppid (process-attributes child)))
+                 collect child)))))
 
 (defun vowls-tests--watch-cleanup ()
   "Verify remote watch cleans up child processes and polling temp dirs."
@@ -3822,29 +3826,117 @@ the error, and the number of requests cancelled in the slow server."
     (:equal (vowls-tests--partial-definition []) '(still-searching nothing 1))
     (:equal (vowls-tests--code-action-timeout) "fixed x\n")))
 
-(defun vowls-tests--tcp-contacts ()
-  "Return how TCP contacts are refused and whether others still start."
-  (let ((messages nil))
-    (cl-letf* ((show (symbol-function 'message))
-               ((symbol-function 'message)
-                (lambda (format &rest args)
-                  (when format (push (apply #'format format args) messages))
-                  (apply show format args))))
-      (vowls-tests--with-buffer
-          (list '("localhost" 1234) '("server" "--port" :autoport) (vowls-tests--contact))
-          "a\n"
-        (let ((servers (length vowls--servers))
-              (vowls-server-programs '((text-mode . ("localhost" 1234)))))
-          (list servers
-                (cl-count-if (lambda (m) (string-match-p "TCP contacts are not supported yet" m))
-                             messages)
-                (condition-case err
-                    (vowls-ensure t)
-                  (user-error (and (string-match-p "TCP contacts" (error-message-string err))
-                                   t)))))))))
+(ert-deftest vowls-test-invalid-contacts ()
+  (dolist (contact '(("localhost" 0) ("localhost" 65536) ("server" "--port" :autoport)))
+    (should-error (vowls-server-start (cons 'transient default-directory) contact)
+                  :type 'user-error)))
 
-(cort-deftest vowls/tcp-contacts
-  '((:equal (vowls-tests--tcp-contacts) '(1 2 t))))
+(defun vowls-tests--navigation ()
+  "Exercise document features on the first attached provider."
+  (let* ((server (car vowls--servers))
+         (init (vowls-tests--wait (vowls-request server 'fake/initialize nil)))
+         (caps (plist-get (plist-get init :capabilities) :textDocument))
+         opened shown)
+    (dolist (key '(:diagnostic :inlayHint :callHierarchy :typeHierarchy :codeLens :documentLink))
+      (should (plist-member caps key)))
+    (vowls-tests--wait (vowls--pull-diagnostics server))
+    (vowls-tests--wait (vowls--pull-diagnostics server))
+    (should (equal (alist-get server vowls--pull-result-ids) "pull-r1"))
+    (should (equal (plist-get (car (alist-get server vowls--diagnostics)) :message) "problem"))
+    (should (equal (aref (plist-get (vowls-tests--log server) :diag_requests) 1) "pull-r1"))
+    (vowls-tests--wait (vowls--inlay-request-server server (list (cons 1 (point-max)))))
+    (let* ((hint (seq-find (lambda (ov) (overlay-get ov 'vowls-inlay-hint))
+                           (overlays-in 1 (point-max))))
+           (text (overlay-get hint 'after-string)))
+      (should (equal text ": int"))
+      (should (equal (get-text-property 0 'help-echo text) "Type info")))
+    (cl-letf (((symbol-function 'xref-show-xrefs)
+               (lambda (fetcher &rest _) (push (funcall fetcher) shown)))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt choices &rest _) (caar choices)))
+              ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'browse-url) (lambda (uri &rest _) (setq opened uri))))
+      (dolist (command '(vowls-incoming-calls vowls-outgoing-calls vowls-supertypes vowls-subtypes))
+        (vowls-tests--wait (funcall command)))
+      (should (= (length shown) 4))
+      (dolist (items shown)
+        (should (equal (xref-file-location-file (xref-item-location (car items))) buffer-file-name)))
+      (vowls-tests--wait (vowls-code-lens))
+      (vowls-tests--wait (vowls-document-link))
+      (should (equal opened "https://example.invalid/")))
+    (let ((log (vowls-tests--log server)))
+      (should (equal (plist-get log :commands) [(:command "fake.arguments" :arguments [42])]))
+      (dolist (method '("callHierarchy/incomingCalls" "callHierarchy/outgoingCalls"
+                        "typeHierarchy/supertypes" "typeHierarchy/subtypes"
+                        "codeLens/resolve" "documentLink/resolve"))
+        (should (seq-contains-p (plist-get log :methods) method #'equal))))))
+
+(defun vowls-tests--navigation-contact (&optional tcp)
+  "Return the mock command for document features, optionally over TCP."
+  (vowls-tests--contact
+   :navigation t :tcp (or tcp :json-false)
+   :inlay_label [(:value ": ") (:value "int")]
+   :pull_diagnostics (vector (list :range (vowls-tests--range 0 0 3)
+                                   :message "problem" :severity 1))))
+
+(ert-deftest vowls-test-navigation-stdio ()
+  (vowls-tests--with-buffer (list (vowls-tests--navigation-contact)) "abc\n"
+    (vowls-tests--navigation)))
+
+(ert-deftest vowls-test-navigation-routing ()
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact :navigation t :name "first")
+            (vowls-tests--contact :navigation t :name "second"))
+      "abc\n"
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_ choices &rest _)
+                 (should-not (bound-and-true-p vow--draining))
+                 (should (= (length choices) 2))
+                 (caadr choices)))
+              ((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+      (vowls-tests--wait (vowls-code-lens)))
+    (let ((first (vowls-tests--log (car vowls--servers)))
+          (second (vowls-tests--log (cadr vowls--servers))))
+      (should-not (seq-contains-p (plist-get first :methods) "codeLens/resolve" #'equal))
+      (should (seq-contains-p (plist-get second :methods) "codeLens/resolve" #'equal))
+      (should (seq-empty-p (plist-get second :commands))))))
+
+(ert-deftest vowls-test-tcp-refused ()
+  (let* ((listener (make-network-process :name "vowls-port" :server t
+                                         :host "127.0.0.1" :service t :noquery t))
+         (port (process-contact listener :service))
+         (project (cons 'transient default-directory))
+         (vowls-autoreconnect nil))
+    (delete-process listener)
+    (let* ((server (vowls-server-start project (list "127.0.0.1" port)))
+           (request (vowls-request server 'fake/log nil)))
+      (should-error (vowls-tests--wait request 3) :type 'vowls-server-exited)
+      (should (eq (vowls-server-status server) 'exited))
+      (should-not (memq server (vowls-servers))))))
+
+(ert-deftest vowls-test-navigation-tcp ()
+  (let* ((output (generate-new-buffer " *vowls-test-port*"))
+         (listener (make-process :name "vowls-test-listener" :buffer output
+                                 :connection-type 'pipe :noquery t
+                                 :command (vowls-tests--navigation-contact t))))
+    (unwind-protect
+        (let* ((port (with-current-buffer output
+                       (vowls-tests--wait-until (lambda () (string-search "\n" (buffer-string))))
+                       (string-to-number (buffer-string))))
+               (contact (list "127.0.0.1" port :vowls-priority 7))
+               (vowls-tests--wait-for-open nil))
+          (vowls-tests--with-buffer (list contact) "abc\n"
+            (let ((server (car vowls--servers)))
+              (should (= (vowls-server-priority server) 7))
+              (should (eq (process-type (vowls--server-process server)) 'network))
+              (should (eq server (vowls-server-start (vowls-server-project server) contact)))
+              (vowls-tests--wait (vowls-request server 'fake/initialize nil))
+              (vowls-tests--navigation)
+              (vowls-server-shutdown server)
+              (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)))
+              (should-not (memq server (vowls-servers))))))
+      (delete-process listener)
+      (kill-buffer output))))
 
 (defun vowls-tests--server-events ()
   "Return the names the public and the internal hook see for some events."

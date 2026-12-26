@@ -60,6 +60,7 @@ version-check:
 .PHONY: test
 test: build
 	keg exec $(EMACS) --batch -L . -L test -l test/$(PACKAGE_NAME)-tests.el -f cort-test-run
+	keg exec $(EMACS) --batch -L . -L test -l test/$(PACKAGE_NAME)-tests.el -f ert-run-tests-batch-and-exit
 
 .PHONY: integration
 integration: build

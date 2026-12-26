@@ -73,9 +73,20 @@ Eglot.  See [[*Benchmark][Benchmark]] for =lsp-mode= and the conditions.
 vowls builds on Emacs's built-in =jsonrpc= library and standard editor
 interfaces (=capf=, =xref=, Flymake, ElDoc, =imenu=), and falls back to
 Eglot settings (=eglot-server-programs= and
-=eglot-workspace-configuration=) out of the box.  Contacts that start a
-program and talk over its standard input and output work; TCP contacts,
-=("host" port)= and =:autoport=, are skipped with a message.
+=eglot-workspace-configuration=) out of the box.  A contact can launch a server
+over standard input and output or connect asynchronously to an existing
+TCP server.  For example, if =leansail serve= listens on loopback port
+8080, use the following contact.
+
+#+begin_src emacs-lisp
+(add-to-list 'vowls-server-programs
+             '((leaner-ts-mode :language-id "lean4") . ("127.0.0.1" 8080)))
+#+end_src
+
+Use a trusted endpoint.  TCP sends document contents without encryption.
+The host and integer port accept the same trailing options as a program.
+=vowls-initialize-timeout= applies separately to connecting and to the
+initialize response.  Contacts with =:autoport= are skipped.
 
 The name =vowls= combines =vow= (=vow.el=) and =LS= (language server),
 pronounced like /vowels/.
@@ -138,6 +149,12 @@ attaches the servers.
 | =M-x=        | =vowls-find-type-definition= | Jump to the type definition of the symbol at point             |
 | =M-x=        | =vowls-find-implementation=  | Jump to implementations of the symbol at point                 |
 | =M-x=        | =vowls-find-declaration=     | Jump to the declaration of the symbol at point                 |
+| =M-x=        | =vowls-incoming-calls=       | Show callers of the symbol at point in xref                     |
+| =M-x=        | =vowls-outgoing-calls=       | Show callees of the symbol at point in xref                     |
+| =M-x=        | =vowls-supertypes=           | Show direct supertypes in xref                                  |
+| =M-x=        | =vowls-subtypes=             | Show direct subtypes in xref                                    |
+| =M-x=        | =vowls-code-lens=            | Choose a document lens and confirm its command                  |
+| =M-x=        | =vowls-document-link=        | Choose and confirm a file, HTTP or HTTPS link                   |
 | =M-x=        | =vowls-format-buffer=        | Format the entire current buffer asynchronously                |
 | =M-x=        | =vowls-format-region=        | Format the active region asynchronously                        |
 | =M-x=        | =vowls-reconnect=            | Restart the servers attached to the current buffer             |
@@ -153,6 +170,15 @@ Completion, diagnostics (Flymake), hover and signature help (ElDoc),
 semantic tokens, inlay hints, on-type formatting, and =imenu= activate
 automatically in =vowls-mode=.  The mode line displays each attached
 server and its active progress.
+
+Flymake pulls diagnostics from providers that advertise
+=textDocument/diagnostic= and do not push reports.  It reuses each
+provider's result ID when checking for changes.  Inlay hints cover
+visible ranges and show server tooltips on hover.
+
+Hierarchy commands ask which symbol to use when several match.
+Selecting a lens or link requests any missing command or target from
+its provider when that provider supports resolution.
 
 ** Check the servers
 =M-x vowls-status= lists the servers of the current buffer and the other
@@ -215,13 +241,14 @@ of the servers and nothing else.
     as formatting, rename, and document highlights (higher wins; default
     =0=).
   - =:vowls-features=: list restricting which features vowls routes to
-    that server.  The 19 valid feature keywords are =:completion=,
+    that server.  The valid feature keywords are =:completion=,
     =:diagnostics=, =:hover=, =:signature-help=, =:definition=,
     =:type-definition=, =:implementation=, =:declaration=,
     =:references=, =:formatting=, =:range-formatting=,
     =:on-type-formatting=, =:rename=, =:code-actions=,
     =:semantic-tokens=, =:inlay-hints=, =:document-symbol=,
-    =:document-highlight=, and =:workspace-symbol=.
+    =:document-highlight=, =:call-hierarchy=, =:type-hierarchy=,
+    =:code-lens=, =:document-link=, and =:workspace-symbol=.
 
   #+begin_src emacs-lisp
   (add-to-list 'vowls-server-programs

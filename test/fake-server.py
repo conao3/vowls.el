@@ -20,6 +20,8 @@ CONFIG is a JSON object:
   prepare_rename    result of prepareRename, including null
   prepare_rename_error  true to reject prepareRename
   quickfixes        quick fix objects, with edits taken from their titles
+  tcp               announce an ephemeral loopback port and serve one client
+  navigation        offer hierarchy, code lens and document link providers
   inlay_label       label of the inlay hint
   document_highlights  highlights returned by documentHighlight, or null
   semantic_range_only  advertise only range support for semantic tokens
@@ -47,6 +49,8 @@ Besides LSP, it answers these requests:
 """
 
 import json
+import os
+import socket
 import sys
 import threading
 
@@ -146,8 +150,13 @@ def capabilities():
     }
     if "document_highlights" in CONFIG:
         result["documentHighlightProvider"] = True
-    if "pull_diagnostics" in CONFIG:
-        result["diagnosticProvider"] = {"interFileDependencies": True, "workspaceDiagnostics": False}
+    if CONFIG.get("navigation"):
+        result.update(
+            callHierarchyProvider=True,
+            typeHierarchyProvider=True,
+            codeLensProvider={"resolveProvider": True},
+            documentLinkProvider={"resolveProvider": True},
+        )
     if "range_formatting" in CONFIG:
         result["documentRangeFormattingProvider"] = True
     if "on_type_formatting" in CONFIG:
@@ -163,6 +172,7 @@ def capabilities():
         }
     if "pull_diagnostics" in CONFIG:
         result["diagnosticProvider"] = {
+            "identifier": "fake",
             "interFileDependencies": False,
             "workspaceDiagnostics": False,
         }
@@ -207,6 +217,46 @@ def answer(message):
         return {"capabilities": capabilities(), "serverInfo": {"name": CONFIG.get("name", "fake")}}
     if method == "shutdown":
         return None
+    if CONFIG.get("navigation"):
+        uri = first_uri()
+        span = whole_first_word(uri, "")["range"]
+        item = {
+            "name": "symbol",
+            "kind": 12,
+            "uri": uri,
+            "range": span,
+            "selectionRange": span,
+            "data": {"owner": CONFIG.get("name", "fake")},
+        }
+        if method in (
+            "textDocument/prepareCallHierarchy",
+            "textDocument/prepareTypeHierarchy",
+        ):
+            assert params["textDocument"]["uri"] == uri and "position" in params
+            return [item]
+        if method.startswith(("callHierarchy/", "typeHierarchy/")):
+            assert params["item"] == item
+            if method == "callHierarchy/incomingCalls":
+                return [{"from": item, "fromRanges": [span]}]
+            if method == "callHierarchy/outgoingCalls":
+                return [{"to": item, "fromRanges": [span]}]
+            return [item]
+        if method in ("textDocument/codeLens", "textDocument/documentLink"):
+            assert params["textDocument"]["uri"] == uri
+            return [{"range": span, "data": item["data"]}]
+        if method == "codeLens/resolve":
+            assert params["data"] == item["data"]
+            return dict(
+                params,
+                command={
+                    "title": "Run",
+                    "command": "fake.arguments",
+                    "arguments": [42],
+                },
+            )
+        if method == "documentLink/resolve":
+            assert params["data"] == item["data"]
+            return dict(params, target="https://example.invalid/")
     if method == "textDocument/completion":
         items = CONFIG.get("completion", [])
         if CONFIG.get("completion_shape") == "array":
@@ -246,6 +296,7 @@ def answer(message):
         table = CONFIG.get("locations_by_method") or {}
         return table.get(method, [])
     if method == "textDocument/diagnostic":
+        assert params["identifier"] == "fake"
         prev = params.get("previousResultId")
         DIAG_REQUESTS.append(prev)
         rid = CONFIG.get("diagnostic_result_id", "pull-r1")
@@ -298,7 +349,14 @@ def answer(message):
     if method == "textDocument/semanticTokens/full/delta" and "semantic_delta" in CONFIG:
         return {"resultId": "sem-r2", "edits": CONFIG["semantic_delta"]}
     if method == "textDocument/inlayHint":
-        return [{"position": {"line": 0, "character": 1}, "label": CONFIG.get("inlay_label", ": hint"), "kind": 1}]
+        return [
+            {
+                "position": {"line": 0, "character": 1},
+                "kind": 1,
+                "tooltip": {"kind": "plaintext", "value": "Type info"},
+                "label": CONFIG.get("inlay_label", ": hint"),
+            }
+        ]
     if method == "workspace/symbol" and "workspace_symbols" in CONFIG:
         uri = first_uri()
         out = []
@@ -316,8 +374,6 @@ def answer(message):
         return [{"name": "fred", "kind": 12,
                  "location": {"uri": uri, "range": {"start": {"line": 1, "character": 0},
                                                     "end": {"line": 1, "character": 4}}}}]
-    if method == "textDocument/diagnostic":
-        return {"kind": "full", "items": CONFIG["pull_diagnostics"]}
     if method == "textDocument/documentHighlight":
         return CONFIG["document_highlights"]
     if method == "textDocument/documentSymbol":
@@ -457,4 +513,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if CONFIG.get("tcp"):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            print(listener.getsockname()[1], flush=True)
+            connection, _ = listener.accept()
+            with connection:
+                os.dup2(connection.fileno(), 0)
+                os.dup2(connection.fileno(), 1)
+                main()
+    else:
+        main()

@@ -146,6 +146,7 @@ remote file."
   "Ask SERVER for the diagnostics of the current buffer and report them."
   (let ((buffer (current-buffer))
         (version vowls--version)
+        (identifier (vowls-server-capable server :diagnosticProvider :identifier))
         (prev-id (alist-get server vowls--pull-result-ids))
         (token (vowls-token-create)))
     (vowls-token-cancel (alist-get server vowls--pull-tokens))
@@ -153,6 +154,7 @@ remote file."
     (vowls-ignore-cancelled
      (vow-then (vowls-request server :textDocument/diagnostic
                               (append (list :textDocument (vowls-text-document))
+                                      (when identifier (list :identifier identifier))
                                       (when (and (stringp prev-id)
                                                  (not (string-empty-p prev-id)))
                                         (list :previousResultId prev-id)))

@@ -586,12 +586,17 @@ changed, is sent again once Emacs is idle."
             (let* ((label (plist-get hint :label))
                    (text (if (stringp label) label
                            (mapconcat (lambda (part) (plist-get part :value)) label "")))
+                   (tooltip (plist-get hint :tooltip))
                    (kind (plist-get hint :kind))
                    (after (eql kind 1))
                    (text (concat (if (eq (plist-get hint :paddingLeft) t) " " "")
                                  text
                                  (if (eq (plist-get hint :paddingRight) t) " " "")))
                    (ov (if after (make-overlay pos pos nil t nil) (make-overlay pos pos nil nil t))))
+              (when tooltip
+                (put-text-property 0 (length text) 'help-echo
+                                   (if (stringp tooltip) tooltip (vowls--markup-string tooltip))
+                                   text))
               (overlay-put ov 'vowls-inlay-hint t)
               (overlay-put ov 'vowls-inlay-server server)
               (overlay-put ov 'evaporate nil)

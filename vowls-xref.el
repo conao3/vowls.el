@@ -752,6 +752,153 @@ results add them to the list as they come."
                                   (plist-get sym :name))
                (lambda (xrefs) (xref-show-xrefs (lambda () xrefs) nil))))))
 
+(defun vowls--item-prompt (function)
+  "Call FUNCTION outside the vow queue so other requests can finish."
+  (let ((buffer (current-buffer))
+        (version vowls--version))
+    (vow-new
+     (lambda (resolve reject)
+       (run-at-time
+        0 nil
+        (lambda ()
+          (condition-case err
+              (if (and (eq buffer (current-buffer)) (= version vowls--version))
+                  (funcall resolve (funcall function))
+                (funcall reject '(vowls-cancelled)))
+            (quit (funcall reject '(vowls-cancelled)))
+            (error (funcall reject err)))))))))
+
+(defun vowls--item-label (item)
+  "Describe a hierarchy ITEM, code lens or document link for completion."
+  (let* ((range (or (plist-get item :selectionRange) (plist-get item :range)))
+         (start (plist-get range :start)))
+    (format "%d:%d  %s"
+            (1+ (plist-get start :line)) (1+ (plist-get start :character))
+            (or (plist-get item :name) (plist-get (plist-get item :command) :title)
+                (plist-get item :tooltip) (plist-get item :target) "Resolve"))))
+
+(vow-defun vowls--choose-item (feature method prompt &optional at-point)
+  "Ask providers of FEATURE for METHOD and PROMPT for a server and item.
+Include the position when AT-POINT is non-nil."
+  (let* ((version vowls--version)
+         (answers (vow-await
+                   (vowls--request-all
+                    feature method
+                    (if at-point #'vowls-position-params
+                      (lambda (_) (list :textDocument (vowls-text-document))))
+                    nil vowls-merge-timeout)))
+         (choices nil)
+         (index 0))
+    (dolist (answer answers)
+      (let ((server (car answer)))
+        (seq-doseq (item (cdr answer))
+          (push (list (format "%d. %s  [%s]" (cl-incf index)
+                              (vowls--item-label item) (vowls-server-name server))
+                      server item)
+                choices))))
+    (unless choices (user-error "No results for %s" method))
+    (unless (= version vowls--version) (signal 'vowls-cancelled (list method)))
+    (if (and at-point (null (cdr choices)))
+        (cdar choices)
+      (setq choices (nreverse choices))
+      (vow-await
+       (vowls--item-prompt
+        (lambda () (cdr (assoc (completing-read prompt choices nil t) choices))))))))
+
+(vow-defun vowls--hierarchy (feature prepare method &optional key)
+  "PREPARE a hierarchy for FEATURE and show METHOD results as xrefs.
+KEY selects the related item in a call hierarchy edge."
+  (let* ((choice (vow-await (vowls--choose-item feature prepare "Symbol: " t)))
+         (server (car choice))
+         (item (cadr choice))
+         (edges (vow-await (vowls-request server method (list :item item)
+                                         :timeout vowls-merge-timeout)))
+         (locations
+          (mapcar (lambda (edge)
+                    (let ((target (if key (plist-get edge key) edge)))
+                      (list :uri (plist-get target :uri)
+                            :range (plist-get target :selectionRange))))
+                  edges))
+         (xrefs (vow-await (vowls--xrefs-soon (list (cons server locations))
+                                              (plist-get item :name)))))
+    (if xrefs (xref-show-xrefs (lambda () xrefs) nil)
+      (message "No results for %s" method))))
+
+(defun vowls-incoming-calls ()
+  "Show callers of the symbol at point."
+  (interactive)
+  (vowls-ignore-cancelled
+   (vowls--hierarchy :call-hierarchy :textDocument/prepareCallHierarchy
+                     :callHierarchy/incomingCalls :from)))
+
+(defun vowls-outgoing-calls ()
+  "Show callees of the symbol at point."
+  (interactive)
+  (vowls-ignore-cancelled
+   (vowls--hierarchy :call-hierarchy :textDocument/prepareCallHierarchy
+                     :callHierarchy/outgoingCalls :to)))
+
+(defun vowls-supertypes ()
+  "Show direct supertypes of the type at point."
+  (interactive)
+  (vowls-ignore-cancelled
+   (vowls--hierarchy :type-hierarchy :textDocument/prepareTypeHierarchy
+                     :typeHierarchy/supertypes)))
+
+(defun vowls-subtypes ()
+  "Show direct subtypes of the type at point."
+  (interactive)
+  (vowls-ignore-cancelled
+   (vowls--hierarchy :type-hierarchy :textDocument/prepareTypeHierarchy
+                     :typeHierarchy/subtypes)))
+
+(vow-defun vowls--resolve-item (feature method prompt property resolve)
+  "Choose an item for FEATURE using METHOD and PROMPT.
+Ask its provider to RESOLVE it if PROPERTY is absent."
+  (let* ((version vowls--version)
+         (choice (vow-await (vowls--choose-item feature method prompt)))
+         (server (car choice))
+         (item (cadr choice))
+         (provider (alist-get feature vowls-feature-capabilities)))
+    (when (and (not (plist-get item property))
+               (vowls-server-capable server provider :resolveProvider))
+      (setq item (vow-await (vowls-request server resolve item :timeout vowls-merge-timeout))))
+    (unless (= version vowls--version) (signal 'vowls-cancelled (list method)))
+    (unless (plist-get item property) (user-error "Missing %s for %s" property method))
+    (cons server (plist-get item property))))
+
+(defun vowls-code-lens ()
+  "Choose a code lens in this document and confirm its command."
+  (interactive)
+  (vowls-ignore-cancelled
+   (vow-then
+    (vowls--resolve-item :code-lens :textDocument/codeLens "Code lens: "
+                         :command :codeLens/resolve)
+    (pcase-lambda (`(,server . ,command))
+      (vowls--item-prompt
+       (lambda ()
+         (when (yes-or-no-p (format "Run %s (%s)? " (plist-get command :title)
+                                    (plist-get command :command)))
+           (vowls--execute-command server (plist-get command :command)
+                                   (plist-get command :arguments)))))))))
+
+(defun vowls-document-link ()
+  "Choose a document link and open its file or web address."
+  (interactive)
+  (vowls-ignore-cancelled
+   (vow-then
+    (vowls--resolve-item :document-link :textDocument/documentLink "Document link: "
+                         :target :documentLink/resolve)
+    (pcase-lambda (`(,server . ,uri))
+      (vowls--item-prompt
+       (lambda ()
+         (when (yes-or-no-p (format "Open %s? " uri))
+           (cond ((string-match-p "\\`https?://" uri) (browse-url uri))
+                 ((string-prefix-p "file://" uri)
+                  (find-file (or (vowls-uri-to-path uri server)
+                                 (user-error "Invalid file link: %s" uri))))
+                 (t (user-error "Unsupported document link: %s" uri))))))))))
+
 (defun vowls--xref-setup ()
   "Use the vowls xref backend in the current buffer."
   (add-hook 'xref-backend-functions #'vowls-xref-backend nil t))

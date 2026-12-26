@@ -302,7 +302,8 @@ Windows URIs like \"file:///c:/\" are not supported."
 
 (defun vowls--contact-plist (contact)
   "Return the plist after the command of CONTACT."
-  (cl-loop for tail on contact unless (stringp (car tail)) return tail))
+  (if (integerp (cadr contact)) (cddr contact)
+    (cl-loop for tail on contact unless (stringp (car tail)) return tail)))
 
 (defvar vowls-semantic-token-faces nil
   "Alist of (TYPE . FACE) of the semantic token types vowls asks for.")
@@ -368,6 +369,10 @@ Windows URIs like \"file:///c:/\" are not supported."
                           :tokenTypes (vconcat (mapcar #'car vowls-semantic-token-faces))
                           :tokenModifiers (vconcat (mapcar #'car vowls-semantic-token-modifier-faces))
                           :formats ["relative"])
+    :callHierarchy '(:dynamicRegistration :json-false)
+    :typeHierarchy '(:dynamicRegistration :json-false)
+    :codeLens '(:dynamicRegistration :json-false)
+    :documentLink '(:dynamicRegistration :json-false :tooltipSupport t)
     :inlayHint '(:dynamicRegistration :json-false)
     :diagnostic '(:dynamicRegistration :json-false)
     :publishDiagnostics '(:relatedInformation :json-false :versionSupport t
@@ -743,37 +748,60 @@ Its log buffers stay only when it was not asked to exit."
                        feat contact)
                :warning))))))))
 
-(defun vowls--tcp-contact-p (contact)
-  "Return non-nil if CONTACT asks for a TCP connection, as Eglot allows.
-Such a contact is (HOST PORT ...) or has `:autoport' in its arguments."
-  (or (integerp (cadr contact)) (memq :autoport contact)))
+(defun vowls--initialize-tcp (server)
+  "Initialize SERVER when its socket opens, preserving JSON-RPC cleanup."
+  (let* ((process (vowls--server-process server))
+         (sentinel (process-sentinel process))
+         (timer (when vowls-initialize-timeout
+                  (run-at-time vowls-initialize-timeout nil
+                               #'vowls--initialize-failed server "connection timeout"))))
+    (cl-labels ((connected (proc event)
+                  (unless (eq (process-status proc) 'connect)
+                    (when timer (cancel-timer timer))
+                    (set-process-sentinel proc sentinel)
+                    (if (eq (process-status proc) 'open)
+                        (when (eq (vowls-server-status server) 'starting)
+                          (vowls--initialize server))
+                      (funcall sentinel proc event)))))
+      (set-process-sentinel process #'connected)
+      ;; A local connection can already be open.
+      (connected process "connection failed"))))
 
 (defun vowls-server-start (project contact &optional language-id)
   "Return the server for PROJECT and CONTACT, starting it if needed.
-CONTACT is a list of the program and its arguments, followed by an
+CONTACT lists a program and arguments or a TCP host and port, then an
 optional plist as in `vowls-server-programs'.  Its `:clientCapabilities'
 plist overrides individual fields of the default client capabilities.
 LANGUAGE-ID is the LSP language of the documents."
   (let* ((key (vowls--server-key project contact))
          (server (gethash key vowls--server-table)))
-    (when (vowls--tcp-contact-p contact)
-      (user-error "[vowls] TCP contacts are not supported yet: %S" contact))
+    (when (memq :autoport contact)
+      (user-error "[vowls] Unsupported :autoport contact: %S" contact))
     (if (vowls-server-live-p server)
         server
-      (let* ((command (vowls--command contact))
+      (let* ((port (and (integerp (cadr contact)) (cadr contact)))
+             (command (vowls--command contact))
              (plist (vowls--contact-plist contact))
              (name (format "vowls: %s %s #%d" (file-name-nondirectory (car command))
                            (file-name-nondirectory
                             (directory-file-name (vowls--project-root project)))
                            (cl-incf vowls--server-counter)))
              (default-directory (vowls--project-root project)))
-        (unless (executable-find (car command) t)
+        (when (and port (not (and (<= 1 port 65535) (stringp (car contact))
+                                  (not (string-empty-p (car contact))))))
+          (user-error "[vowls] Invalid TCP contact: %S" contact))
+        (unless (or port (executable-find (car command) t))
           (user-error "[vowls] Program not found: %s" (car command)))
         (vowls--validate-contact-plist contact plist)
         (setq server
               (vowls-server
                :name name
-               :process (lambda () (vowls--start-process name command))
+               :process (lambda ()
+                          (if port
+                              (make-network-process
+                               :name name :host (car contact) :service port
+                               :nowait t :noquery t :coding 'binary)
+                            (vowls--start-process name command)))
                :events-buffer-config (list :size vowls-events-buffer-size :format 'full)
                :request-dispatcher #'vowls--handle-request
                :notification-dispatcher #'vowls--handle-notification
@@ -788,7 +816,7 @@ LANGUAGE-ID is the LSP language of the documents."
         (puthash key server vowls--server-table)
         (when-let* ((remote (vowls-server-remote server)))
           (vowls--ensure-remote-reader remote))
-        (vowls--initialize server)
+        (if port (vowls--initialize-tcp server) (vowls--initialize server))
         server))))
 
 (defun vowls-server-shutdown (server)
@@ -798,9 +826,15 @@ LANGUAGE-ID is the LSP language of the documents."
           (vowls-server--shutdown-timer server)
           (run-at-time 3 nil #'delete-process (vowls--server-process server)))
     (vowls--drain-server-queue server)
-    (let ((exit (lambda (_) (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit)))))
-      (jsonrpc-async-request server :shutdown :jsonrpc-omit
-                             :success-fn exit :error-fn exit :timeout nil))))
+    (let* ((process (vowls--server-process server))
+           (exit (lambda (_)
+                   (ignore-errors (jsonrpc-notify server :exit :jsonrpc-omit))
+                   (when (eq (process-type process) 'network)
+                     (delete-process process)))))
+      (if (eq (process-status process) 'connect)
+          (delete-process process)
+        (jsonrpc-async-request server :shutdown :jsonrpc-omit
+                               :success-fn exit :error-fn exit :timeout nil)))))
 
 (defun vowls-servers ()
   "Return the list of running servers."

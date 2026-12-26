@@ -61,14 +61,14 @@
 Each element is (MODES . CONTACTS).  MODES is a major mode, a list of
 them, or (MODE :language-id ID).  CONTACTS is one contact, a list of
 contacts, or a function returning either.  A contact is a list of the
-program and its arguments, optionally followed by a plist with
+program and its arguments or a TCP host and integer port, optionally
+followed by a plist with
 `:initializationOptions', `:clientCapabilities' (a plist merged
 recursively into the default client capabilities, with contact values
 taking precedence), `:vowls-features' (the features to ask the
 server for) and `:vowls-priority' (larger is asked first for features
 one server answers).  Major modes missing here use
-`eglot-server-programs'.  Contacts that ask for a TCP connection,
-like (\"localhost\" 8080) or one with `:autoport', are skipped."
+`eglot-server-programs'.  Contacts with `:autoport' are skipped."
   :type '(alist :key-type sexp :value-type sexp)
   :group 'vowls
   :package-version '(vowls . "0.2.0"))
