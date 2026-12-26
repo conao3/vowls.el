@@ -204,6 +204,7 @@ files in FILE-CACHE when non-nil.  Locations Emacs cannot open are left out."
   (let ((files nil)
         (cache (or file-cache vowls--local-file-cache))
         (seen (make-hash-table :test #'equal))
+        (visited (make-hash-table :test #'equal))
         (local-bufs (make-hash-table :test #'equal)))
     (unwind-protect
         (dolist (result results)
@@ -217,7 +218,10 @@ files in FILE-CACHE when non-nil.  Locations Emacs cannot open are left out."
                      (key
                       (when file
                         (if-let* ((buffer
-                                   (or (vowls--file-buffer file)
+                                   (or (let ((buffer (gethash file visited 'unknown)))
+                                         (if (eq buffer 'unknown)
+                                             (puthash file (vowls--file-buffer file) visited)
+                                           buffer))
                                        (gethash file local-bufs)
                                        (when-let* (((not (vowls--file-remote file)))
                                                    (text (vowls--file-text file cache))

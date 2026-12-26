@@ -357,6 +357,9 @@ of the first token of each line, :result-id.")
 
 (defvar-local vowls--display-timer nil)
 
+(defvar-local vowls--display-retries 0
+  "Number of times dropped requests were sent again since the last change.")
+
 (defun vowls--semantic-index (data)
   "Return (LINES . TOKEN-LINES) for the semantic token DATA.
 TOKEN-LINES holds the zero-based line of each token, and LINES the
@@ -523,10 +526,7 @@ Painting starts at the first token of the line of BEG."
            (cond
             ((and (eq (car-safe reason) 'vowls-server-error)
                   (vowls-cancelled-p reason))
-             (when (buffer-live-p buffer)
-               (with-current-buffer buffer
-                 (when (bound-and-true-p vowls-mode)
-                   (vowls--schedule-display)))))
+             (vowls--display-retry buffer))
             ((and delta
                   (not (vowls-cancelled-p reason))
                   (not (eq (car-safe reason) 'vowls-server-exited)))
@@ -551,12 +551,10 @@ Painting starts at the first token of the line of BEG."
 (defun vowls--display-dropped (buffer)
   "Return a handler of the rejection of a token or hint request in BUFFER.
 A request the server dropped, because the document or the index
-changed, is sent again once Emacs is idle."
+changed, is sent again after a delay."
   (lambda (reason)
     (if (and (eq (car-safe reason) 'vowls-server-error) (vowls-cancelled-p reason))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer
-            (when (bound-and-true-p vowls-mode) (vowls--schedule-display))))
+        (vowls--display-retry buffer)
       (vow-rejected reason))))
 
 ;;; Inlay hints
@@ -668,20 +666,38 @@ changed, is sent again once Emacs is idle."
 
 ;;; Scheduling
 
+(defconst vowls--display-max-retries 3
+  "Maximum number of times requests the server dropped are sent again.")
+
+(defun vowls--display-request (buffer)
+  "Ask for the tokens and hints of BUFFER now."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq vowls--display-timer nil)
+      (vowls--semantic-request)
+      (when-let* ((window (get-buffer-window buffer 'visible)))
+        (vowls--inlay-request window)))))
+
 (defun vowls--schedule-display ()
   "Ask for tokens and hints once Emacs is idle."
   (when vowls--display-timer (cancel-timer vowls--display-timer))
-  (let ((buffer (current-buffer)))
-    (setq vowls--display-timer
-          (run-with-idle-timer
-           vowls-display-idle-time nil
-           (lambda ()
-             (when (buffer-live-p buffer)
-               (with-current-buffer buffer
-                 (setq vowls--display-timer nil)
-                 (vowls--semantic-request)
-                 (when-let* ((window (get-buffer-window buffer 'visible)))
-                   (vowls--inlay-request window)))))))))
+  (setq vowls--display-retries 0
+        vowls--display-timer (run-with-idle-timer vowls-display-idle-time nil
+                                                  #'vowls--display-request (current-buffer))))
+
+(defun vowls--display-retry (buffer)
+  "Ask for the tokens and hints of BUFFER again after a growing delay.
+An idle timer would run at once while Emacs is idle.  Give up after
+`vowls--display-max-retries' times, until `vowls--schedule-display'
+is called again."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and (bound-and-true-p vowls-mode)
+                 (not vowls--display-timer)
+                 (< vowls--display-retries vowls--display-max-retries))
+        (setq vowls--display-timer (run-at-time (* 0.5 (ash 1 vowls--display-retries)) nil
+                                                #'vowls--display-request buffer)
+              vowls--display-retries (1+ vowls--display-retries))))))
 
 (defun vowls--remove-server-display (server)
   "Remove highlights, hints and tokens from SERVER in the current buffer."
@@ -861,15 +877,24 @@ When none were fetched yet, wait for them while no input arrives."
 
 (defun vowls--watch-git-directories (server directory)
   "Return a vow for directories under DIRECTORY on SERVER known to Git."
-  (let ((args '("ls-files" "--cached" "--others" "--exclude-standard")))
+  ;; Without -z, Git quotes names with special or non-ASCII characters.
+  (let ((args '("ls-files" "-z" "--cached" "--others" "--exclude-standard")))
     (vow-then
      (if (vowls-server-remote server)
-         (vowls--remote-run directory (string-join (cons "git" args) " ") "" t)
-       (apply #'vow-process "git" "-C" directory args))
+         ;; The remote shell may print messages before the first NUL.
+         (vow-then
+          (vowls--remote-run directory
+                             (format "printf '\\000'; git %s 2>/dev/null" (string-join args " "))
+                             "" t)
+          (lambda (output) (substring output (1+ (or (string-search "\0" output) -1)))))
+       (vow-process-run (append (list "git" "-C" directory) args)
+                        :coding 'no-conversion
+                        :decode (or file-name-coding-system default-file-name-coding-system
+                                    'utf-8-unix)))
      (lambda (output)
        (cons directory
              (mapcar (lambda (file) (file-name-directory (expand-file-name file directory)))
-                     (split-string output "\n" t))))
+                     (split-string output "\0" t))))
      (lambda (_) (list directory)))))
 
 (defun vowls--register-watches (server id watchers)

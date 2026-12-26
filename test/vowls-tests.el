@@ -801,8 +801,42 @@ Return the number of hints painted after the request is sent again."
        (lambda () (seq-find (lambda (o) (overlay-get o 'vowls-inlay-hint)) (overlays-in 1 (point-max)))) 3)
       (length (seq-filter (lambda (o) (overlay-get o 'vowls-inlay-hint)) (overlays-in 1 (point-max)))))))
 
+(defun vowls-tests--dropped-display-limit ()
+  "Return the requests sent to a server that drops all token and hint requests.
+The value is a list of the number of token requests, the number of hint
+requests and the delays of the retries.  Then the buffer is scheduled
+again, and the last element is the number of retries left to use."
+  (let ((delays nil))
+    (vowls-tests--with-buffer
+        (list (vowls-tests--contact
+               :semantic_tokens [0 0 1 0 0]
+               :always_server_cancelled ["textDocument/semanticTokens/full"
+                                         "textDocument/inlayHint"]))
+        "ab\n"
+      (setq-local vowls-semantic-tokens t vowls-inlay-hints t)
+      (switch-to-buffer (current-buffer))
+      (when vowls--display-timer (cancel-timer vowls--display-timer))
+      (vowls--display-request (current-buffer))
+      (cl-letf* ((idle (lambda () (not (or vowls--semantic-pending vowls--inlay-tokens))))
+                 (run (symbol-function 'run-at-time))
+                 ((symbol-function 'run-at-time)
+                  (lambda (time repeat function &rest args)
+                    (when (eq function #'vowls--display-request) (push time delays))
+                    (apply run time repeat function args))))
+        (vowls-tests--wait-until idle)
+        (while (and vowls--display-timer (< (length delays) 9))
+          (timer-event-handler vowls--display-timer)
+          (vowls-tests--wait-until idle))
+        (let ((methods (plist-get (vowls-tests--log (car vowls--servers)) :methods)))
+          (vowls--schedule-display)
+          (list (cl-count "textDocument/semanticTokens/full" methods :test #'equal)
+                (cl-count "textDocument/inlayHint" methods :test #'equal)
+                (nreverse delays)
+                (- vowls--display-max-retries vowls--display-retries)))))))
+
 (cort-deftest vowls/hints
-  '((:eql (vowls-tests--dropped-hints) 1)))
+  '((:eql (vowls-tests--dropped-hints) 1)
+    (:equal (vowls-tests--dropped-display-limit) '(4 4 (0.5 1.0 2.0) 3))))
 
 (defun vowls-tests--release (server method)
   "Release the requests for METHOD held by the fake SERVER."
@@ -1517,12 +1551,80 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
           (advice-remove 'tramp-send-command counter))))
     (or commands count)))
 
+(defun vowls-tests--fast-watch-script ()
+  "Return `vowls--watch-script' with a short poll interval."
+  (cl-assert (string-search "sleep 2 " vowls--watch-script))
+  (string-replace "sleep 2 " "sleep 0.2 " vowls--watch-script))
+
+(defun vowls-tests--remote-marker-lines ()
+  "Return the lines of two requests sent at once, one for control characters."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\n"
+    (let ((odd (expand-file-name "odd.txt" default-directory))
+          (plain (expand-file-name "plain.txt" default-directory)))
+      (with-temp-file odd (insert "x\2\ny\n\2\n\1\nz\n"))
+      (with-temp-file plain (insert "a\nb\n"))
+      (let ((first (vowls--remote-lines (list (list odd 0 1 2 3 4))))
+            (second (vowls--remote-lines (list (list plain 1)))))
+        (list (cdar (vowls-tests--wait first)) (cdar (vowls-tests--wait second)))))))
+
+(defun vowls-tests--git-directories ()
+  "Return the directories Git reports whose names it quotes without -z."
+  (vowls-tests--with-buffer (list (vowls-tests--contact)) "x\n"
+    (let ((names '("ascii" "日本" "q\"x"))
+          (default-directory (file-name-as-directory dir)))
+      (cl-assert (zerop (call-process "git" nil nil nil "init" "-q" (file-local-name dir))))
+      (dolist (name names)
+        (make-directory name)
+        (write-region "a" nil (expand-file-name "a.txt" name) nil 'silent))
+      (let ((found (vowls-tests--wait
+                    (vowls--watch-git-directories (car vowls--servers) default-directory))))
+        (mapcar (lambda (name)
+                  (and (member (file-name-as-directory (expand-file-name name)) found) t))
+                names)))))
+
+(defun vowls-tests--watch-missing-directories (names)
+  "Return the directories inotifywait gets for NAMES, of which only \"here\" exists."
+  (let* ((dir (make-temp-file "vowls-test" t))
+         (stub (expand-file-name "inotifywait" dir))
+         (output ""))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "here" dir))
+          (with-temp-file stub
+            (insert "#!/bin/sh\nfor d; do case $d in /*) echo \"${d##*/}\";; esac; done\necho end\n"))
+          (set-file-modes stub #o755)
+          (let* ((process-environment
+                  (cons (format "PATH=%s:%s" dir (getenv "PATH")) process-environment))
+                 (process (make-process :name "vowls-watch-missing" :noquery t
+                                        :connection-type 'pipe
+                                        :command (list "/bin/sh" "-c" vowls--watch-script)
+                                        :filter (lambda (_ string)
+                                                  (setq output (concat output string))))))
+            (process-send-string
+             process (concat (mapconcat (lambda (name) (expand-file-name name dir)) names "\n")
+                             "\n\n"))
+            (when (member "here" names)
+              (vowls-tests--wait-until (lambda () (string-search "end\n" output))))
+            (process-send-eof process)
+            (vowls-tests--wait-until (lambda () (not (process-live-p process))))
+            output))
+      (delete-directory dir t))))
+
 (cort-deftest vowls/remote-io
   '((:equal (vowls-tests--remotely (vowls-tests--remote-long)) (vowls-tests--both t))
     (:equal (vowls-tests--remotely (vowls-tests--remote-unvisited))
             (vowls-tests--both '(("last あ" 5 t) ("あ fred" 2 t) ("7" 4 t))))
-    (:equal (vowls-tests--remotely (vowls-tests--remote-watch)) (vowls-tests--both '(3 t)))
-    (:equal (vowls-tests--remotely (vowls-tests--remote-commands)) (vowls-tests--both 0))))
+    (:equal (let ((vowls--watch-script (vowls-tests--fast-watch-script)))
+              (vowls-tests--remotely (vowls-tests--remote-watch)))
+            (vowls-tests--both '(3 t)))
+    (:equal (vowls-tests--remotely (vowls-tests--remote-commands)) (vowls-tests--both 0))
+    (:equal (vowls-tests--remotely (vowls-tests--remote-marker-lines))
+            (vowls-tests--both '(((0 . "x\2") (1 . "y") (2 . "\2") (3 . "\1") (4 . "z"))
+                                 ((1 . "b")))))
+    (:equal (vowls-tests--git-directories) '(t t t))
+    (:equal (vowls-tests--remotely (vowls-tests--git-directories)) (vowls-tests--both '(t t t)))
+    (:equal (vowls-tests--watch-missing-directories '("gone" "here" "lost")) "here\nend\n")
+    (:equal (vowls-tests--watch-missing-directories '("gone")) "")))
 
 (defun vowls-tests--vow-token ()
   "Return whether a vow token cancels a vowls request and vice versa."
@@ -1976,6 +2078,38 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
                 ((symbol-function 'completion--message) #'ignore))
         (completion-at-point)))
     (buffer-string)))
+
+(defun vowls-tests--session-order (groups input)
+  "Return the candidates for INPUT of servers that answered with GROUPS in order."
+  (mapcar #'substring-no-properties
+          (vowls--session-candidates
+           (vowls--session-create
+            :answers (reverse
+                      (seq-map-indexed
+                       (lambda (group server)
+                         (cons server
+                               (vowls--answer-create
+                                :candidates (mapcar (lambda (s)
+                                                      (propertize s 'vowls-filter s 'vowls-sort "x"))
+                                                    group))))
+                       groups)))
+           input)))
+
+(defun vowls-tests--long-candidates-time ()
+  "Return whether long candidates without a match are filtered quickly."
+  (let ((candidates (make-list 20 (make-string 40 ?a)))
+        (start (float-time)))
+    (list (vowls-tests--session-order (list candidates) "aaaab")
+          (< (- (float-time) start) 0.2))))
+
+(cort-deftest vowls/session-candidates
+  '((:equal (vowls-tests--session-order '(("fb" "fa" "fc") ("fz" "fy")) "f")
+            '("fb" "fa" "fc" "fz" "fy"))
+    (:equal (vowls-tests--session-order '(("fb" "fa") ("fz" "fy")) "") '("fb" "fa" "fz" "fy"))
+    (:equal (vowls-tests--session-order
+             (list (list (concat (make-string 40 ?a) "_x_y") (make-string 40 ?a) "a_xy")) "axy")
+            (list "a_xy" (concat (make-string 40 ?a) "_x_y")))
+    (:equal (vowls-tests--long-candidates-time) '(nil t))))
 
 (cort-deftest vowls/default-completion
   '((:equal (vowls-tests--default-completion) "fb")
@@ -3455,6 +3589,34 @@ When MULTILINE is non-nil, the completion adds a line above the resolve edit."
             parts))
     (apply #'concat parts)))
 
+(defun vowls-tests--pbt-move-to-column (seed trials)
+  "Compare `vowls--move-to-column' with counting for TRIALS lines from SEED."
+  (let ((state (list seed)))
+    (with-temp-buffer
+      (dotimes (trial trials)
+        (erase-buffer)
+        (insert (string-replace "\n" "" (vowls-tests--prng-string state 6))
+                (make-string (vowls-tests--prng-int state 8) ?x)
+                (string-replace "\n" "" (vowls-tests--prng-string state 6))
+                "\nnext")
+        (goto-char (point-min))
+        (goto-char (+ (point) (vowls-tests--prng-int state (line-end-position))))
+        (let* ((start (point))
+               (column (- (vowls-tests--prng-int state 24) 1))
+               (left column))
+          (while (and (> left 0) (not (eolp)))
+            (setq left (- left (if (> (char-after) #xFFFF) 2 1)))
+            (forward-char))
+          (let ((want (point)))
+            (goto-char start)
+            (vowls--move-to-column column 'utf-16)
+            (unless (= (point) want)
+              (error "Column mismatch (seed=%d trial=%d)" seed trial))))))
+    t))
+
+(cort-deftest vowls/move-to-column
+  '((:eq (vowls-tests--pbt-move-to-column 7 500) t)))
+
 (defun vowls-tests--pbt-shrink-text (text pred)
   "Shrink TEXT to a minimal counterexample still failing PRED."
   (let ((cur text)
@@ -3758,7 +3920,7 @@ Also return whether the status buffer lists the logs of the crash."
 (defun vowls-tests--exit-stderr ()
   "Return whether the last standard error of a server that failed is kept."
   (let ((vowls-tests--wait-for-open nil)
-        (contact (list "/bin/sh" "-c" "echo last words >&2; exit 3")))
+        (contact (list "/bin/sh" "-c" "read -r line; echo last words >&2; exit 3")))
     (vowls-tests--with-buffer (list contact) "a\n"
       (let ((server (car vowls--servers)))
         (vowls-tests--wait-until (lambda () (eq (vowls-server-status server) 'exited)) 5)

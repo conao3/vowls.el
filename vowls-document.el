@@ -183,10 +183,14 @@ A change before MARKER or an unhooked tick advance invalidates the cache.")
       ('utf-32 (goto-char (min eol (+ (point) column))))
       ('utf-8 (goto-char (min eol (or (byte-to-position (+ (position-bytes (point)) column))
                                       eol))))
-      (_ (let ((left column))
-           (while (and (> left 0) (< (point) eol))
-             (setq left (- left (if (> (char-after) #xFFFF) 2 1)))
-             (forward-char)))))))
+      (_ (let ((target (min eol (+ (point) (max 0 column)))))
+           ;; In ASCII text a code unit is a character.
+           (if (= (- (position-bytes target) (position-bytes (point))) (- target (point)))
+               (goto-char target)
+             (let ((left column))
+               (while (and (> left 0) (< (point) eol))
+                 (setq left (- left (if (> (char-after) #xFFFF) 2 1)))
+                 (forward-char)))))))))
 
 (defun vowls-lsp-to-pos (position &optional server)
   "Return the buffer position of the LSP POSITION plist for SERVER."

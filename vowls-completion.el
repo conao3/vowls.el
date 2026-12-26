@@ -92,7 +92,6 @@ It is called with no arguments and redraws the completion UI."
   (generation 0 :documentation "Incremented when the answers change.")
   (filtered nil :documentation "(GENERATION INPUT . CANDIDATES) of the last filtering.")
   (resolved (make-hash-table :test #'eq) :documentation "Map items to their resolved items.")
-  (version 0 :documentation "Document version when the session started.")
   (timer nil :documentation "Timer that asks again for incomplete answers.")
   (prefetch-timers nil :documentation "Alist of (SERVER . TIMER) resolving the first candidates.")
   (prefetch-tokens nil :documentation "Alist of (ITEM . TOKEN) for in-flight prefetch resolves.")
@@ -142,6 +141,10 @@ The characters of INPUT must appear in STRING in order, ignoring case."
           (setq j (1+ j)))
         (when (= i ilen) (+ 500 (min 300 score))))))))
 
+(defconst vowls--fuzzy-regexp-max-length 32
+  "Length of the longest filter text `vowls--fuzzy-regexp' is matched with.
+The regexp backtracks too much on longer ones that do not match.")
+
 (defun vowls--session-candidates (session input)
   "Return the candidates of SESSION filtered and sorted for INPUT."
   (let ((cache (vowls--session-filtered session))
@@ -151,14 +154,18 @@ The characters of INPUT must appear in STRING in order, ignoring case."
       (let* ((regexp (and (> (length input) 0) (vowls--fuzzy-regexp input)))
              (case-fold-search t)
              (scored nil))
-        (dolist (entry (vowls--session-answers session))
+        ;; New servers are at the front of the answers.  Go through them from
+        ;; the oldest, so that equal candidates keep the order they came in.
+        (dolist (entry (reverse (vowls--session-answers session)))
           (dolist (c (vowls--answer-candidates (cdr entry)))
             (let ((filter (get-text-property 0 'vowls-filter c)))
-              (when (or (null regexp) (string-match-p regexp filter))
+              (when (or (null regexp)
+                        (> (length filter) vowls--fuzzy-regexp-max-length)
+                        (string-match-p regexp filter))
                 (when-let* ((score (vowls--fuzzy-score input filter)))
                   (push (cons score c) scored))))))
         (let ((sorted (mapcar #'cdr
-                              (sort scored
+                              (sort (nreverse scored)
                                     (lambda (a b)
                                       (or (> (car a) (car b))
                                           (and (= (car a) (car b))
@@ -445,8 +452,7 @@ TOKEN cancels the resolve request."
       (setq vowls--completion-session
             (vowls--session-create :buffer (current-buffer)
                                    :beg (copy-marker beg)
-                                   :start-input input
-                                   :version vowls--version)))))
+                                   :start-input input)))))
 
 (defun vowls--completion-abandon (session &optional keep-item)
   "Cancel the requests and timers of SESSION.

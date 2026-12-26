@@ -204,11 +204,13 @@ the standard input of SCRIPT ends after INPUT instead."
           reason))))))
 
 (defconst vowls--read-lines-script
-  "while IFS= read -r f; do if [ -z \"$f\" ]; then printf '\\002\\n'; continue; fi; \
+  "while IFS= read -r f; do \
+if [ -z \"$f\" ]; then IFS= read -r e; printf '\\002%s\\n' \"$e\"; continue; fi; \
 IFS= read -r s; printf '\\001\\n'; sed -n \"$s\" \"$f\" 2>/dev/null; echo; done"
   "Script printing lines of files over a persistent pipe.
-It reads pairs of file name and sed program, prints control-a before each
-file's output, and prints control-b when an empty line ends a batch.")
+It reads pairs of file name and sed program and prints control-a before
+each file's output.  An empty line ends a batch; the line after it is
+printed after control-b, so that no line of a file looks like the end.")
 
 (defvar vowls--remote-readers (make-hash-table :test #'equal)
   "Map remote prefixes to persistent line-reader state plists.")
@@ -249,18 +251,20 @@ file's output, and prints control-b when an empty line ends a batch.")
                                         (encode-coding-string chunk 'no-conversion)
                                       chunk)))
                        pos)
-                   (while (setq pos (string-match "\2\r?\n" buf))
+                   (while (setq pos (and (plist-get entry :queue)
+                                         (string-match
+                                          (format "\2%s\r?\n" (nth 3 (car (plist-get entry :queue))))
+                                          buf)))
                      (let ((end (match-end 0))
                            (raw (substring buf 0 pos))
                            (req (pop (plist-get entry :queue))))
                        (setq buf (substring buf end))
-                       (when req
-                         (condition-case err
-                             (funcall (nth 1 req)
-                                      (vowls--parse-remote-lines
-                                       (decode-coding-string raw 'utf-8-unix)
-                                       (nth 0 req)))
-                           (error (funcall (nth 2 req) err))))))
+                       (condition-case err
+                           (funcall (nth 1 req)
+                                    (vowls--parse-remote-lines
+                                     (decode-coding-string raw 'utf-8-unix)
+                                     (nth 0 req)))
+                         (error (funcall (nth 2 req) err)))))
                    (plist-put entry :output buf)))
                :sentinel
                (lambda (p _event)
@@ -292,6 +296,7 @@ vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
   (let* ((remote (file-remote-p (caar files)))
          (entry (vowls--ensure-remote-reader remote))
          (proc (plist-get entry :process))
+         (end (format "%015x" (random (ash 1 60))))
          (payload
           (concat
            (mapconcat (pcase-lambda (`(,file . ,lines))
@@ -299,11 +304,11 @@ vow is fulfilled with a list of (FILE . ((LINE . TEXT) ...))."
                                 (mapconcat (lambda (n) (format "%d{=;p;}" (1+ n)))
                                            (sort (delete-dups (copy-sequence lines)) #'<) ";")))
                       files "\n")
-           "\n\n")))
+           "\n\n" end "\n")))
     (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))
       (plist-put entry :queue
                  (nconc (plist-get entry :queue)
-                        (list (list files resolve reject))))
+                        (list (list files resolve reject end))))
       (vowls--process-send proc (encode-coding-string payload 'utf-8-unix))
       vow)))
 
@@ -317,7 +322,8 @@ cleanup() {
 on_sig() { cleanup; exit 0; }
 trap cleanup EXIT
 trap on_sig INT TERM HUP PIPE
-set --; while IFS= read -r d && [ -n \"$d\" ]; do set -- \"$@\" \"$d\"; done
+set --; while IFS= read -r d && [ -n \"$d\" ]; do [ -d \"$d\" ] && set -- \"$@\" \"$d\"; done
+if [ $# -eq 0 ]; then cat >/dev/null; exit 0; fi
 if command -v inotifywait >/dev/null 2>&1; then
 inotifywait -mq -e create,modify,moved_from,moved_to,delete --format '%e %w/%f' \"$@\" </dev/null & pid=$!
 else
@@ -332,7 +338,8 @@ END { for (p in old) print \"DELETE \" p }' \"$t/a\" \"$t/b\"; mv \"$t/b\" \"$t/
 fi
 cat >/dev/null; cleanup"
   "Script printing the changes of the files in the directories it reads.
-It ends when its input does.")
+It skips missing directories, because inotifywait would exit for one,
+and ends when its input does.")
 
 (defun vowls--remote-watch (directories function)
   "Watch DIRECTORIES of one remote host and return the process that does.
@@ -362,7 +369,9 @@ name of each change."
                                                 "//+" "/" (match-string 2 line)))))))))))))
     (vowls--process-send
      process (concat (mapconcat (lambda (d) (directory-file-name (file-local-name d)))
-                                directories "\n")
+                                ;; The script reads one name per line.
+                                (cl-remove-if (lambda (d) (string-search "\n" d)) directories)
+                                "\n")
                      "\n\n"))
     process))
 
