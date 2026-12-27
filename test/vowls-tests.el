@@ -319,8 +319,60 @@ one more character."
            (equal (mapcar #'substring-no-properties (all-completions "" (nth 2 capf)))
                   '("fred"))))))
 
+(defun vowls-tests--stale-completion-session ()
+  "Verify outdated `vowls--session' records recover cleanly across a reload."
+  (vowls-tests--with-buffer
+      (list (vowls-tests--contact
+             :completion (vector (vowls-tests--item "fred"))))
+      "fr"
+    (goto-char (point-max))
+    (let* ((server (car vowls--servers))
+           (m1 (copy-marker (point-min)))
+           (t1 (run-with-timer 60 nil #'ignore))
+           (t2 (run-with-timer 60 nil #'ignore))
+           (stale-ans (record 'vowls--answer "" t))
+           ;; Shorter struct from an older layout (slot 4 is an alist, not a string).
+           (stale-short (record 'vowls--session (current-buffer) m1 ""
+                                (list (cons server stale-ans))
+                                nil nil 1 (cons 1 "") nil 150 t1
+                                (list (cons server t2))))
+           ;; Same total length as current struct, but slot 1 is a buffer, not schema.
+           (stale-same-len (apply #'record 'vowls--session (current-buffer)
+                                  (make-list (- (length (car vowls--session-schema)) 2)
+                                             nil)))
+           (printed (list (cl-prin1-to-string stale-short)
+                          (cl-prin1-to-string stale-ans)
+                          (cl-prin1-to-string stale-same-len)))
+           (closures (list (vowls--session-live-p stale-short)
+                           (funcall (vowls--completion-table stale-short) "fr" nil t)
+                           (funcall (vowls--completion-doc-buffer stale-short) "fred")
+                           (funcall (vowls--completion-exit stale-short) "fred" 'finished))))
+      (setq vowls--completion-session stale-short)
+      (let* ((capf (vowls-completion-at-point))
+             (cleaned (and (not (memq t1 timer-list))
+                           (not (memq t2 timer-list))
+                           (null (marker-buffer m1))
+                           (vowls--session-valid-p vowls--completion-session))))
+        (vowls-tests--wait-until
+         (lambda () (= (length (vowls--session-answers vowls--completion-session)) 1)))
+        (let ((cands (mapcar #'substring-no-properties (all-completions "" (nth 2 capf)))))
+          (vowls--completion-clear)
+          (setq vowls--completion-session stale-same-len)
+          (vowls--detach-server server t)
+          (list printed
+                closures
+                cleaned
+                cands
+                vowls--completion-session))))))
+
 (cort-deftest vowls/completion
   '((:eq (vowls-tests--complete-fast) t)
+    (:equal (vowls-tests--stale-completion-session)
+            '(("#<stale vowls--session>" "#<stale vowls--answer>" "#<stale vowls--session>")
+              (nil nil nil nil)
+              t
+              ("fred")
+              nil))
     ;; Two servers: candidates of both, sorted by score then sortText.
     (:equal (nth 0 (vowls-tests--complete
                     (list (list :completion (vector (vowls-tests--item "frame" "2")

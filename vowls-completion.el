@@ -79,9 +79,13 @@ It is called with no arguments and redraws the completion UI."
 (defvar-local vowls--completion-session nil
   "The completion session of the current buffer.")
 
+(defvar vowls--session-schema nil
+  "Slot layout signature of `vowls--session' and `vowls--answer'.")
+
 (cl-defstruct (vowls--session (:constructor vowls--session-create)
                               (:copier nil))
   "Candidates of one completion field."
+  (schema vowls--session-schema :read-only t)
   buffer
   (beg nil :documentation "Marker at the start of the field.")
   (end nil :documentation "Marker at the end of the field, when after point.")
@@ -101,6 +105,60 @@ It is called with no arguments and redraws the completion UI."
                              (:copier nil))
   "The answer of one server."
   input incomplete candidates version line line-start line-text)
+
+(setq vowls--session-schema
+      (cons (mapcar #'car (cl-struct-slot-info 'vowls--session))
+            (mapcar #'car (cl-struct-slot-info 'vowls--answer))))
+
+(defun vowls--session-valid-p (session)
+  "Return non-nil when the struct layout of SESSION is current."
+  (and (recordp session)
+       (= (length session) (length (car vowls--session-schema)))
+       (eq (aref session 0) 'vowls--session)
+       (equal (aref session 1) vowls--session-schema)))
+
+(defun vowls--answer-valid-p (answer)
+  "Return non-nil when the struct layout of ANSWER is current."
+  (and (recordp answer)
+       (= (length answer) (length (cdr vowls--session-schema)))
+       (eq (aref answer 0) 'vowls--answer)))
+
+(cl-defmethod cl-print-object :around ((session vowls--session) stream)
+  "Print an outdated SESSION without reading missing struct slots."
+  (if (vowls--session-valid-p session)
+      (cl-call-next-method)
+    (princ "#<stale vowls--session>" stream)))
+
+(cl-defmethod cl-print-object :around ((answer vowls--answer) stream)
+  "Print an outdated ANSWER without reading missing struct slots."
+  (if (vowls--answer-valid-p answer)
+      (cl-call-next-method)
+    (princ "#<stale vowls--answer>" stream)))
+
+(defun vowls--session-reset-stale (session)
+  "Cancel any timer and unset any marker in an outdated SESSION."
+  (when (recordp session)
+    (dotimes (i (1- (length session)))
+      (let ((val (aref session (1+ i))))
+        (cond
+         ((timerp val) (cancel-timer val))
+         ((markerp val) (set-marker val nil))
+         ((consp val)
+          (while (consp val)
+            (let ((entry (car val)))
+              (when (and (consp entry) (timerp (cdr entry)))
+                (cancel-timer (cdr entry))))
+            (setq val (cdr val)))))))))
+
+(defun vowls--current-session ()
+  "Return `vowls--completion-session' if the layout is current, or nil.
+Clear and release a session left over from an older struct layout."
+  (when-let* ((session vowls--completion-session))
+    (if (vowls--session-valid-p session)
+        session
+      (setq vowls--completion-session nil)
+      (vowls--session-reset-stale session)
+      nil)))
 
 (defconst vowls--completion-kinds
   [nil text method function constructor field variable class interface module
@@ -260,7 +318,8 @@ STRING and POINT give the input, used to highlight the candidates."
 
 (defun vowls--session-live-p (session)
   "Return non-nil if SESSION is the current session of its buffer."
-  (and (buffer-live-p (vowls--session-buffer session))
+  (and (vowls--session-valid-p session)
+       (buffer-live-p (vowls--session-buffer session))
        (eq session (buffer-local-value 'vowls--completion-session
                                        (vowls--session-buffer session)))))
 
@@ -371,13 +430,14 @@ seconds without typing, or at once when NOW is non-nil."
           (run-with-timer
            (or delay vowls-completion-requery-delay) nil
            (lambda ()
-             (setf (vowls--session-timer session) nil)
-             (when (vowls--session-live-p session)
-               (with-current-buffer buffer
-                 (vowls--completion-update session t)
-                 (unless (vowls--session-inflight session)
-                   (when-let* ((resolve (vowls--session-first-answer session)))
-                     (funcall resolve nil))))))))))
+             (when (vowls--session-valid-p session)
+               (setf (vowls--session-timer session) nil)
+               (when (vowls--session-live-p session)
+                 (with-current-buffer buffer
+                   (vowls--completion-update session t)
+                   (unless (vowls--session-inflight session)
+                     (when-let* ((resolve (vowls--session-first-answer session)))
+                       (funcall resolve nil)))))))))))
 
 (defun vowls--completion-prefetch-later (session server)
   "Resolve the first candidates of SESSION from SERVER once typing pauses."
@@ -388,10 +448,11 @@ seconds without typing, or at once when NOW is non-nil."
           (run-with-timer
            vowls-completion-requery-delay nil
            (lambda ()
-             (setf (alist-get server (vowls--session-prefetch-timers session) nil 'remove) nil)
-             (when (and (vowls--session-live-p session) (buffer-live-p buffer))
-               (with-current-buffer buffer
-                 (vowls--completion-prefetch session server))))))))
+             (when (vowls--session-valid-p session)
+               (setf (alist-get server (vowls--session-prefetch-timers session) nil 'remove) nil)
+               (when (and (vowls--session-live-p session) (buffer-live-p buffer))
+                 (with-current-buffer buffer
+                   (vowls--completion-prefetch session server)))))))))
 
 (defun vowls--completion-prefetch-candidate (session candidate)
   "Prefetch resolution of CANDIDATE within SESSION with an abandon-linked token."
@@ -442,13 +503,15 @@ TOKEN cancels the resolve request."
 
 (defun vowls--completion-session-at (beg)
   "Return the session for the field starting at BEG, starting a new one if needed."
-  (let ((session vowls--completion-session)
+  (let ((session (vowls--current-session))
         (input (buffer-substring-no-properties beg (point))))
     (if (and session
              (= (vowls--session-beg session) beg)
              (string-prefix-p (vowls--session-start-input session) input))
         session
-      (when session (vowls--completion-abandon session))
+      (when session
+        (setq vowls--completion-session nil)
+        (vowls--completion-abandon session))
       (setq vowls--completion-session
             (vowls--session-create :buffer (current-buffer)
                                    :beg (copy-marker beg)
@@ -457,28 +520,38 @@ TOKEN cancels the resolve request."
 (defun vowls--completion-abandon (session &optional keep-item)
   "Cancel the requests and timers of SESSION.
 When KEEP-ITEM is non-nil, keep its in-flight prefetch resolve."
-  (when-let* ((timer (vowls--session-timer session)))
-    (cancel-timer timer)
-    (setf (vowls--session-timer session) nil))
-  (dolist (entry (vowls--session-prefetch-timers session))
-    (cancel-timer (cdr entry)))
-  (setf (vowls--session-prefetch-timers session) nil)
-  (dolist (entry (vowls--session-prefetch-tokens session))
-    (unless (eq (car entry) keep-item)
-      (vowls-token-cancel (cdr entry))))
-  (setf (vowls--session-prefetch-tokens session) nil)
-  (dolist (entry (vowls--session-inflight session))
-    (vowls-token-cancel (cdr entry)))
-  (setf (vowls--session-inflight session) nil)
-  (let ((buffer (vowls--session-buffer session)))
-    (dolist (entry (vowls--session-answers session))
-      (vowls-release-snapshot (vowls--answer-version (cdr entry)) buffer)))
-  (when-let* ((resolve (vowls--session-first-answer session)))
-    (funcall resolve nil))
-  (when-let* ((end (vowls--session-end session)))
-    (set-marker end nil)
-    (setf (vowls--session-end session) nil))
-  (set-marker (vowls--session-beg session) nil))
+  (if (not (vowls--session-valid-p session))
+      (vowls--session-reset-stale session)
+    (when-let* ((timer (vowls--session-timer session)))
+      (cancel-timer timer)
+      (setf (vowls--session-timer session) nil))
+    (dolist (entry (vowls--session-prefetch-timers session))
+      (cancel-timer (cdr entry)))
+    (setf (vowls--session-prefetch-timers session) nil)
+    (dolist (entry (vowls--session-prefetch-tokens session))
+      (unless (eq (car entry) keep-item)
+        (vowls-token-cancel (cdr entry))))
+    (setf (vowls--session-prefetch-tokens session) nil)
+    (dolist (entry (vowls--session-inflight session))
+      (vowls-token-cancel (cdr entry)))
+    (setf (vowls--session-inflight session) nil)
+    (let ((buffer (vowls--session-buffer session)))
+      (dolist (entry (vowls--session-answers session))
+        (when (vowls--answer-valid-p (cdr entry))
+          (vowls-release-snapshot (vowls--answer-version (cdr entry)) buffer))))
+    (when-let* ((resolve (vowls--session-first-answer session)))
+      (funcall resolve nil))
+    (when-let* ((end (vowls--session-end session)))
+      (set-marker end nil)
+      (setf (vowls--session-end session) nil))
+    (when-let* ((beg (vowls--session-beg session)))
+      (set-marker beg nil))))
+
+(defun vowls--completion-clear ()
+  "Clear and abandon `vowls--completion-session' in the current buffer."
+  (when-let* ((session vowls--completion-session))
+    (setq vowls--completion-session nil)
+    (vowls--completion-abandon session)))
 
 
 ;;; Capf
@@ -493,9 +566,10 @@ When KEEP-ITEM is non-nil, keep its in-flight prefetch resolve."
                  (cycle-sort-function . identity)))
      ((eq (car-safe action) 'boundaries) nil)
      (t
-      (let ((candidates (vowls--session-candidates
-                         session (or (vowls--session-input session) string))))
-        (complete-with-action action candidates string pred))))))
+      (when (vowls--session-valid-p session)
+        (let ((candidates (vowls--session-candidates
+                           session (or (vowls--session-input session) string))))
+          (complete-with-action action candidates string pred)))))))
 
 (defun vowls--completion-annotation (candidate)
   "Return the annotation of CANDIDATE."
@@ -518,20 +592,21 @@ When KEEP-ITEM is non-nil, keep its in-flight prefetch resolve."
 (defun vowls--completion-doc-buffer (session)
   "Return a function that shows the documentation of a candidate of SESSION."
   (lambda (candidate)
-    (let* ((item (get-text-property 0 'vowls-item candidate))
-           (probe (gethash item (vowls--session-resolved session)))
-           (resolved (if (and probe (not (vow-p probe))) probe item))
-           (doc (vowls--documentation-string (plist-get resolved :documentation)))
-           (detail (plist-get resolved :detail)))
-      (unless probe
-        (vowls--completion-prefetch-candidate session candidate))
-      (when (or doc detail)
-        (with-current-buffer (get-buffer-create " *vowls doc*")
-          (let ((inhibit-read-only t))
-            (erase-buffer)
-            (when detail (insert detail "\n\n"))
-            (when doc (insert doc)))
-          (current-buffer))))))
+    (when (vowls--session-valid-p session)
+      (let* ((item (get-text-property 0 'vowls-item candidate))
+             (probe (gethash item (vowls--session-resolved session)))
+             (resolved (if (and probe (not (vow-p probe))) probe item))
+             (doc (vowls--documentation-string (plist-get resolved :documentation)))
+             (detail (plist-get resolved :detail)))
+        (unless probe
+          (vowls--completion-prefetch-candidate session candidate))
+        (when (or doc detail)
+          (with-current-buffer (get-buffer-create " *vowls doc*")
+            (let ((inhibit-read-only t))
+              (erase-buffer)
+              (when detail (insert detail "\n\n"))
+              (when doc (insert doc)))
+            (current-buffer)))))))
 
 (defun vowls--snippet-to-text (snippet)
   "Return SNIPPET with its placeholders replaced by their default text."
@@ -599,7 +674,8 @@ FIELD-END defaults to point.  ANSWER records the original request line."
 (defun vowls--completion-exit (session &optional field-end)
   "Return the exit function of SESSION, whose field ends at FIELD-END."
   (lambda (candidate status)
-    (when (memq status '(finished exact sole))
+    (when (and (memq status '(finished exact sole))
+               (vowls--session-valid-p session))
       (when-let* ((item (get-text-property 0 'vowls-item candidate))
                   (server (get-text-property 0 'vowls-server candidate))
                   (start (marker-position (vowls--session-beg session))))
@@ -638,8 +714,8 @@ FIELD-END defaults to point.  ANSWER records the original request line."
              (vowls--execute-command server (plist-get command :command)
                                      (plist-get command :arguments)))))
         (when (vowls--session-live-p session)
-          (vowls--completion-abandon session item)
-          (setq vowls--completion-session nil))))))
+          (setq vowls--completion-session nil)
+          (vowls--completion-abandon session item))))))
 
 (defun vowls--after-trigger-p (beg)
   "Return non-nil if the text before BEG is a completion trigger of a server."
@@ -656,10 +732,11 @@ FIELD-END defaults to point.  ANSWER records the original request line."
 The answer is ready when the completion UI asks for it."
   (when (and (characterp last-command-event)
              (vowls--after-trigger-p (point)))
-    (let ((beg (car (vowls--completion-bounds))))
-      (unless (and vowls--completion-session
-                   (vowls--session-input vowls--completion-session)
-                   (/= (vowls--session-beg vowls--completion-session) beg))
+    (let ((beg (car (vowls--completion-bounds)))
+          (session (vowls--current-session)))
+      (unless (and session
+                   (vowls--session-input session)
+                   (/= (vowls--session-beg session) beg))
         (vowls--completion-update (vowls--completion-session-at beg))))))
 
 (defun vowls-completion-at-point ()
@@ -723,7 +800,7 @@ arrive."
   "Show the candidates that arrived in corfu.
 Redraw the popup when it is open, or start automatic completion when
 `corfu-auto' is on and point is still in the completion field."
-  (let ((session vowls--completion-session))
+  (let ((session (vowls--current-session)))
     (when (and session
                (bound-and-true-p corfu-mode)
                (eq (window-buffer (selected-window)) (current-buffer))
@@ -745,9 +822,12 @@ Redraw the popup when it is open, or start automatic completion when
   "Stop using vowls completion in the current buffer."
   (remove-hook 'completion-at-point-functions #'vowls-completion-at-point t)
   (remove-hook 'post-self-insert-hook #'vowls--completion-prefetch-on-trigger t)
-  (when vowls--completion-session
-    (vowls--completion-abandon vowls--completion-session)
-    (setq vowls--completion-session nil)))
+  (vowls--completion-clear))
+
+(dolist (buffer (buffer-list))
+  (when (local-variable-p 'vowls--completion-session buffer)
+    (with-current-buffer buffer
+      (vowls--current-session))))
 
 (provide 'vowls-completion)
 

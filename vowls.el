@@ -276,9 +276,7 @@ Keep SERVER in `vowls--servers' when KEEP-SERVER is non-nil."
   (vowls--cancel-code-action)
   (when (eq (car vowls--on-type-triggers) server)
     (setq vowls--on-type-triggers nil))
-  (when vowls--completion-session
-    (vowls--completion-abandon vowls--completion-session)
-    (setq vowls--completion-session nil))
+  (vowls--completion-clear)
   (force-mode-line-update))
 
 (defun vowls--buffer-project ()
