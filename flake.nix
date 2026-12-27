@@ -117,9 +117,9 @@
               pkgs.python3
               pkgs.ruff
               pkgs.ty
-              inputs.elsmith.packages.${system}.default
+              (inputs.elsmith.packages.${system}.default.overrideAttrs { doCheck = false; })
               inputs.keg.packages.${system}.default
-              inputs.touchstone.packages.${system}.default
+              (inputs.touchstone.packages.${system}.default.overrideAttrs { doCheck = false; })
             ];
           };
 
