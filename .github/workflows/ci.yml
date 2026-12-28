@@ -30,7 +30,7 @@ jobs:
           version: ${{ matrix.emacs_version }}
       - name: Install keg
         env:
-          KEG_REV: 0dce43557e0cb78ee32e1448bdfedd53478fed8f
+          KEG_REV: 4bfd0e2c32c812f96b0ffe284e7384c3024c0c46
         run: |
           git init "$HOME/.keg"
           git -C "$HOME/.keg" remote add origin https://github.com/conao3/keg.el.git
